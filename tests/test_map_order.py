@@ -304,7 +304,9 @@ def _ok(operation):
 
 
 class FakeServer:
-    """Records CLEAR/ADD like retail's MISSION verbs (5.70.8)."""
+    """Records REMOVE/ADD like retail's MISSION verbs (5.70.8). The second
+    map is the one being played; WolfRAT never sends CLEAR while a map plays
+    (2026-11-28, test_no_ingame_clear.py), it removes every other row."""
 
     def __init__(self, files, x2=()):
         self.is_connected = True
@@ -315,6 +317,7 @@ class FakeServer:
             for i, f in enumerate(files, start=1)
         )
         self.queue = [(f, f in x2) for f in files]
+        self.playing = files[1] if len(files) > 1 else None
         self.calls = []
         self.logs = []
         self.refuse = set()
@@ -325,7 +328,8 @@ class FakeServer:
     def mission_entries(self):
         return tuple(
             MissionEntry(
-                queue_index=i, filename=f, double_time=x2, is_current=(i == 1)
+                queue_index=i, filename=f, double_time=x2,
+                is_current=(f == self.playing),
             )
             for i, (f, x2) in enumerate(self.queue)
         )
@@ -337,6 +341,11 @@ class FakeServer:
         self.calls.append(("CLEAR",))
         self.queue = []
         return _done(_ok("MISSION CLEAR"))
+
+    def remove_mission(self, mission):
+        self.calls.append(("REMOVE", mission.filename))
+        del self.queue[mission.queue_index]
+        return _done(_ok("MISSION REMOVE"))
 
     def add_mission(self, filename, auto_switch_sides=False):
         if filename in self.refuse:
@@ -380,7 +389,7 @@ def _tab(qtbot, tmp_path, server):
     return tab
 
 
-def test_ok_clears_the_list_and_adds_the_maps_back_in_the_new_order(
+def test_ok_takes_the_old_list_off_and_adds_the_maps_back_in_the_new_order(
     qtbot, tmp_path, monkeypatch, boxes
 ):
     server = FakeServer(FILES, x2={"C.bms"})
@@ -395,12 +404,16 @@ def test_ok_clears_the_list_and_adds_the_maps_back_in_the_new_order(
     assert [e.filename for e in opened[0]] == FILES
     assert opened[0][1].is_current and opened[0][2].double_time
     assert server.calls == [
-        ("CLEAR",),
+        ("REMOVE", "D.bms"),  # every row but B.bms, the map being played
+        ("REMOVE", "C.bms"),
+        ("REMOVE", "A.bms"),
         ("ADD", "D.bms", False),
         ("ADD", "C.bms", True),  # x2 kept
         ("ADD", "B.bms", False),
         ("ADD", "A.bms", False),
     ]
+    # B.bms's old row stays at the top until the next map starts
+    assert [f for f, _x2 in server.queue] == ["B.bms", "D.bms", "C.bms", "B.bms", "A.bms"]
     assert any("New map order is on the server: 4 maps" in m for m in server.logs)
     assert boxes == []
 
@@ -471,8 +484,8 @@ def test_a_list_changed_while_editing_asks_first(
     answers.append(app_module.QMessageBox.StandardButton.Yes)
     tab._open_order_editor()
     qtbot.waitUntil(lambda: not tab._feed_active, timeout=3000)
-    assert server.calls[0] == ("CLEAR",)
-    added = [call[1] for call in server.calls[1:]]
+    assert ("CLEAR",) not in server.calls
+    added = [call[1] for call in server.calls if call[0] == "ADD"]
     assert added == list(reversed(FILES))  # the edited order; E.bms dropped
 
 
@@ -510,7 +523,8 @@ def test_a_refused_map_is_skipped_and_the_rest_still_go_on(
     )
     tab._open_order_editor()
     qtbot.waitUntil(lambda: not tab._feed_active, timeout=3000)
-    assert [c[1] for c in server.calls[1:]] == ["D.bms", "B.bms", "A.bms"]
+    added = [c[1] for c in server.calls if c[0] == "ADD"]
+    assert added == ["D.bms", "B.bms", "A.bms"]
     assert boxes and boxes[-1][0] == "warning" and "C.bms" in boxes[-1][1]
 
 
@@ -522,7 +536,7 @@ def test_a_lost_connection_part_way_frees_the_editor(
     original_add = server.add_mission
 
     def add(filename, auto_switch_sides=False):
-        if len(server.calls) == 2:  # CLEAR + one map, then the link drops
+        if sum(c[0] == "ADD" for c in server.calls) == 1:  # one map on, then the link drops
             server.is_connected = False
             raise ConnectionError("connection lost")
         return original_add(filename, auto_switch_sides)

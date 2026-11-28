@@ -198,7 +198,8 @@ def test_ok_and_save_writes_the_new_order_to_the_list_it_came_from(
     assert _saved(tab)["1-coop"] == expected
     assert _saved(tab)["other"] == _preset(["A.bms"])
     assert tab.preset_combo.currentText() == "1-coop"
-    assert [c[1] for c in server.calls[1:]] == ["D.bms", "C.bms", "B.bms", "A.bms"]
+    added = [c[1] for c in server.calls if c[0] == "ADD"]
+    assert added == ["D.bms", "C.bms", "B.bms", "A.bms"]
     assert any("Saved the new list as '1-coop' (4 maps)" in m for m in server.logs)
     assert boxes == []
 
@@ -213,7 +214,12 @@ def test_deleted_maps_leave_the_saved_list_too(qtbot, tmp_path, monkeypatch, box
     tab._open_order_editor()
     qtbot.waitUntil(lambda: not tab._feed_active, timeout=3000)
     assert _saved(tab)["1-coop"] == _preset(["A.bms", "D.bms"])
-    assert server.calls == [("CLEAR",), ("ADD", "A.bms", False), ("ADD", "D.bms", False)]
+    # No CLEAR while a map plays (2026-11-28): every row but B.bms, the map
+    # being played, comes off; its row goes when the next map starts.
+    assert server.calls == [
+        ("REMOVE", "D.bms"), ("REMOVE", "C.bms"), ("REMOVE", "A.bms"),
+        ("ADD", "A.bms", False), ("ADD", "D.bms", False),
+    ]
     assert any("2 maps deleted" in m for m in server.logs)
 
 
@@ -228,7 +234,7 @@ def test_plain_ok_never_touches_the_saved_list(qtbot, tmp_path, monkeypatch, box
     tab._open_order_editor()
     qtbot.waitUntil(lambda: not tab._feed_active, timeout=3000)
     assert _saved(tab)["1-coop"] == _preset(FILES)
-    assert server.calls[0] == ("CLEAR",)
+    assert server.calls and ("CLEAR",) not in server.calls
 
 
 def test_the_picked_preset_wins_over_another_with_the_same_maps(
