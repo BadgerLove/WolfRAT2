@@ -1738,6 +1738,10 @@ class MissionsTab(QWidget):
     on_feed_changed = None
     # The last saved list loaded from the phone page (see phone_load_list).
     _phone_last = None
+    # Old rows of the map being played, kept at the top of the list when it
+    # was emptied (see _empty_cycle); taken off after the next map change.
+    _leftover = None
+    _leftover_busy = False
 
     # Whole minutes left on the map, or None when unknown, stale or untimed
     # (a co-op map has no clock: the server says 0/30 all game, Dale
@@ -2054,6 +2058,7 @@ class MissionsTab(QWidget):
         """Update the current rotation from mission list response."""
         try:
             entries = tuple(self.server.mission_entries)
+            self._take_off_leftover(entries)
 
             # Skip rebuild if data hasn't changed (prevents flicker from polling)
             fingerprint = tuple(
@@ -2521,16 +2526,190 @@ class MissionsTab(QWidget):
             return
         reply = QMessageBox.question(
             self, "Clear Rotation",
-            "Remove all maps from the rotation?",
+            "Remove all maps from the rotation?\n\n"
+            "The map being played stays in the list until the next map "
+            "starts.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
         )
         if reply == QMessageBox.StandardButton.Yes:
-            submit_admin(
-                self,
-                lambda: self.server.clear_missions(),
-                lambda _result: self.server._log("Cleared mission rotation"),
-                "Clear mission rotation",
+            self._run_feed(
+                [], "clearing the rotation", replace=True,
+                on_complete=lambda: self.server._log(
+                    "Cleared mission rotation"
+                ),
             )
+
+    # ---- No MISSION CLEAR while a map plays (Dale, 2026-11-28) ----
+    # In game, MISSION CLEAR frees the server's map queue
+    # (MissionList_FreeBuffer @0x4FC480). The next MISSION ADD builds a new
+    # one with the "playing" cursor at -1 (MissionRotation_Alloc @0x501960)
+    # and no admin command repairs that. At the next map change
+    # MissionList_GetCurrentEntry @0x4FC540 has no cursor < 0 test: it reads
+    # the next-map word as a one-shot flag and slides the whole list down
+    # one. The first map is removed, the last map is lost, the one before it
+    # shows twice, the old second map plays (and is marked next as well, so
+    # it repeats) and the chosen next map is thrown away (OpenNova
+    # novaworld-net-re.md 5.70.1, "Retail defects in the list ops"). Dale's
+    # server, 28 Nov: 18:04, 20:20 and 21:34, each the first map change
+    # after a Replace. So the list is emptied with MISSION REMOVE instead,
+    # every row but the map being played: the cursor stays on a real row.
+    # That row is taken off once the server has moved on to another map.
+
+    def _empty_cycle(self, label, on_done, on_failure, budget=None):
+        """Empty the server's cycle before ``label`` and keep the map being
+        played (its row, or rows when it is in the list more than once).
+        ``on_done()`` when only that is left, ``on_failure(message)`` when
+        the server refuses or the map changes part way."""
+        entries = sorted(
+            self.server.mission_entries, key=lambda m: m.queue_index
+        )
+        context = f"Clear rotation before {label}"
+        if budget is None:
+            self._leftover = None
+            budget = len(entries)
+            if not entries:
+                on_done()
+                return
+            if not any(m.is_current for m in entries):
+                # The server has lost its place already (a list cleared by
+                # an older WolfRAT): nothing to keep, and the feed sets the
+                # first map as next afterwards, which puts it right.
+                self.server._log(
+                    "No map in the server's list is marked as being played, "
+                    "so the list is cleared in one go."
+                )
+                submit_admin(
+                    self,
+                    lambda: self.server.clear_missions(),
+                    lambda _result: on_done(),
+                    context,
+                    on_failure=on_failure,
+                )
+                return
+        playing = [m for m in entries if m.is_current]
+        others = [m for m in entries if not m.is_current]
+        if not playing:
+            message = (
+                "the map changed while the old list was being taken off"
+            )
+            self.server._log(f"{context} stopped: {message}.")
+            on_failure(message)
+            return
+        if not others:
+            name = playing[0].filename
+            self._leftover = {
+                "file": name.casefold(), "name": name,
+                "rows": len(playing), "after": None, "tries": 0,
+            }
+            self.server._log(
+                f"The old list is off the server. {name} is being played, "
+                "so it stays at the top until the next map starts."
+            )
+            on_done()
+            return
+        if budget <= 0:
+            message = "the server's list kept changing"
+            self.server._log(f"{context} stopped: {message}.")
+            on_failure(message)
+            return
+        target = others[-1]  # highest row first: the rows below keep their numbers
+        submit_admin(
+            self,
+            lambda: self.server.remove_mission(target),
+            lambda _result: self._empty_cycle(
+                label, on_done, on_failure, budget - 1
+            ),
+            context,
+            on_failure=on_failure,
+        )
+
+    def _leftover_settle(self):
+        """A feed ended: remember the list as it stands, so the kept row is
+        only taken off a list that still starts the way this one does."""
+        left = self._leftover
+        if left is not None:
+            left["after"] = tuple(
+                m.filename.casefold()
+                for m in sorted(
+                    self.server.mission_entries, key=lambda m: m.queue_index
+                )
+            )
+
+    def _take_off_leftover(self, entries):
+        """Each time the server's list arrives: once the server has moved on
+        to another map, remove the row kept by _empty_cycle."""
+        left = self._leftover
+        if left is None or self._feed is not None or self._leftover_busy:
+            return
+        entries = sorted(entries, key=lambda m: m.queue_index)
+        if not entries or left["after"] is None:
+            return  # between maps, or the feed has not settled yet
+        names = tuple(m.filename.casefold() for m in entries)
+        after = left["after"]
+        if names[:len(after)] != after or names[0] != left["file"]:
+            # Somebody changed the list (or it is another server's list):
+            # leave it alone, the row can be removed by hand.
+            self._leftover = None
+            return
+        first = entries[0]
+        if first.is_current or first.is_next:
+            return  # still being played, or picked as the next map
+        if not any(m.is_current for m in entries):
+            return
+        if manual_mode.quiet():
+            return
+
+        def removed(_result):
+            self._leftover_busy = False
+            current = self._leftover
+            if current is not left:
+                return
+            self.server._log(
+                f"{left['name']} has finished: its old row is off the list."
+            )
+            left["rows"] -= 1
+            left["after"] = after[1:]
+            if left["rows"] <= 0:
+                self._leftover = None
+
+        def failed(_message):
+            self._leftover_busy = False
+            left["tries"] += 1
+            if left["tries"] >= 3 and self._leftover is left:
+                self._leftover = None
+
+        self._leftover_busy = True
+        submit_admin(
+            self,
+            lambda: self.server.remove_mission(first),
+            removed,
+            f"Remove the finished map {left['name']}",
+            on_failure=failed,
+        )
+
+    def _pin_first_map_next(self):
+        """A feed went into a list with no playing map marked (the server
+        has lost its place). Next map = the first row is the one choice the
+        server gets right from there, and it finds its place again."""
+        entries = sorted(
+            self.server.mission_entries, key=lambda m: m.queue_index
+        )
+        if not entries or any(m.is_current for m in entries):
+            return
+        first = entries[0]
+        setter = getattr(self.server, "set_next_mission", None)
+        if setter is None:
+            return
+        submit_admin(
+            self,
+            lambda: setter(first, add_if_missing=False),
+            lambda _result: self.server._log(
+                f"Next map set to the first one in the list ({first.filename})"
+                ". Let that map start before picking another one: the "
+                "server has no playing map marked until then."
+            ),
+            "Set the first map as next",
+        )
 
     # ---- One feed at a time (SgtMudd, 2026-11-21) ----
     # A feed is a run of MISSION ADDs: Load Preset or Edit Order / Shuffle.
@@ -2582,16 +2761,17 @@ class MissionsTab(QWidget):
     FEED_SECONDS_PER_MAP = 0.4   # his server: 219 maps in 44 s, so x2 to spare
     FEED_SAFETY_SECONDS = 60     # minutes arrive whole and up to a minute old
 
-    def _feed_time_problem(self, count):
+    def _feed_time_problem(self, count, removing=0):
         """Why ``count`` maps can't go on the server right now (the map ends
-        too soon), or None. Unknown time (co-op) is allowed."""
+        too soon), or None. Unknown time (co-op) is allowed. ``removing`` =
+        rows that come off one by one first (a Replace)."""
         try:
             minutes = self.minutes_left()
         except Exception:
             minutes = None
         if minutes is None:
             return None
-        needed = 10 + self.FEED_SECONDS_PER_MAP * count
+        needed = 10 + self.FEED_SECONDS_PER_MAP * (count + removing)
         if minutes * 60 >= needed + self.FEED_SAFETY_SECONDS:
             return None
         left = "less than a minute" if minutes < 1 else (
@@ -2605,10 +2785,10 @@ class MissionsTab(QWidget):
             "Wait until the next map has started, then try again."
         )
 
-    def _feed_time_ok(self, count, title):
+    def _feed_time_ok(self, count, title, removing=0):
         """False, after telling the admin, when the map ends too soon for
         ``count`` maps to go on the server. Unknown time (co-op) is allowed."""
-        problem = self._feed_time_problem(count)
+        problem = self._feed_time_problem(count, removing)
         if problem is None:
             return True
         QMessageBox.information(self, title, problem)
@@ -2617,8 +2797,9 @@ class MissionsTab(QWidget):
     def _run_feed(self, entries, label, *, replace, on_complete=None,
                   report=None, on_stopped=None):
         """Put ``entries`` on the server in order (Load Preset, Edit Order);
-        MISSION CLEAR first when ``replace``. Holds the feed lock (``_feed``)
-        until it ends, whether it finishes, the CLEAR fails or the
+        the old list comes off first when ``replace`` (see _empty_cycle: no
+        MISSION CLEAR while a map plays). Holds the feed lock (``_feed``)
+        until it ends, whether it finishes, the emptying fails or the
         connection drops.
 
         ``report(failed, disconnected)`` hears about the maps that did not
@@ -2628,11 +2809,20 @@ class MissionsTab(QWidget):
         entries = list(entries)
         self._feed = {"label": label, "done": 0, "total": len(entries)}
         self._feed_report = report
+        # No playing map marked in a list that has maps: the server has lost
+        # its place (see _empty_cycle), and the feed ends by putting it right.
+        on_server = self.server.mission_entries
+        pin_first = bool(on_server) and not any(
+            m.is_current for m in on_server
+        )
         self._feed_changed()
 
         def finished():
             self._feed = None
             self._feed_report = None
+            self._leftover_settle()
+            if pin_first:
+                self._pin_first_map_next()
             if on_complete is not None:
                 on_complete()
             self._feed_changed()
@@ -2640,17 +2830,34 @@ class MissionsTab(QWidget):
         def stopped(message=None):
             self._feed = None
             if message is not None:
-                # The CLEAR failed: nothing more comes. (A lost connection
+                # The emptying failed: nothing more comes. (A lost connection
                 # stops with no message and reports the maps right after.)
                 self._feed_report = None
+            self._leftover_settle()
             if on_stopped is not None:
                 on_stopped(message)
             self._feed_changed()
 
         def start(_result=None):
+            feed = entries
+            left = self._leftover
+            if (
+                replace and left is not None and feed
+                and str(self._preset_entry_file(feed[0])).casefold()
+                == left["file"]
+            ):
+                # The new list starts with the map being played: the row
+                # that was kept is that entry (adding it again would play
+                # the same map twice in a row).
+                feed = feed[1:]
+                left["rows"] -= 1
+                if left["rows"] <= 0:
+                    self._leftover = None
+                if self._feed is not None:
+                    self._feed["total"] = len(feed)
             try:
                 self._add_missions_in_sequence(
-                    entries, on_complete=finished, on_stopped=stopped
+                    feed, on_complete=finished, on_stopped=stopped
                 )
             except Exception as error:
                 self.server._log(f"{label} stopped: {error}")
@@ -2659,13 +2866,7 @@ class MissionsTab(QWidget):
         if not replace:
             start()
             return
-        submit_admin(
-            self,
-            lambda: self.server.clear_missions(),
-            start,
-            f"Clear rotation before {label}",
-            on_failure=stopped,
-        )
+        self._empty_cycle(label, start, stopped)
 
     # ---- Edit Order / Shuffle (SgtMudd, 2026-11-21) ----
     # Retail has no reorder verb (novaworld-net-re.md 5.70.8), so a new order
@@ -2832,7 +3033,9 @@ class MissionsTab(QWidget):
             return
         if not order:
             return  # the editor never empties the list; Clear does that
-        if not self._feed_time_ok(len(order), "Edit Order"):
+        if not self._feed_time_ok(
+            len(order), "Edit Order", removing=len(before)
+        ):
             return  # the map ran down while the editor was open
         if not self._same_maps(before, self._order_entries()):
             reply = QMessageBox.question(
@@ -3169,7 +3372,8 @@ class MissionsTab(QWidget):
             "in its cycle now."
         )
         box.setInformativeText(
-            "Replace: clear the cycle, then add this list.\n"
+            "Replace: clear the cycle, then add this list. The map being "
+            "played stays at the top until the next map starts.\n"
             "Add to the end: keep the maps that are there and add this "
             "list after them.\n\n"
             "Leave the map list alone until it has finished loading."
@@ -3199,6 +3403,11 @@ class MissionsTab(QWidget):
             if choice is None:
                 return
             replace = choice == "replace"
+        if replace and not self._feed_time_ok(
+            len(preset), "Load Preset",
+            removing=len(self.server.mission_entries),
+        ):
+            return  # taking the old list off first needs time as well
         how = "replacing the cycle, " if replace else ""
         self.server._log(
             f"Loading preset '{name}' - {how}adding {len(preset)} maps..."
@@ -3285,12 +3494,13 @@ class MissionsTab(QWidget):
             return False, f"The saved list '{name}' cannot be read", 409
         if not keep:
             return False, f"None of the maps in '{name}' are on the server", 409
-        problem = self._feed_time_problem(len(keep))
-        if problem is not None:
-            return False, " ".join(problem.split()), 409
-
         current = len(self.server.mission_entries)
         replace = bool(replace) and current > 0   # nothing to clear when empty
+        problem = self._feed_time_problem(
+            len(keep), removing=current if replace else 0
+        )
+        if problem is not None:
+            return False, " ".join(problem.split()), 409
         whole_cycle = replace or current == 0
         previous = self._phone_last or {}
         last = {
