@@ -208,12 +208,16 @@ def _tab(qtbot, tmp_path, rows=OLD, cursor=2, presets=None):
 
 def _replace(qtbot, monkeypatch, tab):
     monkeypatch.setattr(tab, "_ask_replace_or_add", lambda name, count: "replace")
+
+    def loads():
+        return sum(
+            m.startswith("Preset 'tonight' loaded") for m in tab.server.logs
+        )
+
+    before = loads()
     tab._load_preset()   # reads the server's map list first, then feeds
     qtbot.waitUntil(
-        lambda: not tab._feed_active and any(
-            m.startswith("Preset 'tonight' loaded") for m in tab.server.logs
-        ),
-        timeout=3000,
+        lambda: not tab._feed_active and loads() == before + 1, timeout=3000
     )
 
 
@@ -340,6 +344,54 @@ def test_manual_mode_does_not_take_the_kept_row_off(qtbot, tmp_path, monkeypatch
     _poll(tab)
     qtbot.waitUntil(lambda: tab._leftover is None, timeout=3000)
     assert engine.rows == LIST
+
+
+# ---- the kept row is not part of the list (Dale's test, 28 Nov 22:11) ----
+# He loaded the list again on the same map, then saved it: the list had the
+# map three times and the saved list had it twice.
+
+def test_a_second_replace_on_the_same_map_keeps_one_row(qtbot, tmp_path, monkeypatch):
+    tab, server, engine = _tab(qtbot, tmp_path)
+    _replace(qtbot, monkeypatch, tab)
+    _replace(qtbot, monkeypatch, tab)
+    assert engine.rows == [PLAYING] + LIST      # not twice at the top
+    assert engine.cursor == 0
+    assert (("CLEAR",)) not in server.calls
+    assert engine.advance() == LIST[0]
+    _poll(tab)
+    qtbot.waitUntil(lambda: tab._leftover is None, timeout=3000)
+    assert engine.rows == LIST
+
+
+def test_save_leaves_the_kept_row_out(qtbot, tmp_path, monkeypatch):
+    tab, server, engine = _tab(qtbot, tmp_path)
+    _replace(qtbot, monkeypatch, tab)
+    _poll(tab)
+    monkeypatch.setattr(tab, "_ask_preset_name", lambda suggestion="": "saved")
+    tab._save_preset()
+    assert [e["file"] for e in tab._presets["saved"]] == LIST
+    assert any("Left out of 'saved'" in m for m in server.logs)
+
+
+def test_edit_order_does_not_show_the_kept_row(qtbot, tmp_path, monkeypatch):
+    tab, server, engine = _tab(qtbot, tmp_path)
+    _replace(qtbot, monkeypatch, tab)
+    assert [e.filename for e in tab._order_entries()] == LIST
+    order = tab._order_entries()[::-1]
+    tab._apply_order(order)
+    qtbot.waitUntil(lambda: not tab._feed_active, timeout=3000)
+    assert engine.rows == [PLAYING] + LIST[::-1]
+
+
+def test_the_table_says_which_row_is_the_kept_one(qtbot, tmp_path, monkeypatch):
+    tab, server, engine = _tab(qtbot, tmp_path)
+    _replace(qtbot, monkeypatch, tab)
+    _poll(tab)
+    assert "old row: leaves the list when the next map starts" in (
+        tab.rotation_table.item(0, 0).text()
+    )
+    assert "old row" not in tab.rotation_table.item(4, 0).text()   # the list's own copy
+    assert tab.rotation_table.item(0, 2).text() == PLAYING
 
 
 # ---- Edit Order and Clear ----------------------------------------------

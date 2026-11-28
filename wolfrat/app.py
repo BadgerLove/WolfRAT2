@@ -2095,10 +2095,17 @@ class MissionsTab(QWidget):
             self.rotation_table.setRowCount(0)
 
             restored = -1
+            kept = self._kept_rows(entries)
             for mission in entries:
                 filename = mission.filename
                 display_name = self._find_display_name(filename)
                 row_idx = len(self._rotation_maps)
+                row_name = display_name
+                if row_idx < kept:
+                    row_name = (
+                        f"{display_name}  (old row: leaves the list when "
+                        "the next map starts)"
+                    )
                 self._rotation_maps.append(filename)
                 self._rotation_entries.append(mission)
 
@@ -2108,7 +2115,7 @@ class MissionsTab(QWidget):
                     filename,
                     play_count,
                     is_current,
-                    display_name=display_name,
+                    display_name=row_name,
                     mission=mission,
                 )
 
@@ -2555,7 +2562,25 @@ class MissionsTab(QWidget):
     # every row but the map being played: the cursor stays on a real row.
     # That row is taken off once the server has moved on to another map.
 
-    def _empty_cycle(self, label, on_done, on_failure, budget=None):
+    def _kept_rows(self, entries=None):
+        """How many rows at the top of the server's list are old rows of
+        the map being played, kept there by _empty_cycle (0 when none).
+        They are not part of the list the admin loaded: Save and Edit Order
+        leave them out."""
+        left = self._leftover
+        if left is None:
+            return 0
+        if entries is None:
+            entries = self.server.mission_entries
+        top = sorted(entries, key=lambda m: m.queue_index)[:left["rows"]]
+        if len(top) < left["rows"] or any(
+            m.filename.casefold() != left["file"] for m in top
+        ):
+            return 0
+        return left["rows"]
+
+    def _empty_cycle(self, label, on_done, on_failure, budget=None,
+                     keep_top=0):
         """Empty the server's cycle before ``label`` and keep the map being
         played (its row, or rows when it is in the list more than once).
         ``on_done()`` when only that is left, ``on_failure(message)`` when
@@ -2565,6 +2590,12 @@ class MissionsTab(QWidget):
         )
         context = f"Clear rotation before {label}"
         if budget is None:
+            # A second Replace on the same map: the server's place is on the
+            # rows kept last time, so only those stay (the loaded list's own
+            # copy of the map is marked as playing too, and goes).
+            keep_top = self._kept_rows(entries)
+            if not all(m.is_current for m in entries[:keep_top]):
+                keep_top = 0   # the server has moved on: plain rows now
             self._leftover = None
             budget = len(entries)
             if not entries:
@@ -2586,8 +2617,15 @@ class MissionsTab(QWidget):
                     on_failure=on_failure,
                 )
                 return
-        playing = [m for m in entries if m.is_current]
-        others = [m for m in entries if not m.is_current]
+        if keep_top:
+            playing, others = entries[:keep_top], entries[keep_top:]
+            if len(playing) < keep_top or not all(
+                m.is_current for m in playing
+            ):
+                playing = []
+        else:
+            playing = [m for m in entries if m.is_current]
+            others = [m for m in entries if not m.is_current]
         if not playing:
             message = (
                 "the map changed while the old list was being taken off"
@@ -2617,7 +2655,7 @@ class MissionsTab(QWidget):
             self,
             lambda: self.server.remove_mission(target),
             lambda _result: self._empty_cycle(
-                label, on_done, on_failure, budget - 1
+                label, on_done, on_failure, budget - 1, keep_top
             ),
             context,
             on_failure=on_failure,
@@ -2878,6 +2916,7 @@ class MissionsTab(QWidget):
         missions = sorted(
             self.server.mission_entries, key=lambda m: m.queue_index
         )
+        missions = missions[self._kept_rows(missions):]
         return [
             OrderEntry(
                 filename=m.filename,
@@ -3095,9 +3134,18 @@ class MissionsTab(QWidget):
             picked = self.preset_combo.currentText()
             name = self._ask_preset_name("" if picked == "(none)" else picked)
             if name:
-                # Read filename + play count from the table
+                # Read filename + play count from the table. The old row of
+                # the map being played (kept at the top by a Replace until
+                # the next map starts) is not part of the list.
                 maps = []
-                for row in range(self.rotation_table.rowCount()):
+                kept = self._kept_rows()
+                if kept:
+                    self.server._log(
+                        f"Left out of '{name}': the old row of "
+                        f"{self._leftover['name']} at the top (it comes off "
+                        "the list when the next map starts)."
+                    )
+                for row in range(kept, self.rotation_table.rowCount()):
                     file_item = self.rotation_table.item(row, 2)
                     r_item = self.rotation_table.item(row, 1)
                     if file_item:
