@@ -483,11 +483,20 @@ def test_lifetime_totals_with_kills_from_earlier_maps(store):
 # ---- sprees and first blood ------------------------------------------------------------
 
 def _spree_tab(store=None):
-    return SimpleNamespace(
+    import random
+    from wolfrat import app
+    tab = SimpleNamespace(
         messages_tab=SimpleNamespace(_kd_enabled=bool(store), stats_store=store),
         _spree_enabled=True, _spree_thresholds={5: "{player} spree"}, _first_blood_enabled=False,
         _first_blood_ready=False, _first_blood_pending=False, _player_stats={},
-        _stats_restored_until={}, _new_map_since=None, log_text=None, server=None)
+        _stats_restored_until={}, _new_map_since=None, log_text=None, server=None,
+        # 2026-11-29: lines go out through SpreeTab._say (helper or CHAT SEND)
+        _spree_end_enabled=False, _spree_end_min=3, _teams={}, _players_now=[],
+        broadcast_ready=lambda: False, broadcast_line=lambda _n, _t: False,
+        _lead_rng=random.Random(0))
+    for name in ("_note_players", "_team_colour", "_helper_ready", "_say"):
+        setattr(tab, name, getattr(app.SpreeTab, name).__get__(tab))
+    return tab
 
 
 def _list(name, kills, deaths=0, pid="3"):

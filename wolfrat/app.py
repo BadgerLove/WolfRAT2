@@ -8,6 +8,7 @@ import os
 import json
 import time
 import random
+import dataclasses
 import threading
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QTabWidget, QVBoxLayout, QHBoxLayout,
@@ -26,6 +27,10 @@ from wolfrat import weather
 from wolfrat import start_game
 from wolfrat import coop_guard
 from wolfrat import score_lead
+from wolfrat import announce_lines
+from wolfrat import chat_markup
+from wolfrat.chat_preview import ChatPreview
+from wolfrat.colour_codes import show_colour_codes
 from wolfrat import whisper
 from wolfrat import join_country
 from wolfrat import map_weapons
@@ -5618,6 +5623,9 @@ class SpreeTab(QWidget):
     FIRST_BLOOD_POLL = 1.0          # seconds between player reads while first blood is due
     FIRST_BLOOD_FAST_FOR = 180.0    # ...for at most this long after a map change
     FIRST_BLOOD_MEMORY_POLL = 0.5   # seconds between server memory reads while first blood is due
+    SPREE_END_MEMORY_POLL = 1.0     # seconds between server memory reads for "spree ended"
+    SPREE_END_WAIT_MS = 1500        # a death seen in the list waits this long for the memory's killer
+    KILLER_KEEP_SECONDS = 30.0      # how long a killer read from the memory is kept
 
     def __init__(
         self,
@@ -5633,12 +5641,23 @@ class SpreeTab(QWidget):
         )
         self.messages_tab = messages_tab
         self._spree_enabled = True
-        self._spree_thresholds = {
-            3: ">>> {player} is on a KILLING SPREE! (3 Kills) <<<",
-            5: ">>> {player} is on a RAMPAGE! (5 Kills) <<<",
-            7: ">>> {player} is UNSTOPPABLE! (7 Kills) <<<",
-            10: ">>> {player} is GODLIKE! (10 Kills) <<<"
-        }
+        # Plain words saved; coloured as sent (Dale 2026-11-29: same steps and
+        # words, "a hell of a lot better" to look at).  _say: through the helper
+        # in colour when it can, else the old CHAT SEND way (announce_lines).
+        self._spree_thresholds = dict(announce_lines.SPREE_DEFAULTS)
+        # Spree ended (Dale 2026-11-29: "quite interesting ... configurable, so
+        # that we can turn it off in case it gets a bit spammy").
+        self._spree_end_enabled = True
+        self._spree_end_min = announce_lines.SPREE_END_MIN
+        self._spree_end_with_killer = announce_lines.SPREE_END_WITH_KILLER
+        self._spree_end_without = announce_lines.SPREE_END_WITHOUT
+        self._teams = {}                  # player name -> team, from the last player list
+        self._players_now = []            # names in the last player list
+        self._recent_killers = {}         # victim (lower case) -> (killer, time), server memory
+        # The helper (rank_tone.py), wired by the main window: one line to every
+        # player, colour and 118 characters on any server.  False = not sent.
+        self.broadcast_line = lambda _name, _text: False
+        self.broadcast_ready = lambda: False
         self._first_blood_enabled = True
         # Dale 2026-09-27: dark grey words, red BLOOD, yellow name, no white.
         # Colour tags only reach players on a long-chat server (a stock one
@@ -5679,16 +5698,19 @@ class SpreeTab(QWidget):
         self._memory_timer = QTimer(self)
         self._memory_timer.setInterval(int(self.FIRST_BLOOD_MEMORY_POLL * 1000))
         self._memory_timer.timeout.connect(self._memory_tick)
+        # Who ended a spree: the same server-memory read as first blood, kept
+        # running while "spree ended" is on (a killer name only with WolfRAT on
+        # the server's PC; otherwise the line without one).
+        self._end_memory = first_blood_memory.FirstBloodMemory()
+        self._end_memory_live = False
+        self._end_timer = QTimer(self)
+        self._end_timer.setInterval(int(self.SPREE_END_MEMORY_POLL * 1000))
+        self._end_timer.timeout.connect(self._end_memory_tick)
         self._zone_capture_enabled = True
-        self._zone_line_player = "{player} takes {zone} for the {team} - first zone!"
-        self._zone_line_team = "{team} take {zone} - first zone of the map!"
+        self._zone_line_player = announce_lines.ZONE_LINE_PLAYER
+        self._zone_line_team = announce_lines.ZONE_LINE_TEAM
         self._lead_enabled = True
-        self._lead_lines = [
-            "{team} take the lead! ({owned} of {total} zones)",
-            "The {team} are now in front - {owned} of {total} zones",
-            "Lead change! {team} hold {owned} of {total}",
-            "{team} push ahead - {owned} zones to their name",
-        ]
+        self._lead_lines = list(announce_lines.LEAD_LINES)
         # CTF / Flagball / TDM / DM lead lines (2.8.1, Dale 2026-09-23)
         self._score_lead_enabled = {m: True for m in score_lead.MODES}
         self._score_lead_lines = {m: list(v) for m, v in score_lead.DEFAULT_LINES.items()}
@@ -5738,6 +5760,15 @@ class SpreeTab(QWidget):
                     raw_thresholds = cfg.get('spree_thresholds', None)
                     if raw_thresholds is not None:
                         self._spree_thresholds = {int(k): v for k, v in raw_thresholds.items()}
+                    self._spree_end_enabled = bool(cfg.get('spree_end_enabled', True))
+                    try:
+                        self._spree_end_min = max(1, int(cfg.get('spree_end_min', self._spree_end_min)))
+                    except (TypeError, ValueError):
+                        pass
+                    self._spree_end_with_killer = (str(cfg.get('spree_end_with_killer', '')).strip()
+                                                   or self._spree_end_with_killer)
+                    self._spree_end_without = (str(cfg.get('spree_end_without', '')).strip()
+                                               or self._spree_end_without)
             else:
                 old_path = os.path.join(os.path.dirname(path), 'wolfrat_messages.json')
                 if os.path.exists(old_path):
@@ -5765,7 +5796,11 @@ class SpreeTab(QWidget):
                 'score_lead_lines': self._score_lead_lines,
                 'score_first_enabled': self._score_first_enabled,
                 'score_first_lines': self._score_first_lines,
-                'spree_thresholds': {str(k): v for k, v in sorted(self._spree_thresholds.items())}
+                'spree_thresholds': {str(k): v for k, v in sorted(self._spree_thresholds.items())},
+                'spree_end_enabled': self._spree_end_enabled,
+                'spree_end_min': self._spree_end_min,
+                'spree_end_with_killer': self._spree_end_with_killer,
+                'spree_end_without': self._spree_end_without,
             }
             with open(self._config_path(), 'w') as f:
                 json.dump(cfg, f, indent=2)
@@ -5833,6 +5868,22 @@ class SpreeTab(QWidget):
             "Deathmatch and Deathmatch use the kills in the player list, so they work from any PC.")
         lead_intro.setWordWrap(True); lead_intro.setStyleSheet("color: #a89830; font-size: 9pt; padding: 4px;")
         lead_layout.addWidget(lead_intro)
+        lead_colour_row = QHBoxLayout()
+        lead_colour_note = QLabel(
+            "Plain lines are coloured as they are sent: {team} and {player} in the team's colour, "
+            "scores and zones yellow, 'Lead change!' and 'first flag' orange, the rest grey. Or "
+            "type your own colour codes like <cFF8000> (9 characters each, up to "
+            f"{announce_lines.HELPER_LIMIT} in all). They go out like the killing sprees: through WolfRAT's helper in colour "
+            f"when WolfRAT runs on the server's PC, else as server chat (plain, {STOCK_CHAT_LEN} "
+            "characters, on a stock server).")
+        lead_colour_note.setTextFormat(Qt.TextFormat.PlainText)
+        lead_colour_note.setWordWrap(True)
+        lead_colour_note.setStyleSheet("color: #6a6a30; font-size: 8pt;")
+        lead_colour_row.addWidget(lead_colour_note, 1)
+        lead_colours_btn = QPushButton("Colours...")
+        lead_colours_btn.clicked.connect(lambda: show_colour_codes(self))
+        lead_colour_row.addWidget(lead_colours_btn)
+        lead_layout.addLayout(lead_colour_row)
         capture_group = QGroupBox("First zone of the map")
         zone_layout = QVBoxLayout(capture_group)
         self.zone_capture_checkbox = QCheckBox(
@@ -5887,9 +5938,28 @@ class SpreeTab(QWidget):
         self.spree_table.cellChanged.connect(self._on_spree_cell_changed)
         spree_layout.addWidget(self.spree_table)
 
-        hint = QLabel("Use {player} as placeholder for the player's name.")
+        hint = QLabel(
+            "Use {player} for the player's name. Plain lines are coloured as they are sent: "
+            "the name in its team's colour (Joint Ops light blue, Rebels red), the CAPITAL "
+            "words in a colour that climbs with each step, the rest grey. Or type your own "
+            "colour codes like <cFF8000>: a line with codes goes out exactly as written, and "
+            f"codes count towards the {announce_lines.HELPER_LIMIT} characters (9 each). With WolfRAT on the "
+            "server's PC the lines go to everyone through WolfRAT's helper, in colour, on "
+            "any server. Otherwise they go as server chat: in colour on a long-chat "
+            f"server, the plain words cut to {STOCK_CHAT_LEN} on a stock one.")
+        hint.setTextFormat(Qt.TextFormat.PlainText)     # or Qt reads <cFF8000> as HTML
+        hint.setWordWrap(True)
         hint.setStyleSheet("color: #6a6a30; font-size: 8pt;")
         spree_layout.addWidget(hint)
+        preview_row = QHBoxLayout()
+        self.spree_preview = ChatPreview()
+        preview_row.addWidget(self.spree_preview, 1)
+        spree_colours_btn = QPushButton("Colours...")
+        spree_colours_btn.clicked.connect(lambda: show_colour_codes(self))
+        preview_row.addWidget(spree_colours_btn)
+        spree_layout.addLayout(preview_row)
+        self.spree_table.currentCellChanged.connect(lambda *_a: self._show_spree_preview())
+        self._show_spree_preview()
 
         spree_btn_layout = QHBoxLayout()
         add_spree_btn = QPushButton("+ Add")
@@ -5906,6 +5976,7 @@ class SpreeTab(QWidget):
 
         spree_group.setLayout(spree_layout)
         layout.addWidget(spree_group)
+        layout.addWidget(self._build_spree_end_group())
 
         # Log for sprees
         log_group = QGroupBox("Spree Activity Log")
@@ -5959,7 +6030,7 @@ class SpreeTab(QWidget):
         row = self.spree_table.rowCount()
         self.spree_table.insertRow(row)
         self.spree_table.setItem(row, 0, QTableWidgetItem("15"))
-        self.spree_table.setItem(row, 1, QTableWidgetItem(">>> {player} is LEGENDARY! <<<"))
+        self.spree_table.setItem(row, 1, QTableWidgetItem(announce_lines.SPREE_ADD))
 
     def _remove_spree_threshold(self):
         row = self.spree_table.currentRow()
@@ -5968,19 +6039,108 @@ class SpreeTab(QWidget):
             self._save_config_from_table()
 
     def _reset_spree_defaults(self):
-        self._spree_thresholds = {
-            3: ">>> {player} is on a KILLING SPREE! (3 Kills) <<<",
-            5: ">>> {player} is on a RAMPAGE! (5 Kills) <<<",
-            7: ">>> {player} is UNSTOPPABLE! (7 Kills) <<<",
-            10: ">>> {player} is GODLIKE! (10 Kills) <<<"
-        }
+        self._spree_thresholds = dict(announce_lines.SPREE_DEFAULTS)
         self._populate_spree_table()
+        self._save_config()
+
+    PREVIEW_NAME = "Badger"         # the fixed name every WolfRAT preview uses (Dale)
+
+    def _show_spree_preview(self):
+        """The selected step (or the first) as players will see it."""
+        preview = getattr(self, 'spree_preview', None)
+        if preview is None:
+            return
+        row = max(self.spree_table.currentRow(), 0)
+        item = self.spree_table.item(row, 1) if self.spree_table.rowCount() else None
+        kills_item = self.spree_table.item(row, 0) if self.spree_table.rowCount() else None
+        try:
+            step = sorted(self._spree_thresholds).index(int(kills_item.text()))
+        except Exception:
+            step = row
+        template = announce_lines.auto_spree(item.text(), step) if item else ""
+        line = announce_lines.fill(template, {"player": self.PREVIEW_NAME},
+                                   {"player": announce_lines.team_colour(1)})
+        preview.show_line(announce_lines.fit(line, announce_lines.HELPER_LIMIT))
+
+    def _build_spree_end_group(self):
+        """Spree ended: its own switch (Dale 2026-11-29, in case it is spammy)."""
+        group = QGroupBox("Spree ended")
+        box = QVBoxLayout(group)
+        top = QHBoxLayout()
+        self.spree_end_checkbox = QCheckBox("Announce when a killing spree ends, for sprees of at least")
+        self.spree_end_checkbox.setChecked(self._spree_end_enabled)
+        self.spree_end_checkbox.toggled.connect(self._toggle_spree_end)
+        top.addWidget(self.spree_end_checkbox)
+        self.spree_end_min_spin = QSpinBox()
+        self.spree_end_min_spin.setRange(1, 99)
+        self.spree_end_min_spin.setValue(self._spree_end_min)
+        self.spree_end_min_spin.setSuffix(" kills")
+        self.spree_end_min_spin.valueChanged.connect(self._spree_end_min_changed)
+        top.addWidget(self.spree_end_min_spin)
+        top.addStretch()
+        box.addLayout(top)
+        form = QGridLayout()
+        form.addWidget(QLabel("Killed by someone:"), 0, 0)
+        self.spree_end_killer_edit = QLineEdit(self._spree_end_with_killer)
+        self.spree_end_killer_edit.setMaxLength(announce_lines.HELPER_LIMIT)
+        self.spree_end_killer_edit.editingFinished.connect(self._spree_end_lines_changed)
+        self.spree_end_killer_edit.textChanged.connect(lambda *_a: self._show_spree_end_preview())
+        form.addWidget(self.spree_end_killer_edit, 0, 1)
+        form.addWidget(QLabel("Otherwise:"), 1, 0)
+        self.spree_end_plain_edit = QLineEdit(self._spree_end_without)
+        self.spree_end_plain_edit.setMaxLength(announce_lines.HELPER_LIMIT)
+        self.spree_end_plain_edit.editingFinished.connect(self._spree_end_lines_changed)
+        form.addWidget(self.spree_end_plain_edit, 1, 1)
+        box.addLayout(form)
+        self.spree_end_preview = ChatPreview()
+        box.addWidget(self.spree_end_preview)
+        about = QLabel(
+            "{killer} = who ended it, {player} = whose spree it was, {kills} = how many kills it "
+            "reached. Who ended it is read from the server's memory, so it needs WolfRAT on the "
+            "server's PC; a suicide, a team kill or WolfRAT on another PC uses the second line.")
+        about.setTextFormat(Qt.TextFormat.PlainText)
+        about.setWordWrap(True)
+        about.setStyleSheet("color: #6a6a30; font-size: 8pt;")
+        box.addWidget(about)
+        self._show_spree_end_preview()
+        if self._spree_end_enabled:
+            self._start_end_watch(new_map=False)
+        return group
+
+    def _show_spree_end_preview(self):
+        preview = getattr(self, 'spree_end_preview', None)
+        if preview is None:
+            return
+        line = announce_lines.fill(
+            announce_lines.auto_lead(self.spree_end_killer_edit.text()),
+            {"killer": "Spaghetti", "player": self.PREVIEW_NAME, "kills": 7},
+            {"killer": announce_lines.team_colour(2), "player": announce_lines.team_colour(1)})
+        preview.show_line(announce_lines.fit(line, announce_lines.HELPER_LIMIT))
+
+    def _toggle_spree_end(self, on):
+        self._spree_end_enabled = bool(on)
+        self._save_config()
+        if self._spree_end_enabled:
+            self._start_end_watch(new_map=False)
+        else:
+            self._stop_end_watch()
+
+    def _spree_end_min_changed(self, value):
+        self._spree_end_min = int(value)
+        self._save_config()
+
+    def _spree_end_lines_changed(self):
+        self._spree_end_with_killer = (self.spree_end_killer_edit.text().strip()
+                                       or announce_lines.SPREE_END_WITH_KILLER)
+        self._spree_end_without = (self.spree_end_plain_edit.text().strip()
+                                   or announce_lines.SPREE_END_WITHOUT)
         self._save_config()
 
     def _on_spree_cell_changed(self, row, col):
         if self._spree_table_loading:
             return
         self._save_config_from_table()
+        self._show_spree_preview()
 
     def _save_config_from_table(self):
         new_thresh = {}
@@ -6029,6 +6189,9 @@ class SpreeTab(QWidget):
                 self._new_map_since = time.monotonic()
                 self._start_fast_poll()
             self._start_memory_watch(new_map=previous is not None)
+            self._recent_killers = {}
+            if previous is not None:
+                self._start_end_watch(new_map=True)
             self._lead_watch.reset()
             wire_log(f"[SPREE] Map changed to {current} - first blood + streaks reset")
 
@@ -6037,8 +6200,8 @@ class SpreeTab(QWidget):
         self._save_config()
 
     def _zone_lines_changed(self):
-        self._zone_line_player = self.zone_line_player_edit.text().strip() or "{player} takes {zone} for the {team} - first zone!"
-        self._zone_line_team = self.zone_line_team_edit.text().strip() or "{team} take {zone} - first zone of the map!"
+        self._zone_line_player = self.zone_line_player_edit.text().strip() or announce_lines.ZONE_LINE_PLAYER
+        self._zone_line_team = self.zone_line_team_edit.text().strip() or announce_lines.ZONE_LINE_TEAM
         self._save_config()
 
     def _toggle_lead(self, state):
@@ -6075,7 +6238,7 @@ class SpreeTab(QWidget):
         self._score_first_edits = {}
         for mode in score_lead.CAPS_MODES:
             edit = QLineEdit(self._score_first_lines[mode])
-            edit.setMaxLength(score_lead.CHAT_LIMIT)
+            edit.setMaxLength(announce_lines.HELPER_LIMIT)
             edit.editingFinished.connect(self._score_lines_changed)
             first_row.addWidget(edit, 1)
             self._score_first_edits[mode] = edit
@@ -6096,8 +6259,8 @@ class SpreeTab(QWidget):
         box.addWidget(self.score_lines_edit)
         self._show_score_lines()
         hint = QLabel("One line per row, picked at random. {team} = Joint Ops / Rebels ({player} in "
-                      "Deathmatch), {score} = the leader's score, {other} = the next best. Lines longer "
-                      f"than {score_lead.CHAT_LIMIT} characters once filled in are skipped. A tie is nobody's lead. Team "
+                      "Deathmatch), {score} = the leader's score, {other} = the next best. A line too long "
+                      "once filled in is skipped while a shorter one fits. A tie is nobody's lead. Team "
                       "Deathmatch and Deathmatch wait until a new leader has held it for "
                       f"{score_lead.HOLD_SECONDS[score_lead.DM]:.0f} seconds and say at most one lead "
                       f"line every {score_lead.MIN_GAP_SECONDS[score_lead.DM]:.0f} seconds.")
@@ -6154,41 +6317,49 @@ class SpreeTab(QWidget):
                                          self._score_lead_enabled.get(mode, False)):
             if isinstance(event, score_lead.FirstScore):
                 templates = [self._score_first_lines.get(mode, "")]
-            else:
+                colours = {"team": announce_lines.team_colour(event.team)}
+            elif mode in score_lead.TEAM_MODES:
                 templates = self._score_lead_lines.get(mode, [])
-            msg = score_lead.pick_line(templates, event, mode, self._lead_rng)
-            if not msg:
+                colours = {"team": announce_lines.team_colour(event.leader)}
+            else:                                       # Deathmatch: a player leads
+                templates = self._score_lead_lines.get(mode, [])
+                colours = {"player": announce_lines.NO_TEAM}
+                event = dataclasses.replace(event, leader=chat_markup.safe_name(str(event.leader)))
+            lines = [score_lead.fill(announce_lines.colour_names(announce_lines.auto_lead(t), colours),
+                                     event, mode)
+                     for t in templates if t.strip()]
+            if not lines:
                 continue
             if manual_mode.skip("Lead announcements"):
                 continue
-            submit_admin(
-                self,
-                lambda message=msg: self.server.send_chat(message),
-                lambda _result, message=msg: self.log_text.append(
-                    f"[{time.strftime('%H:%M:%S')}] LEAD: {message}"),
-                "Announce lead change",
-            )
+            self._say("LEAD", lines, "Announce lead change")
 
     def announce_zone_capture(self, event):
         """From the Bans tab's zone watch: the first capture of a map, and lead changes."""
         from wolfrat import zone_rules
+        whole = 10 ** 6                                 # _say makes it fit
+        colours = {"team": announce_lines.team_colour(event.team),
+                   "player": announce_lines.team_colour(event.team)}
         if isinstance(event, zone_rules.LeadEvent):
             if not self._lead_enabled:
                 return
-            msg = zone_rules.lead_line(event, random.choice(self._lead_lines))
+            lines = [zone_rules.lead_line(
+                event, announce_lines.colour_names(announce_lines.auto_lead(t), colours), whole)
+                for t in self._lead_lines]
+            first = None
         else:
             if not self._zone_capture_enabled or not getattr(event, "first", False):
                 return
-            msg = zone_rules.capture_line(event, self._zone_line_player, self._zone_line_team)
+            event = dataclasses.replace(event, player=chat_markup.safe_name(event.player or ""))
+            lines = [zone_rules.capture_line(
+                event,
+                announce_lines.colour_names(announce_lines.auto_lead(self._zone_line_player), colours),
+                announce_lines.colour_names(announce_lines.auto_lead(self._zone_line_team), colours),
+                whole)]
+            first = event.player or None
         if manual_mode.skip("Zone announcements"):
             return
-        submit_admin(
-            self,
-            lambda message=msg: self.server.send_chat(message),
-            lambda _result, message=msg: self.log_text.append(
-                f"[{time.strftime('%H:%M:%S')}] ZONE: {message}"),
-            "Announce first zone capture",
-        )
+        self._say("ZONE", lines, "Announce first zone capture", first=first)
 
     def _start_fast_poll(self):
         if not self._first_blood_enabled:
@@ -6288,7 +6459,8 @@ class SpreeTab(QWidget):
 
     def check_sprees(self, players):
         kd_enabled = self.messages_tab._kd_enabled
-        if not self._spree_enabled and not kd_enabled:
+        self._note_players(players)
+        if not self._spree_enabled and not kd_enabled and not self._spree_end_enabled:
             return
 
         # After a map change: once the list shows the new map's scores, count
@@ -6350,7 +6522,10 @@ class SpreeTab(QWidget):
                 self._announce_first_blood(name)
 
             if deaths > prev['deaths']:
+                ended = prev['streak']
                 prev['streak'] = 0
+                if self._spree_end_enabled and ended >= self._spree_end_min:
+                    self._spree_ended(name, ended)
             elif kills > prev['kills']:
                 gained = kills - prev['kills']
                 old_streak = prev['streak']
@@ -6363,19 +6538,11 @@ class SpreeTab(QWidget):
                         if old_streak < t <= new_streak:
                             if manual_mode.skip("Killing sprees"):
                                 break
-                            template = self._spree_thresholds[t]
-                            msg = template.replace('{player}', name)
-                            submit_admin(
-                                self,
-                                lambda message=msg: self.server.send_chat(
-                                    message
-                                ),
-                                lambda _result, message=msg: self.log_text.append(
-                                    f"[{time.strftime('%H:%M:%S')}] "
-                                    f"SPREE: {message}"
-                                ),
-                                "Announce killing spree",
-                            )
+                            step = sorted(self._spree_thresholds).index(t)
+                            line = announce_lines.fill(
+                                announce_lines.auto_spree(self._spree_thresholds[t], step),
+                                {"player": name}, {"player": self._team_colour(name)})
+                            self._say("SPREE", [line], "Announce killing spree", first=name)
                             break
 
             prev['kills'] = kills
@@ -6383,6 +6550,114 @@ class SpreeTab(QWidget):
 
             if kd_enabled and getattr(self.messages_tab, 'stats_store', None):
                 self.messages_tab.stats_store.update_player(name, kills, deaths, prev.get('streak', 0))
+
+    # ---- sending: the helper in colour, else the old way (announce_lines) -------------
+    def _note_players(self, players):
+        names, teams = [], {}
+        for p in players or []:
+            name = str(p.get('name', '')).strip()
+            if not name or str(p.get('id', '')) == '0':
+                continue
+            names.append(name)
+            teams[name] = p.get('team')
+        self._players_now, self._teams = names, teams
+
+    def _team_colour(self, name):
+        return announce_lines.team_colour(self._teams.get(name))
+
+    def _helper_ready(self):
+        try:
+            return bool(self.broadcast_ready())
+        except Exception:
+            return False
+
+    def _say(self, tag, lines, context, first=None):
+        """Say one of ``lines`` (filled, may hold colour codes) to everyone.
+        Through the helper when it is loaded: colour, 118 characters, any server.
+        Else admin CHAT SEND: colour + 118 on a long-chat server, the plain words
+        within 59 on a stock one.  ``first``: the player the line is about, the
+        first name tried for the helper's send."""
+        lines = [line for line in lines if line and line.strip()]
+        if not lines:
+            return
+        if self._helper_ready():
+            text = announce_lines.choose(lines, announce_lines.HELPER_LIMIT, True, self._lead_rng)
+            anchors = ([first] if first else []) + [n for n in self._players_now if n != first]
+            for anchor in anchors[:3]:
+                try:
+                    sent = self.broadcast_line(anchor, text)
+                except Exception:
+                    sent = False
+                if sent:
+                    self.log_text.append(f"[{time.strftime('%H:%M:%S')}] {tag}: {chat_markup.visible(text)}")
+                    wire_log(f"[SPREE] {tag} (helper, everyone): {text}")
+                    return
+        text = announce_lines.choose(lines, chat_limit(), extended_chat(), self._lead_rng)
+        submit_admin(
+            self,
+            lambda message=text: self.server.send_chat(message),
+            lambda _result, message=text: self.log_text.append(
+                f"[{time.strftime('%H:%M:%S')}] {tag}: {chat_markup.visible(message)}"),
+            context,
+        )
+
+    # ---- spree ended -------------------------------------------------------------------
+    def _spree_ended(self, name, kills):
+        """``name`` died with a ``kills`` streak.  With the server's memory read,
+        give it a moment to show the killer (the list can come first)."""
+        if self._end_memory_live:
+            QTimer.singleShot(self.SPREE_END_WAIT_MS, lambda: self._announce_spree_end(name, kills))
+        else:
+            self._announce_spree_end(name, kills)
+
+    def _announce_spree_end(self, name, kills):
+        if not self._spree_end_enabled or manual_mode.skip("Killing sprees"):
+            return
+        killer = None
+        found = self._recent_killers.pop(name.strip().lower(), None)
+        if found and time.monotonic() - found[1] <= self.KILLER_KEEP_SECONDS:
+            killer = found[0]
+        values = {"player": name, "kills": kills}
+        colours = {"player": self._team_colour(name)}
+        if killer and killer.strip().lower() != name.strip().lower():
+            values["killer"] = killer
+            colours["killer"] = self._team_colour(killer)
+            line = announce_lines.fill(announce_lines.auto_lead(self._spree_end_with_killer),
+                                       values, colours)
+        else:
+            line = announce_lines.fill(announce_lines.auto_lead(self._spree_end_without),
+                                       values, colours)
+        if "{killer}" in line:                          # an edited second line asking for one
+            return
+        self._say("SPREE ENDED", [line], "Announce spree ended", first=name)
+
+    def _start_end_watch(self, new_map):
+        if not self._spree_end_enabled:
+            return
+        self._end_memory.start(new_map=new_map)
+        if not self._end_timer.isActive():
+            self._end_timer.start()
+
+    def _stop_end_watch(self):
+        self._end_timer.stop()
+        self._end_memory.stop()
+        self._end_memory_live = False
+        self._recent_killers = {}
+
+    def _end_memory_tick(self):
+        """Once a second while "spree ended" is on: who killed whom, from the
+        server's memory (first_blood_memory, read-only)."""
+        if not self._spree_end_enabled:
+            self._stop_end_watch()
+            return
+        kills = self._end_memory.poll(skip=self._restoring)
+        self._end_memory_live = kills is not None
+        now = time.monotonic()
+        for kill in kills or []:
+            if kill.victim:
+                self._recent_killers[kill.victim.strip().lower()] = (kill.name, now)
+        self._recent_killers = {v: k for v, k in self._recent_killers.items()
+                                if now - k[1] <= self.KILLER_KEEP_SECONDS}
 
     def _announce_first_blood(self, name):
         """First blood to ``name`` (from the server's memory or the player list)."""
@@ -10984,6 +11259,11 @@ class MainWindow(QMainWindow):
         self.server._private_line = lambda name, text: self.rank_tone.queue_line(
             name, text, tone=-1, everyone=False)
         self.server._private_line_ready = self.rank_tone.ready
+        # Killing sprees, spree ended and lead lines: to everyone through the same
+        # helper, in colour, 118 characters on any server (Dale 2026-11-29).
+        self.spree_tab.broadcast_line = lambda name, text: self.rank_tone.queue_line(
+            name, text, tone=-1, everyone=True)
+        self.spree_tab.broadcast_ready = self.rank_tone.ready
         self.mods_tab.player_commands = lambda: mycmd.player_commands(
             vote=self.mods_tab._vote_enabled,
             skip=self.mods_tab._skip_enabled,

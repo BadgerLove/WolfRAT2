@@ -139,15 +139,16 @@ class ZoneWatch:
         return events
 
 
-def lead_line(event: LeadEvent, template: str) -> str:
+def lead_line(event: LeadEvent, template: str, limit: int = MAX_CHAT_LEN) -> str:
     return (template.replace("{team}", team_name(event.team))
                     .replace("{owned}", str(event.owned))
-                    .replace("{total}", str(event.total)))[:MAX_CHAT_LEN]
+                    .replace("{total}", str(event.total)))[:limit]
 
 
-def capture_line(event: CaptureEvent, template_with_player: str, template_without: str) -> str:
+def capture_line(event: CaptureEvent, template_with_player: str, template_without: str,
+                 limit: int = MAX_CHAT_LEN) -> str:
     """Fill a template; if it wants {player} and we have nobody, use the other."""
     template = template_with_player if event.player else template_without
     return (template.replace("{team}", team_name(event.team))
                     .replace("{zone}", event.name)
-                    .replace("{player}", event.player))[:MAX_CHAT_LEN]
+                    .replace("{player}", event.player))[:limit]
