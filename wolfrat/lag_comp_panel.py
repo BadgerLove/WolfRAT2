@@ -2,8 +2,8 @@
 
 Switches lag compensation on or off in the RUNNING game server (see
 lag_comp) and shows how it is doing, live: hits with it against hits plain
-JO would have given, per player, the best rewind the shots point to, and the
-past sessions.
+JO would have given, per player, the same bullets at other rewinds (what if),
+the knife, and the past sessions.
 
 Works on the Weather tab's server handle like the Live patches page: the
 Weather tab calls ``server_tick`` every poll (5 s) and ``no_server`` when there
@@ -66,6 +66,8 @@ _HELP = (
     "<br>• Rewind someone across a respawn."
     "<br>• Rewind anyone for a claymore: a claymore fires by itself, so plain JO "
     "decides its hits."
+    "<br>• Rewind someone riding with the shooter (the same helicopter, boat or truck): "
+    "on the shooter's screen they sit still beside them."
     "<br><br><b>The numbers.</b> Every shot from a rewound player is checked both ways. "
     "<i>Hits</i> counted, against <i>Without</i> = what plain JO would have given. "
     "<i>Saved</i> = hits only the rewind gave; <i>Cost</i> = shots that would have hit "
@@ -75,9 +77,9 @@ _HELP = (
     "its path against everyone, until it hits something or runs out. <i>Checks</i> counts "
     "those, so one bullet that flies a second adds about 60 and a full magazine can add "
     "a few thousand. Tens of thousands for a busy player is normal, not a fault."
-    "<br><br><b>Best rewind</b> looks at every shot that passed close to someone and finds "
-    "the rewind that lines it up best. Its middle value, minus the ping, is the <b>Extra</b> "
-    "that suits your players. <b>Use suggested</b> sets it (after 300 close shots)."
+    "<br><br><b>Knife.</b> A stab is checked the same way: if it reached someone on the "
+    "stabber's own screen, it counts. A stab that plain JO gives is never taken away. "
+    "<b>Watch</b> only counts what it would change; <b>Off</b> leaves the knife as plain JO."
     "<br><br><b>Auto-tune per player</b> learns each player's own Extra from their own "
     "bullets. Every close shot is also checked with that player's Extra 40 ms lower and "
     "40 ms higher. When one of them keeps hitting where the current Extra misses, the "
@@ -114,10 +116,34 @@ TUNE_ITEMS = (
 MENU_LOCK = "Use the server value for {name}"
 MENU_LEARN = "Let auto-tune learn {name}"
 MENU_FORGET = "Forget {name}'s learned Extra"
+# The knife (helper version 7).  The combo's items: (text, mode).
+KNIFE_ITEMS = (
+    ("Off - a stab is judged as in plain JO", lc.KNIFE_OFF),
+    ("Watch - count what it would change, move no stab", lc.KNIFE_WATCH),
+    ("On - a stab that reached someone on the stabber's screen counts", lc.KNIFE_ON),
+)
+KNIFE_HELP = ("A knife stab that reached someone on the stabber's own screen counts. "
+              "A stab that plain JO gives is never taken away.")
+KNIFE_WORDS = {lc.KNIFE_OFF: "Off", lc.KNIFE_WATCH: "Watch", lc.KNIFE_ON: "On"}
+KNIFE_CHANGED = "Knife: {before} -> {now}"            # the events log, one line a change
+# The knife line under the totals.  {head} = "Knife" (On) or "Knife (watching)".
+KNIFE_LINE = ("{head}: {stabs} - {plain:,} hit anyway, {rewound:,} only with lag comp "
+              "({moved:,} moved, {held:,} held back)")
+KNIFE_NONE_YET = {lc.KNIFE_WATCH: "Knife: watching, no stabs from rewound players yet.",
+                  lc.KNIFE_ON: "Knife: on, no stabs from rewound players yet."}
+KNIFE_OFF_LINE = "Knife: off - a stab is judged as in plain JO."
+KNIFE_NOT_AVAILABLE = "Knife: not available on this server (stabs stay as plain JO)."
+KNIFE_OLDER_HELPER = ("Knife: needs a newer lag compensation helper than this server runs. "
+                      "Tick the box again to load the new one.")
+# People riding with the shooter are left where they are (helper version 7).
+CREW_LINE = ("Riding with the shooter: {steps:,} checks left alone, {saved:,} hits kept off "
+             "crew mates")
+CREW_NOT_AVAILABLE = ("Riding with the shooter: not available on this server (crew mates "
+                      "are still rewound).")
 # Being shot at (helper version 2).  "Low" = shooters under the minimum ping
 # (never rewound), "Lag" = rewound shooters; % = hits / close shots.
 _BAND_COLUMNS = ["Target ping", "On", "Low shots", "Low hit %", "Lag shots", "Lag hit %",
-                 "Plain JO %", "Saved", "Cost", "Best"]
+                 "Plain JO %", "Saved", "Cost"]
 _TARGET_COLUMNS = ["Target", "Ping", "Low shots", "Low hit %", "Lag shots", "Lag hit %",
                    "Plain JO %", "Saved", "Cost"]
 TARGETS_HELP = (
@@ -128,7 +154,6 @@ TARGETS_HELP = (
     "<b>Low</b> = shooters under the minimum ping (plain JO, never rewound). "
     "<b>Lag</b> = rewound shooters, against where the target was on their screen; "
     "<b>Plain JO %</b> = the same shots as plain JO would have judged them. "
-    "<b>Best</b> = best rewind for shots at that band, minus the shooter's ping. "
     "If high-ping players really are harder to hit, their row shows a lower hit %.")
 
 
@@ -144,17 +169,13 @@ def _whatif_columns(offsets) -> list:
 
 def _pct(hits: int, close: int) -> str:
     return "-" if not close else "%.0f%%" % (hits * 100.0 / close)
-_HISTORY_COLUMNS = ["Started", "Min", "Setting", "Hits", "Without", "Gain", "Best"]
+_HISTORY_COLUMNS = ["Started", "Min", "Setting", "Hits", "Without", "Gain"]
 
 
 def _gain_text(hits: int, plain: int) -> str:
     if not plain:
         return "-" if not hits else "new"
     return "%+d%%" % round((hits - plain) * 100.0 / plain)
-
-
-def _signed(ms: Optional[int]) -> str:
-    return "-" if ms is None else ("%+d ms" % ms)
 
 
 # Claymore shrapnel (helper version 5): a claymore fires by itself, nobody aimed
@@ -176,6 +197,46 @@ def _claymore_notes(st: lc.State, s: lc.Stats) -> list:
     if s.has_v5 and not s.device_rule and st.ready:
         notes.append(CLAYMORE_RULE_OFF)
     return notes
+
+
+def _running(st: lc.State) -> bool:
+    """Lag compensation is running in the server (this WolfRAT's helper or another's)."""
+    return st.on or st.kind in (lc.OLD, lc.PARTIAL)
+
+
+def knife_line(st: lc.State, s: lc.Stats) -> str:
+    """The knife line under the totals ('' = no line).
+
+    It says what the helper in the server does (its own mode), not what the
+    page's selector asks for: the two differ for a moment after a click, and
+    for good on an older helper, which never does the knife.  While lag
+    compensation is not running it only shows numbers already counted."""
+    running = _running(st)
+    if not s.has_v7:
+        return KNIFE_OLDER_HELPER if running else ""
+    if not s.knife_ready:
+        # The helper fits this exe but did not find what the knife needs in it.
+        return KNIFE_NOT_AVAILABLE if running and st.ready else ""
+    if running and s.knife_mode == lc.KNIFE_OFF:
+        return KNIFE_OFF_LINE
+    if not s.knife_stabs:
+        return KNIFE_NONE_YET.get(s.knife_mode, KNIFE_OFF_LINE) if running else ""
+    stabs = "1 stab" if s.knife_stabs == 1 else f"{s.knife_stabs:,} stabs"
+    head = "Knife (watching)" if s.knife_mode == lc.KNIFE_WATCH else "Knife"
+    return KNIFE_LINE.format(head=head, stabs=stabs, plain=s.knife_plain,
+                             rewound=s.knife_rewound, moved=s.knife_moved, held=s.knife_held)
+
+
+def crew_line(st: lc.State, s: lc.Stats) -> str:
+    """The 'Riding with the shooter' line ('' = no line: an older helper, or
+    nothing counted yet)."""
+    if not s.has_v7:
+        return ""
+    if not s.crew_ready:
+        return CREW_NOT_AVAILABLE if _running(st) and st.ready else ""
+    if not s.crew_steps and not s.crew_saved:
+        return ""
+    return CREW_LINE.format(steps=s.crew_steps, saved=s.crew_saved)
 
 
 class LagCompPanel(QWidget):
@@ -222,11 +283,17 @@ class LagCompPanel(QWidget):
             self._reapply = bool(saved.get("reapply", True))
             tune_mode = int(saved.get("tune_mode", lc.DEFAULT_TUNE_MODE))
             extra_ms = int(saved.get("extra_ms", lc.DEFAULT_EXTRA_MS))
+        # The knife (version 7): a file from before it, or one with something
+        # else written there, gets the default (On).
+        try:
+            knife_mode = int(saved.get("knife_mode", lc.DEFAULT_KNIFE_MODE))
+        except (TypeError, ValueError):
+            knife_mode = lc.DEFAULT_KNIFE_MODE
         self._settings = lc.Settings(bool(saved.get("observe", False)),
                                      extra_ms,
                                      int(saved.get("max_ms", lc.DEFAULT_MAX_MS)),
                                      int(saved.get("min_ping_ms", lc.DEFAULT_MIN_PING_MS)),
-                                     tune_mode).clamp()
+                                     tune_mode, knife_mode).clamp()
         self._dirty = False             # a click waits to be written into the server
         self._retry_at = 0.0            # a failed switch-on tries again from then (0 = none)
         self._fail_since = 0.0          # when this run of failures began (0 = none)
@@ -330,6 +397,25 @@ class LagCompPanel(QWidget):
         self.max_spin.setSingleStep(50)
         self.max_spin.setSuffix(" ms")
         form.addRow("Maximum rewind:", self.max_spin)
+        self.knife_combo = QComboBox()
+        for text, mode in KNIFE_ITEMS:
+            self.knife_combo.addItem(text, mode)
+            self.knife_combo.setItemData(self.knife_combo.count() - 1, text,
+                                         Qt.ItemDataRole.ToolTipRole)
+        self.knife_combo.setToolTip(KNIFE_HELP)
+        # Sized like the Auto-tune combo: never the widest thing in the column.
+        self.knife_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.knife_combo.setMinimumContentsLength(24)
+        self.knife_combo.view().setMinimumWidth(
+            max(metrics.horizontalAdvance(text) for text, _ in KNIFE_ITEMS) + 32)
+        form.addRow("Knife:", self.knife_combo)
+        self.knife_note = QLabel(KNIFE_HELP)
+        self.knife_note.setWordWrap(True)
+        self.knife_note.setStyleSheet("font-size: 9pt; color: #c8b040;")
+        self.knife_note.setMinimumWidth(240)
+        self.knife_note.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        form.addRow(self.knife_note)
         box.addLayout(form)
         self.reapply_cb = QCheckBox("Put it back on by itself after a server restart")
         box.addWidget(self.reapply_cb)
@@ -347,20 +433,22 @@ class LagCompPanel(QWidget):
         self.totals_lbl.setTextFormat(Qt.TextFormat.RichText)
         self.totals_lbl.setStyleSheet("font-size: 11pt; color: #e0d070; padding: 4px;")
         stats_box.addWidget(self.totals_lbl)
-        self.tune_lbl = QLabel()
-        self.tune_lbl.setWordWrap(True)
-        self.tune_lbl.setTextFormat(Qt.TextFormat.RichText)
-        self.tune_lbl.setStyleSheet("font-size: 10pt; color: #c8b040; padding: 4px;")
-        stats_box.addWidget(self.tune_lbl)
+        # The knife and the crew rule (helper version 7), one line each; a line
+        # with nothing to say is hidden.
+        self.knife_lbl = QLabel()
+        self.crew_lbl = QLabel()
+        for lbl in (self.knife_lbl, self.crew_lbl):
+            lbl.setWordWrap(True)
+            lbl.setTextFormat(Qt.TextFormat.PlainText)
+            lbl.setStyleSheet("font-size: 10pt; color: #c8b040; padding: 4px;")
+            lbl.setVisible(False)
+            stats_box.addWidget(lbl)
         self.autotune_lbl = QLabel()
         self.autotune_lbl.setWordWrap(True)
         self.autotune_lbl.setTextFormat(Qt.TextFormat.RichText)
         self.autotune_lbl.setStyleSheet("font-size: 10pt; color: #90e090; padding: 4px;")
         stats_box.addWidget(self.autotune_lbl)
         buttons = QHBoxLayout()
-        self.suggest_btn = QPushButton("Use suggested")
-        self.suggest_btn.setEnabled(False)
-        buttons.addWidget(self.suggest_btn)
         self.reset_btn = QPushButton(RESET_TEXT)
         self.reset_btn.setEnabled(False)
         self.reset_btn.setToolTip(RESET_TIP_OFF)
@@ -394,7 +482,8 @@ class LagCompPanel(QWidget):
         log_group = QGroupBox("\U0001F4CB Live activity & auto-tune log")
         log_box = QVBoxLayout()
         log_note = QLabel(
-            "Timestamped log of every auto-tune move, setting change and 30 s snapshot "
+            "Timestamped log of every auto-tune move and setting change, and a snapshot "
+            "every 30 s while something is being counted "
             "(also saved to <code>wolfrat_lag_comp_events.log</code> &amp; <code>.jsonl</code>)."
         )
         log_note.setWordWrap(True)
@@ -471,8 +560,8 @@ class LagCompPanel(QWidget):
         self.tune_combo.currentIndexChanged.connect(self._setting_changed)
         self.min_spin.valueChanged.connect(self._setting_changed)
         self.max_spin.valueChanged.connect(self._setting_changed)
+        self.knife_combo.currentIndexChanged.connect(self._setting_changed)
         self.reapply_cb.toggled.connect(self._reapply_clicked)
-        self.suggest_btn.clicked.connect(self._use_suggested)
         self.reset_btn.clicked.connect(self._reset_clicked)
         self.copy_log_btn.clicked.connect(self._copy_log)
 
@@ -500,6 +589,8 @@ class LagCompPanel(QWidget):
             self.tune_combo.setCurrentIndex(max(0, idx))
             self.min_spin.setValue(self._settings.min_ping_ms)
             self.max_spin.setValue(self._settings.max_ms)
+            self.knife_combo.setCurrentIndex(
+                max(0, self.knife_combo.findData(self._settings.knife_mode)))
             self.reapply_cb.setChecked(self._reapply)
         finally:
             self._updating = False
@@ -530,16 +621,27 @@ class LagCompPanel(QWidget):
 
     def _settings_settled(self):
         mode_val = self.tune_combo.currentData()
+        knife_val = self.knife_combo.currentData()
         new = lc.Settings(self.observe_cb.isChecked(), self.extra_spin.value(),
                           self.max_spin.value(), self.min_spin.value(),
-                          lc.TUNE_OFF if mode_val is None else int(mode_val)).clamp()
+                          lc.TUNE_OFF if mode_val is None else int(mode_val),
+                          lc.DEFAULT_KNIFE_MODE if knife_val is None else int(knife_val)).clamp()
         if new == self._settings:
             return
+        before = self._settings
         self._settings = new
         self._save()
-        desc = lc.describe_setting(new)
-        self._log("Lag compensation: " + desc + ".")
-        self._events.note("Settings updated: " + desc, kind="settings")
+        if dataclasses.replace(new, knife_mode=before.knife_mode) != before:
+            desc = lc.describe_setting(new)
+            self._log("Lag compensation: " + desc + ".")
+            self._events.note("Settings updated: " + desc, kind="settings")
+        if new.knife_mode != before.knife_mode:
+            # The knife has its own line: the settings line does not carry it.
+            text = KNIFE_CHANGED.format(before=KNIFE_WORDS[before.knife_mode],
+                                        now=KNIFE_WORDS[new.knife_mode])
+            self._log("Lag compensation: " + text + ".")
+            self._events.note(text, kind="settings",
+                              knife_mode=lc.KNIFE_MODE_NAMES[new.knife_mode])
         self._show_event_log()
         if self._wish_on:
             self._dirty = True
@@ -551,16 +653,6 @@ class LagCompPanel(QWidget):
             return
         self._reapply = bool(on)
         self._save()
-
-    def _use_suggested(self):
-        st = self._state
-        if not st or not st.stats:
-            return
-        value = st.stats.suggested_extra()
-        if value is None:
-            return
-        self.extra_spin.setValue(max(-200, min(300, value)))
-        self._settings_settled()
 
     def _reset_clicked(self):
         if not self._pid:
@@ -822,9 +914,8 @@ class LagCompPanel(QWidget):
         self._show_reset_button(bool(st.shared))
         if not st.stats:
             self.totals_lbl.setText("No numbers yet - switch it on.")
-            self.tune_lbl.setText("")
+            self._show_knife(None, None)
             self.autotune_lbl.setText("")
-            self.suggest_btn.setEnabled(False)
             self.players_table.setRowCount(0)
             self.bands_table.setRowCount(0)
             self.targets_table.setRowCount(0)
@@ -845,6 +936,10 @@ class LagCompPanel(QWidget):
         now = time.time()
         snap_due = (now - self._last_record >= 30)
         settings = self._shown_settings(st)
+        # Nothing counted since the last snapshot, and the one that says so is
+        # written: neither the events log nor the history file is written again
+        # until something is (an empty server wrote both every 30 s for hours).
+        quiet = bool(snap_due and s.tests and not self._events.snapshot_wanted(self._pid, s))
         added_lines = self._events.record_poll(
             self._pid, s, settings, include_snapshot=snap_due, now=now)
         if added_lines:
@@ -854,7 +949,9 @@ class LagCompPanel(QWidget):
             self._show_event_log()
         tuned = (self._tuner.summary(self._settings.tune_mode, lc.server_extra(st),
                                      since=now - s.seconds) if s.has_v6 and st.on else None)
-        if snap_due and self._history.record(self._pid, s, settings, now, player_tune=tuned):
+        if quiet:
+            self._last_record = now         # look again in 30 s
+        elif snap_due and self._history.record(self._pid, s, settings, now, player_tune=tuned):
             self._last_record = now
             try:
                 self._history.save()
@@ -992,47 +1089,28 @@ class LagCompPanel(QWidget):
                 f"<br>Saved <b>{s.gained:,}</b> · cost <b>{s.lost:,}</b>{dead}"
                 f"<br><span style='font-size:9pt'>{minutes} min · {s.tests:,} bullet "
                 f"checks · server tick {s.tick_us / 1000:.1f} ms</span>{notes}"))
-        suggestion = s.suggested_extra()
-        if s.cal_median is None:
-            self.tune_lbl.setText("Best rewind: waiting for shots that pass close to someone.")
-        else:
-            text = (f"Best rewind: <b>ping {_signed(s.cal_median)}</b> "
-                    f"(middle half {_signed(s.cal_low)} to {_signed(s.cal_high)}), "
-                    f"from {s.cal_total:,} close shots.")
-            if suggestion is None:
-                text += " Suggestion after 300 close shots."
-            else:
-                text += f"<br>Suggested Extra: <b>{_signed(suggestion)}</b>"
-                if st.settings and suggestion == st.settings.extra_ms:
-                    text += " - that is what you have."
-            self.tune_lbl.setText(text)
-        self.suggest_btn.setEnabled(suggestion is not None and bool(st.settings) and
-                                    suggestion != st.settings.extra_ms)
+        self._show_knife(st, s)
         self.autotune_lbl.setText(self._tune_status_html(st, s))
+
+    def _show_knife(self, st: Optional[lc.State], s: Optional[lc.Stats]) -> None:
+        """The knife line and the 'Riding with the shooter' line (helper version
+        7); a line with nothing to say is hidden."""
+        for lbl, text in ((self.knife_lbl, knife_line(st, s) if s is not None else ""),
+                          (self.crew_lbl, crew_line(st, s) if s is not None else "")):
+            lbl.setText(text)
+            lbl.setVisible(bool(text))
 
     def _tune_status_html(self, st: lc.State, s: lc.Stats) -> str:
         """Auto-tune per player: who differs from the server value, who sits at
-        the top limit, who is locked.  Plus the retired server-wide auto-tune's
-        line while an older WolfRAT's helper still runs it."""
+        the top limit, who is locked.  (The retired server-wide auto-tune has no
+        line here any more; while an older WolfRAT's helper still applies its
+        value, the state line above says which Extra is in use.)"""
         if st.on or st.kind == lc.STOCK:
             lines = self._tuner.status_lines(lc.server_extra(st), self._settings.tune_mode,
                                              has_v6=s.has_v6, on_now=[p.name for p in s.players])
             parts = [html.escape(line) for line in lines]
         else:
             parts = []                      # another WolfRAT's helper: not this tuner's
-        if s.has_tuner and s.tune_mode != lc.TUNE_OFF:
-            head = "Server-wide auto-tune (retired, still on in this helper)"
-            if s.tune_median_ms is None:
-                parts.append(
-                    f"{head}: holding at <b>{_signed(s.tune_value_ms)}</b> - waiting for 450 "
-                    f"close shots in last 30 min (<b>{s.tune_samples:,} / 450</b> so far).")
-            else:
-                act = "applied live" if s.tune_mode == lc.TUNE_APPLY else "watched only"
-                parts.append(
-                    f"{head}, {act}: Extra <b>{_signed(s.tune_value_ms)}</b> · "
-                    f"rolling best <b>{_signed(s.tune_median_ms)}</b> "
-                    f"({s.tune_samples:,} shots over {s.tune_window_mins} min · "
-                    f"{s.tune_decisions} min decisions).")
         return "<br>".join(parts)
 
     def _show_players(self, s: lc.Stats, st: Optional[lc.State] = None):
@@ -1086,8 +1164,8 @@ class LagCompPanel(QWidget):
         self._fill(self.bands_table, [
             [b.label, str(b.players), f"{b.close_low:,}", _pct(b.hits_low, b.close_low),
              f"{b.close_lag:,}", _pct(b.hits_lag, b.close_lag),
-             _pct(b.plain_lag, b.close_lag_plain), f"{b.gained:,}", f"{b.lost:,}",
-             _signed(b.cal_median)] for b in bands])
+             _pct(b.plain_lag, b.close_lag_plain), f"{b.gained:,}", f"{b.lost:,}"]
+            for b in bands])
         rows = sorted(s.targets, key=lambda t: -t.ping)
         self._fill(self.targets_table, [
             [t.name, str(t.ping), f"{t.close_low:,}", _pct(t.hits_low, t.close_low),
@@ -1137,11 +1215,9 @@ class LagCompPanel(QWidget):
         rows = list(reversed(self._history.rows))
         self.history_table.setRowCount(len(rows))
         for r, h in enumerate(rows):
-            best = h.get("cal_median")
             cells = [h.get("started", ""), str(h.get("minutes", "")), h.get("setting", ""),
                      f"{h.get('hits', 0):,}", f"{h.get('plain_hits', 0):,}",
-                     _gain_text(h.get("hits", 0), h.get("plain_hits", 0)),
-                     "-" if best is None else "ping %+d" % best]
+                     _gain_text(h.get("hits", 0), h.get("plain_hits", 0))]
             for c, text in enumerate(cells):
                 self.history_table.setItem(r, c, QTableWidgetItem(text))
 
@@ -1173,7 +1249,8 @@ class LagCompPanel(QWidget):
         s = self._settings
         data = {"on": self._wish_on, "observe": s.observe, "extra_ms": s.extra_ms,
                 "max_ms": s.max_ms, "min_ping_ms": s.min_ping_ms,
-                "tune_mode": s.tune_mode, "reapply": self._reapply,
+                "tune_mode": s.tune_mode, "knife_mode": s.knife_mode,
+                "reapply": self._reapply,
                 "auto_enabled_once": self._auto_enabled_once,
                 "defaults_level": self._defaults_level}
         try:

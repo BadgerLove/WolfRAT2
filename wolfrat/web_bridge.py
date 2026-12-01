@@ -441,7 +441,7 @@ class PhoneBridge(QObject):
                 return
             panel.tune_combo.setCurrentIndex(panel.tune_combo.findData(mode))
             panel._settings_timer.stop()
-            panel._settings_settled()          # save, log, and write while on (as Use suggested)
+            panel._settings_settled()          # save, log, and write while on (as a click)
             replies.append(f"Auto-tune per player: {mode_name}.")
 
         def set_enabled():

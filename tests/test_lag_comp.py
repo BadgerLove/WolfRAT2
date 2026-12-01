@@ -210,12 +210,14 @@ def test_a_pending_reset_reads_as_cleared():
     assert s.players[0].tests == 0
 
 
-def test_suggestion_needs_enough_close_shots():
-    s = lc.Stats(cal_total=299, cal_median=37)
-    assert s.suggested_extra() is None
-    s.cal_total = 300
-    assert s.suggested_extra() == 40
-    assert lc.Stats(cal_total=900, cal_median=-14).suggested_extra() == -10
+def test_the_calibration_suggestion_is_gone():
+    """2026-12-01 tidy-up: the old calibration's "best rewind" misled (it read
+    +100 ms on a server whose what-if table peaks at +40 to +80).  Nothing
+    suggests an Extra from it any more; the histogram is still read from the
+    block, so older history rows and analysis scripts keep working."""
+    s = lc.Stats(cal_total=900, cal_median=37)
+    assert not hasattr(s, "suggested_extra")
+    assert (s.cal_total, s.cal_median) == (900, 37)
 
 
 def test_settings_are_kept_in_range():
@@ -529,8 +531,8 @@ def test_a_version_4_helpers_block_still_parses_as_version_4():
 
 def test_reading_a_version_4_helpers_block_falls_back_to_its_own_size():
     """This WolfRAT with a version 4 helper in the server (another install's, or
-    its own older one before the takeover): the whole block (50,980 bytes since
-    version 6) cannot be read, so the block's own 28,948 are, and it is still a
+    its own older one before the takeover): the whole block (51,084 bytes since
+    version 7) cannot be read, so the block's own 28,948 are, and it is still a
     version 4 block."""
     b = _v4(stats_since=1000, dead_hits=7, owner_pid=4242)
     _what_if(b, 5, 60, [5, 1, 2, 3, 9, 4, 4, 4])
@@ -545,8 +547,8 @@ def test_reading_a_version_4_helpers_block_falls_back_to_its_own_size():
             return data[address:address + size]
 
     raw = lc._read_block(Proc(), 0)
-    assert asked == [50980, 4, 28948]                  # all of it, its size, then that much
-    assert len(raw) == lc.SHARED_SIZE and raw[V4_BYTES:] == b"\0" * (50980 - V4_BYTES)
+    assert asked == [51084, 4, 28948]                  # all of it, its size, then that much
+    assert len(raw) == lc.SHARED_SIZE and raw[V4_BYTES:] == b"\0" * (51084 - V4_BYTES)
     block, s = lc.parse_stats(raw, now_ticks=2000)
     assert s.has_v4 and not s.has_v5 and s.dead_hits == 7 and s.what_if[5].steps == 60
     assert block.owner_pid == 4242
@@ -757,15 +759,14 @@ def _seat(b, slot, name, ping, entity=None, **tune):
 
 
 def test_version_6_block_layout_matches_the_spec():
-    assert lc.VERSION == 6
     assert [lc._OFF[k] for k in ("pt_apply", "pt_spread_ms", "reserved6", "player_tune")] == [
         28964, 28968, 28972, 28980]
     assert lc._OFF["pt_apply"] == lc._V5_SIZE == 28964             # nothing before it moves
     assert lc.ctypes.sizeof(lc._PlayerTune) == 88
     assert [getattr(lc._PlayerTune, k).offset for k in TUNE_FIELDS] == [
         0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56]
-    assert lc.SHARED_SIZE == lc._V6_SIZE == 28980 + 250 * 88 == V6_BYTES
-    assert lc.ctypes.sizeof(lc._Shared) == 50980
+    # What a version 6 helper's block measures, for good: version 7 comes after it.
+    assert lc._V6_SIZE == 28980 + 250 * 88 == V6_BYTES
     # Every older part where it was.
     assert (lc._V2_SIZE, lc._V3_SIZE, lc._V4_SIZE) == (26344, 28420, 28948)
 
@@ -1012,3 +1013,454 @@ def test_the_helpers_minutes_with_its_own_auto_tune_off_are_not_logged(tmp_path)
     on = _tuner_stats([1, 2, 3, 4])
     added = logger.record_poll(999, on, TUNED)
     assert len(added) == 1 and "Auto-tune min #4 [apply]" in added[0]
+
+
+# ------------------------------------------------- helper version 7 (2026-12-01)
+# The knife, and people riding with the shooter left where they are
+# (tmp/lagcomp-v7/SPEC.md): 104 bytes after the version 6 block, which must not
+# move.  WolfRAT writes knifeMode; everything else there is the helper's.
+import dataclasses  # noqa: E402
+
+# What a version 7 helper's block measures (its payload.c size assert).
+V7_BYTES = 51084
+# The spec's table: (field, offset, bytes).  Numbers on purpose, not lc._OFF.
+V7_LAYOUT = (("knife_mode", 50980, 4), ("knife_ready", 50984, 4), ("knife_stabs", 50988, 4),
+             ("knife_plain", 50992, 4), ("knife_rewound", 50996, 4), ("knife_moved", 51000, 4),
+             ("knife_held", 51004, 4), ("knife_what_if", 51008, 32), ("crew_ready", 51040, 4),
+             ("crew_steps", 51044, 4), ("crew_saved", 51048, 4), ("reserved7", 51052, 32))
+KNIFE_ZERO = (0, 0, 0, 0, 0, 0, 0)
+
+
+def _v7(**kw):
+    b = _v6(**kw)
+    b.version, b.size = 7, V7_BYTES
+    return b
+
+
+def _knife(s):
+    return (s.knife_mode, s.knife_ready, s.knife_stabs, s.knife_plain, s.knife_rewound,
+            s.knife_moved, s.knife_held)
+
+
+def _crew(s):
+    return (s.crew_ready, s.crew_steps, s.crew_saved)
+
+
+def test_version_7_block_layout_matches_the_spec():
+    assert lc.VERSION == 7
+    assert [(k, lc._OFF[k], getattr(lc._Shared, k).size) for k, _, _ in V7_LAYOUT] == \
+        list(V7_LAYOUT)
+    # They are the last fields, in the spec's order, with no gap between them.
+    assert [name for name, _ in lc._Shared._fields_][-len(V7_LAYOUT):] == \
+        [k for k, _, _ in V7_LAYOUT]
+    # knifeMode is the one signed field (int32_t); the others are uint32_t.
+    kinds = dict(lc._Shared._fields_)
+    assert kinds["knife_mode"] is lc.ctypes.c_int32
+    assert all(kinds[k] is lc.ctypes.c_uint32 for k, _, size in V7_LAYOUT[1:] if size == 4)
+    assert lc.ctypes.sizeof(kinds["knife_what_if"]) == 4 * lc.WHATIF_COLS == 32
+    # Nothing before it moves: the version 6 block ends where the knife begins.
+    assert lc._OFF["knife_mode"] == lc._V6_SIZE == V6_BYTES == 50980
+    assert lc._OFF["reserved7"] + 32 == lc._V7_SIZE == lc.SHARED_SIZE == V7_BYTES
+    assert lc.ctypes.sizeof(lc._Shared) == 51084
+    assert (lc._V2_SIZE, lc._V3_SIZE, lc._V4_SIZE, lc._V5_SIZE, lc._V6_SIZE) == (
+        26344, 28420, 28948, 28964, 50980)
+    assert lc._OFF["player_tune"] == 28980 and lc._OFF["pt_apply"] == 28964
+
+
+def test_version_7_numbers_are_read_from_the_specs_own_offsets():
+    """Bytes written where the helper's C code puts them, not through the
+    Python layout: a field in the wrong place here would read the wrong one."""
+    raw = bytearray(bytes(_v7(stats_since=1000, tests=900)))
+    struct.pack_into("<iIIIIII", raw, 50980, 1, 1, 12, 7, 3, 2, 1)
+    struct.pack_into("<8I", raw, 51008, 7, 1, 2, 9, 10, 10, 8, 5)
+    struct.pack_into("<III", raw, 51040, 1, 640, 61)
+    assert len(raw) == V7_BYTES
+    _, s = lc.parse_stats(bytes(raw), now_ticks=2000)
+    assert s.has_v7 and s.has_v6 and s.has_v5 and s.has_v4 and s.has_tuner and s.has_targets
+    assert _knife(s) == (lc.KNIFE_WATCH, 1, 12, 7, 3, 2, 1)
+    assert s.knife_what_if == [7, 1, 2, 9, 10, 10, 8, 5]
+    assert _crew(s) == (1, 640, 61)
+    assert s.tests == 900 and s.pt_spread_ms == 40             # the older parts as before
+
+
+def test_version_7_knife_and_crew_numbers():
+    b = _v7(stats_since=1000, knife_mode=lc.KNIFE_ON, knife_ready=1, knife_stabs=12,
+            knife_plain=7, knife_rewound=3, knife_moved=2, knife_held=1,
+            crew_ready=1, crew_steps=640, crew_saved=61)
+    _, s = lc.parse_stats(bytes(b), now_ticks=2000)
+    assert s.has_v7 and _knife(s) == (lc.KNIFE_ON, 1, 12, 7, 3, 2, 1) and _crew(s) == (1, 640, 61)
+    # An exe where the helper found neither: both say so, nothing is counted.
+    b.knife_ready = b.crew_ready = 0
+    _, s = lc.parse_stats(bytes(b), now_ticks=2000)
+    assert s.has_v7 and s.knife_ready == 0 and s.crew_ready == 0
+    # The helper does nothing for a mode that is not watch or on: read as off.
+    for odd in (3, 9, -1, 0x7FFFFFFF):
+        b.knife_mode = odd
+        _, s = lc.parse_stats(bytes(b), now_ticks=2000)
+        assert s.knife_mode == lc.KNIFE_OFF
+    assert lc.v7_record(s)["knife"]["mode"] == "off"
+
+
+def _full_v7():
+    """A version 7 block with something in every part, old and new."""
+    b = _v7(tests=900, hits=200, plain_hits=150, gained=60, lost=10, stats_since=1000,
+            dead_hits=7, near_steps=640, tracked_bots=40, device_steps=288, device_rule=1,
+            pt_apply=1, tune_value_ms=70, tune_samples=450, tune_decisions=33,
+            knife_mode=lc.KNIFE_ON, knife_ready=1, knife_stabs=12, knife_plain=7,
+            knife_rewound=3, knife_moved=2, knife_held=1, crew_ready=1, crew_steps=640,
+            crew_saved=61)
+    for i, n in enumerate([7, 1, 2, 9, 10, 10, 8, 5]):
+        b.knife_what_if[i] = n
+    _seat(b, 3, b"ez", 45, want_hash=99, center_ms=70, steps=900, down_wins=5)
+    b.targets[3].close_lag = 77
+    b.band_totals[0].close_lag, b.band_totals[0].hits_lag = 100, 30
+    b.band_totals[0].close_lag_plain, b.band_totals[0].plain_lag = 100, 25
+    b.bot_totals.close_lag = 300
+    _what_if(b, 2, 500, [100, 90, 110, 130, 150, 140, 120, 80])
+    return b
+
+
+@pytest.mark.parametrize("version, size", [(1, 16700), (2, 26344), (3, 28420), (4, 28948),
+                                           (5, 28964), (6, 50980)])
+def test_an_older_helpers_block_reads_the_same_whatever_lies_past_its_end(version, size):
+    """Versions 1 to 6 read exactly as before: what a block holds is decided by
+    the version and the size it states, never by bytes past its end (there the
+    helper keeps other things), and never the knife."""
+    b = _full_v7()
+    b.version, b.size = version, size
+    own = bytes(b)[:size]                                       # all that helper's block holds
+    _, want = lc.parse_stats(own, now_ticks=2000)
+    assert (want.has_targets, want.has_tuner, want.has_v4, want.has_v5, want.has_v6) == tuple(
+        version >= n for n in (2, 3, 4, 5, 6))
+    assert not want.has_v7 and _knife(want) == KNIFE_ZERO and _crew(want) == (0, 0, 0)
+    assert want.knife_what_if == [] and want.knife_mode == lc.KNIFE_OFF
+    assert (want.tests, want.hits, want.plain_hits) == (900, 200, 150)
+    assert len(want.players) == 1 and want.players[0].name == "ez"
+    for raw in (own + b"\xa5" * (V7_BYTES - size), bytes(b)):   # junk, or knife numbers, after it
+        _, got = lc.parse_stats(raw, now_ticks=2000)
+        assert got == want
+    # What each version adds is still there.
+    if version >= 2:
+        assert want.targets[0].close_lag == 77 and want.bands[0].hits_lag == 30
+    if version >= 3:
+        assert (want.tune_value_ms, want.tune_samples, want.tune_decisions) == (70, 450, 33)
+    if version >= 4:
+        assert want.bot_totals.close_lag == 300 and want.what_if[2].hits[4] == 150
+        assert (want.dead_hits, want.near_steps) == (7, 640)
+    if version >= 5:
+        assert (want.device_steps, want.device_rule) == (288, 1)
+    if version >= 6:
+        assert want.pt_apply == 1 and want.player_tune[0].counters()[0] == 900
+
+
+def test_a_block_that_says_7_but_is_not_that_big_is_read_as_version_6():
+    b = _full_v7()
+    b.size = V6_BYTES
+    _, s = lc.parse_stats(bytes(b), now_ticks=2000)
+    assert s.has_v6 and not s.has_v7 and _knife(s) == KNIFE_ZERO and _crew(s) == (0, 0, 0)
+    assert s.player_tune[0].steps == 900
+    # The same for a read that came back short of the new part.
+    b.size = V7_BYTES
+    _, s = lc.parse_stats(bytes(b)[:V6_BYTES], now_ticks=2000)
+    assert s.has_v6 and not s.has_v7 and s.knife_stabs == 0
+    # And a version 6 helper's block is version 6 with or without its last byte read.
+    b.version, b.size = 6, V6_BYTES
+    _, s = lc.parse_stats(bytes(b)[:V6_BYTES], now_ticks=2000)
+    assert s.has_v6 and not s.has_v7
+
+
+def test_reading_a_version_6_helpers_block_falls_back_to_its_own_size():
+    """The released helper (version 6, 50,980 bytes) in the server and this
+    WolfRAT reading it: the 51,084 bytes cannot be read, the block's own are."""
+    b = _full_v7()
+    b.version, b.size = 6, V6_BYTES
+    data = bytes(b)[:V6_BYTES]
+    asked = []
+
+    class Proc:
+        def read(self, address, size):
+            asked.append(size)
+            if address + size > len(data):
+                raise lc.LagCompError("past the end")
+            return data[address:address + size]
+
+    raw = lc._read_block(Proc(), 0)
+    assert asked == [51084, 4, 50980]
+    assert len(raw) == lc.SHARED_SIZE and raw[V6_BYTES:] == b"\0" * 104
+    _, s = lc.parse_stats(raw, now_ticks=2000)
+    assert s.has_v6 and not s.has_v7 and s.player_tune[0].steps == 900 and s.pt_apply == 1
+
+
+def test_a_pending_reset_clears_the_knife_and_crew_counters_and_keeps_the_rest():
+    b = _full_v7()
+    b.knife_mode = lc.KNIFE_WATCH
+    b.reset_seq, b.seen_reset_seq = 2, 1
+    block, s = lc.parse_stats(bytes(b), now_ticks=5000)
+    assert s.has_v7 and _knife(s) == (lc.KNIFE_WATCH, 1, 0, 0, 0, 0, 0)
+    assert s.knife_what_if == [0] * 8 and _crew(s) == (1, 0, 0)
+    # Not counts: the mode is WolfRAT's, the two "ready" flags what the helper found.
+    assert (block.knife_mode, block.knife_ready, block.crew_ready) == (lc.KNIFE_WATCH, 1, 1)
+    b.seen_reset_seq = 2                               # nothing pending: the numbers stand
+    _, s = lc.parse_stats(bytes(b), now_ticks=5000)
+    assert _knife(s) == (lc.KNIFE_WATCH, 1, 12, 7, 3, 2, 1) and _crew(s) == (1, 640, 61)
+    assert s.knife_what_if == [7, 1, 2, 9, 10, 10, 8, 5]
+
+
+def test_the_knife_mode_writer():
+    assert (lc.KNIFE_OFF, lc.KNIFE_WATCH, lc.KNIFE_ON) == (0, 1, 2)
+    mem = _Recorder()
+    for mode in (lc.KNIFE_WATCH, lc.KNIFE_ON, lc.KNIFE_OFF, 9, -4):
+        lc.write_knife_mode(mem, 0x5000, mode)
+    at = 0x5000 + 50980
+    assert mem.writes == [(at, b"\x01\0\0\0"), (at, b"\x02\0\0\0"), (at, b"\0\0\0\0"),
+                          (at, b"\x02\0\0\0"), (at, b"\0\0\0\0")]     # kept in 0..2
+
+
+class _HeadProc:
+    """A helper's block as _write_settings sees it: its version and size, and
+    every write in order."""
+
+    def __init__(self, version, size):
+        self.head = struct.pack("<II", version, size)
+        self.order = []
+
+    def read(self, address, size):
+        assert (address, size) == (0x5000 + 4, 8)
+        return self.head
+
+    def write(self, address, data):
+        self.order.append((address - 0x5000, bytes(data)))
+
+    @property
+    def writes(self):
+        return dict(self.order)
+
+
+def test_the_knife_mode_goes_in_with_the_other_settings():
+    for mode in (lc.KNIFE_OFF, lc.KNIFE_WATCH, lc.KNIFE_ON):
+        proc = _HeadProc(7, V7_BYTES)
+        lc._write_settings(proc, 0x5000,
+                           lc.Settings(False, 70, 300, 0, lc.TUNE_WATCH, mode), True)
+        assert proc.writes[50980] == struct.pack("<i", mode)
+        assert struct.unpack("<iiii", proc.writes[lc._OFF["observe"]]) == (0, 70, 300, 0)
+        assert proc.writes[lc._OFF["tune_mode"]] == b"\0\0\0\0"      # the retired tuner: off
+        # In before the helper is told it is enabled.
+        assert [a for a, _ in proc.order][-2:] == [50980, lc._OFF["enabled"]]
+    # "Watch only" changes no hit: the knife is written as Watch at most.
+    proc = _HeadProc(7, V7_BYTES)
+    lc._write_settings(proc, 0x5000, lc.Settings(True, 70, 300, 0, knife_mode=lc.KNIFE_ON), True)
+    assert proc.writes[50980] == b"\x01\0\0\0"
+    assert lc.knife_mode_for(lc.Settings(True, knife_mode=lc.KNIFE_OFF)) == lc.KNIFE_OFF
+    assert lc.knife_mode_for(lc.Settings(False, knife_mode=lc.KNIFE_ON)) == lc.KNIFE_ON
+
+
+def test_the_knife_mode_is_never_written_into_an_older_helpers_block():
+    """Past the end of a version 6 block is that helper's other memory."""
+    for version, size in ((6, V6_BYTES), (5, V5_BYTES), (4, V4_BYTES), (3, lc._V3_SIZE),
+                          (2, lc._V2_SIZE), (7, V6_BYTES)):          # the last: says 7, too small
+        proc = _HeadProc(version, size)
+        lc._write_settings(proc, 0x5000, lc.Settings(knife_mode=lc.KNIFE_ON), True)
+        assert 50980 not in proc.writes and all(a < size for a, _ in proc.order)
+        assert proc.writes[lc._OFF["enabled"]] == b"\x01\0\0\0"
+
+
+def test_the_knife_setting_its_default_and_what_it_leaves_alone():
+    assert lc.DEFAULT_KNIFE_MODE == lc.KNIFE_ON == lc.Settings().knife_mode == 2
+    assert lc.Settings(False, 70, 300, 0, lc.TUNE_WATCH).knife_mode == lc.KNIFE_ON
+    assert lc.Settings(knife_mode=7).clamp().knife_mode == lc.KNIFE_ON
+    assert lc.Settings(knife_mode=-3).clamp().knife_mode == lc.KNIFE_OFF
+    on = lc.Settings(False, 70, 300, 0, lc.TUNE_WATCH, lc.KNIFE_ON)
+    off = dataclasses.replace(on, knife_mode=lc.KNIFE_OFF)
+    assert on != off and on.same_core(off)                       # the counters carry on
+    # The one-line description (state line, history, phone) does not carry it.
+    assert lc.describe_setting(on) == lc.describe_setting(off) == \
+        "ping +70 ms (auto-tune per player: watch), none under 0, max 300"
+
+
+def test_the_recommended_settings_steps_are_as_they_were():
+    """The knife's default comes from DEFAULT_KNIFE_MODE, not from a step: no
+    install is 'moved', and the level stays 2."""
+    assert lc.SETTINGS_LEVEL == 2
+    assert lc.SETTINGS_STEPS == (
+        (1, {"tune_mode": (lc.TUNE_APPLY, lc.TUNE_WATCH), "max_ms": (400, 300),
+             "min_ping_ms": (80, 0)}),
+        (2, {"tune_mode": (lc.TUNE_APPLY, lc.TUNE_WATCH)}))
+    out, moved = lc.apply_settings_steps({"defaults_level": 2, "knife_mode": lc.KNIFE_WATCH})
+    assert out == {"defaults_level": 2, "knife_mode": lc.KNIFE_WATCH} and moved == []
+    out, moved = lc.apply_settings_steps({})
+    assert "knife_mode" not in out and moved == []
+
+
+# ------------------------------- the snapshot: knife and crew in, old figures out
+def _v7_stats():
+    b = _full_v7()
+    b.bot_totals.close_lag = 0                         # no bots part in the message
+    zero = -lc.BIN_MIN // lc.BIN_MS
+    b.cal[zero + 12] = b.cal_total = 500               # the old calibration: "best +100 ms"
+    b.band_cal[0][zero + 12] = b.band_cal_total[0] = 9
+    b.tune_median_ms, b.tune_have_median = 100, 1
+    return lc.parse_stats(bytes(b), now_ticks=61000)[1]
+
+
+KNIFE_RECORD = {"mode": "on", "ready": 1, "stabs": 12, "plain": 7, "rewound": 3, "moved": 2,
+                "held": 1, "what_if": [7, 1, 2, 9, 10, 10, 8, 5]}
+CREW_RECORD = {"ready": 1, "steps": 640, "saved": 61}
+# What the analysis scripts read from a snapshot line (SPEC.md section 4).
+SNAPSHOT_KEYS = ("players", "targets", "bands", "what_if", "player_tune", "near_steps",
+                 "device_steps", "device_hits", "device_rule", "dead_hits", "dead_plain_hits",
+                 "tests", "hits", "plain_hits", "gained", "lost", "tick_ms", "seconds", "pid",
+                 "setting")
+RETIRED_KEYS = ("tune_samples", "tune_decisions", "tune_median_ms", "tune_value_ms")
+
+
+def _last_snapshot(tmp_path):
+    rows = [json.loads(line) for line in (tmp_path / "wolfrat_lag_comp_events.jsonl").read_text(
+        encoding="utf-8").splitlines()]
+    return [r for r in rows if r["kind"] == "snapshot"][-1]
+
+
+def test_the_snapshot_gets_knife_and_crew_and_loses_the_old_best_figures(tmp_path):
+    s = _v7_stats()
+    assert s.cal_median == 100 and s.bands[0].cal_median == 100      # still read from the block
+    assert (s.tune_median_ms, s.tune_samples, s.tune_decisions) == (100, 450, 33)
+    settings = lc.Settings(False, 70, 300, 0, lc.TUNE_WATCH)
+    logger = lc.EventLogger(str(tmp_path))
+    line = logger.record_poll(77, s, settings, include_snapshot=True, now=1_700_000_000)[-1]
+    text = line.split("] ", 1)[1]
+    assert text == ("Snapshot (1m): 200 hits vs 150 plain (+33%), saved 60 / cost 10, "
+                    "active Extra +70 ms [per player: watch] | Bands under 80: lag 30%/plain 25%")
+    assert "best" not in text.lower() and "+100" not in text and "shots" not in text
+    snap = _last_snapshot(tmp_path)
+    assert snap["message"] == text
+    assert snap["knife"] == KNIFE_RECORD and snap["crew"] == CREW_RECORD
+    assert not any(k in snap for k in RETIRED_KEYS)
+    assert all(k in snap for k in SNAPSHOT_KEYS)
+    assert (snap["tests"], snap["near_steps"], snap["pid"]) == (900, 640, 77)
+    assert snap["player_tune"][0]["name"] == "ez" and snap["player_tune_mode"] == "watch"
+    # The history row gets the two objects as well.
+    book = lc.HistoryBook(str(tmp_path / "h.json"))
+    assert book.record(77, s, settings, now=1_700_000_000)
+    assert book.rows[0]["knife"] == KNIFE_RECORD and book.rows[0]["crew"] == CREW_RECORD
+
+
+def test_a_version_6_snapshot_has_no_knife_and_no_crew(tmp_path):
+    b = _full_v7()
+    b.version, b.size = 6, V6_BYTES
+    s = lc.parse_stats(bytes(b), now_ticks=61000)[1]
+    logger = lc.EventLogger(str(tmp_path))
+    logger.record_poll(5, s, lc.Settings(), include_snapshot=True, now=1_700_000_000)
+    snap = _last_snapshot(tmp_path)
+    assert "knife" not in snap and "crew" not in snap
+    assert "player_tune" in snap and not any(k in snap for k in RETIRED_KEYS)
+    book = lc.HistoryBook(str(tmp_path / "h.json"))
+    book.record(5, s, lc.Settings(), now=1_700_000_000)
+    assert "knife" not in book.rows[0] and "crew" not in book.rows[0]
+    assert "player_tune" in book.rows[0]
+
+
+def test_the_knife_mode_in_the_snapshot_is_what_the_helper_holds():
+    s = lc.Stats(has_v7=True, knife_mode=lc.KNIFE_WATCH)
+    assert lc.v7_record(s)["knife"]["mode"] == "watch"
+    assert lc.v7_record(lc.Stats(has_v7=True))["knife"]["mode"] == "off"
+    assert lc.v7_record(lc.Stats(has_v7=True))["crew"] == {"ready": 0, "steps": 0, "saved": 0}
+
+
+# ------------------------------------- no snapshot while nothing is counted
+# The events log reached 166 MB: an empty server wrote the same snapshot every
+# 30 s.  Now: nothing counted since the last one written = one more (so the log
+# shows the server went quiet), then none until something is counted again.
+def _counted(tests=900, near=640, stabs=0, names=("ez", "A-99"), since=0x10, seconds=600):
+    s = lc.Stats(tests=tests, hits=200, plain_hits=150, since=since, seconds=seconds,
+                 near_steps=near, knife_stabs=stabs)
+    s.players = [lc.PlayerStats(i, n, 60, 130, 10, 2, 1, 1, 0) for i, n in enumerate(names)]
+    return s
+
+
+class _Polls:
+    def __init__(self, tmp_path, pid=77):
+        self.logger, self.pid, self.at = lc.EventLogger(str(tmp_path)), pid, 1_700_000_000
+
+    def __call__(self, stats, pid=None):
+        """One 30 s poll; the number of snapshot lines it wrote."""
+        self.at += 30
+        return len(self.logger.record_poll(pid or self.pid, stats, lc.Settings(),
+                                           include_snapshot=True, now=self.at))
+
+
+def test_no_snapshot_while_nothing_is_counted(tmp_path):
+    poll = _Polls(tmp_path)
+    assert poll(_counted()) == 1                       # the first one
+    assert poll(_counted(seconds=630)) == 1            # nothing new: once more, "gone quiet"
+    assert [poll(_counted(seconds=660 + 30 * i)) for i in range(20)] == [0] * 20
+    assert poll(_counted(tests=901)) == 1              # one bullet check: written again
+    assert poll(_counted(tests=901)) == 1              # quiet again: one more, then none
+    assert poll(_counted(tests=901)) == 0 and poll(_counted(tests=901)) == 0
+    rows = (tmp_path / "wolfrat_lag_comp_events.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(rows) == 4 and all(json.loads(r)["kind"] == "snapshot" for r in rows)
+    assert (tmp_path / "wolfrat_lag_comp_events.log").read_text(
+        encoding="utf-8").count("Snapshot") == 4
+
+
+@pytest.mark.parametrize("change", [
+    {"tests": 901}, {"near": 641}, {"stabs": 1}, {"names": ("ez",)},
+    {"names": ("ez", "A-99", "New")}, {"names": ("ez", "Other")}, {"since": 0x99}])
+def test_anything_counted_or_anyone_joining_or_leaving_brings_the_snapshot_back(tmp_path, change):
+    poll = _Polls(tmp_path)
+    assert [poll(_counted()) for _ in range(4)] == [1, 1, 0, 0]
+    assert [poll(_counted(**change)) for _ in range(4)] == [1, 1, 0, 0]
+    assert [poll(_counted()) for _ in range(3)] == [1, 1, 0]            # and back again
+
+
+def test_the_idle_rule_is_per_server_and_never_writes_an_empty_session(tmp_path):
+    poll = _Polls(tmp_path)
+    assert [poll(_counted()) for _ in range(3)] == [1, 1, 0]
+    assert poll(_counted(), pid=555) == 1              # another server process: its own
+    # Nothing counted at all yet (tests 0): no snapshot, as before.
+    assert [poll(_counted(tests=0)) for _ in range(3)] == [0, 0, 0]
+    # The same players in another order are the same players.
+    quiet = _Polls(tmp_path)
+    assert [quiet(_counted(names=("ez", "A-99"))), quiet(_counted(names=("A-99", "ez"))),
+            quiet(_counted(names=("ez", "A-99")))] == [1, 1, 0]
+
+
+def test_a_wolfrat_that_has_just_started_writes_its_first_snapshot(tmp_path):
+    first = _Polls(tmp_path)
+    assert [first(_counted()) for _ in range(3)] == [1, 1, 0]
+    again = _Polls(tmp_path)                           # WolfRAT restarted, the server is still quiet
+    assert [again(_counted()) for _ in range(4)] == [1, 1, 0, 0]
+
+
+def test_a_poll_without_a_snapshot_due_changes_nothing_about_the_rule(tmp_path):
+    logger = lc.EventLogger(str(tmp_path))
+    s = _counted()
+    assert logger.snapshot_wanted(77, s)
+    assert logger.record_poll(77, s, lc.Settings(), include_snapshot=False) == []
+    assert logger.snapshot_wanted(77, s)               # still to be written
+    assert len(logger.record_poll(77, s, lc.Settings(), include_snapshot=True)) == 1
+    assert logger.snapshot_wanted(77, s)               # the "gone quiet" one
+    assert len(logger.record_poll(77, s, lc.Settings(), include_snapshot=True)) == 1
+    assert not logger.snapshot_wanted(77, s)
+    assert not logger.snapshot_wanted(77, _counted(tests=0))
+    assert lc.snapshot_mark(77, s) == (77, 0x10, 900, 640, 0, ("A-99", "ez"))
+
+
+# --------------------------------------- nothing else shows a "best" figure
+def test_mycomp_and_the_phone_pages_show_no_best_figure():
+    import pathlib
+    s = _v7_stats()
+    state = lc.State(lc.ON, settings=lc.Settings(False, 70, 300, 0), stats=s)
+    s.players[0].tests, s.players[0].hits, s.players[0].plain_hits = 5000, 148, 120
+    s.players[0].gained, s.players[0].lost, s.players[0].rewind_ms = 40, 12, 115
+    line = lc.mycomp_line(state, "ez")
+    assert line == "ez P45 R115 Hits 148 +28 comp (+23%)"
+    assert "best" not in line.lower() and "+100" not in line
+    # The Web Admin's lag comp card shows on / off, the state line and the
+    # auto-tune mode: no calibration figure, no retired tuner counter.
+    package = pathlib.Path(lc.__file__).parent
+    for path in [package / "web_bridge.py", package / "web_state.py",
+                 *sorted((package / "web_templates").glob("*.js")),
+                 *sorted((package / "web_templates").glob("*.html"))]:
+        text = path.read_text(encoding="utf-8").lower()
+        for word in ("cal_median", "best rewind", "suggested extra", "tune_samples",
+                     "tune_decisions", "tune_median", "tune_value"):
+            assert word not in text, f"{word} in {path.name}"
