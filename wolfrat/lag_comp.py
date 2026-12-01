@@ -545,7 +545,8 @@ class Stats:
     seconds: int = 0
     tick_us: int = 16000
     cal_total: int = 0
-    cal_median: Optional[int] = None       # best rewind - ping, ms
+    cal_median: Optional[int] = None       # the old calibration (best rewind - ping, ms):
+                                           # still read, no longer shown (2026-12-01)
     cal_low: Optional[int] = None          # quartiles
     cal_high: Optional[int] = None
     players: list = field(default_factory=list)
@@ -599,12 +600,6 @@ class Stats:
         if not self.plain_hits:
             return None
         return (self.hits - self.plain_hits) * 100.0 / self.plain_hits
-
-    def suggested_extra(self, minimum_shots: int = 300) -> Optional[int]:
-        """The calibration median rounded to 10 ms, once there are enough shots."""
-        if self.cal_median is None or self.cal_total < minimum_shots:
-            return None
-        return int(round(self.cal_median / 10.0)) * 10
 
     def what_if_best(self, min_ping_ms: int = 0) -> tuple:
         """(bullets, best columns) over the shooter bands at or above the

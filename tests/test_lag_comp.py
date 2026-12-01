@@ -210,12 +210,14 @@ def test_a_pending_reset_reads_as_cleared():
     assert s.players[0].tests == 0
 
 
-def test_suggestion_needs_enough_close_shots():
-    s = lc.Stats(cal_total=299, cal_median=37)
-    assert s.suggested_extra() is None
-    s.cal_total = 300
-    assert s.suggested_extra() == 40
-    assert lc.Stats(cal_total=900, cal_median=-14).suggested_extra() == -10
+def test_the_calibration_suggestion_is_gone():
+    """2026-12-01 tidy-up: the old calibration's "best rewind" misled (it read
+    +100 ms on a server whose what-if table peaks at +40 to +80).  Nothing
+    suggests an Extra from it any more; the histogram is still read from the
+    block, so older history rows and analysis scripts keep working."""
+    s = lc.Stats(cal_total=900, cal_median=37)
+    assert not hasattr(s, "suggested_extra")
+    assert (s.cal_total, s.cal_median) == (900, 37)
 
 
 def test_settings_are_kept_in_range():

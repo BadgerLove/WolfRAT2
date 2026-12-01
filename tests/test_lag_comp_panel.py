@@ -149,7 +149,9 @@ def test_being_shot_at_tables(qtbot, tmp_path, monkeypatch):
     assert p.bands_table.rowCount() == 3
     assert p.bands_table.item(2, 0).text() == "150+"
     assert p.bands_table.item(2, 3).text() == "25%"
-    assert p.bands_table.item(2, 9).text() == "+72 ms"
+    # The old calibration's "Best" column is gone (tidy-up 2026-12-01).
+    assert p.bands_table.columnCount() == 9 and "Best" not in _header(p.bands_table)
+    assert all("+72" not in p.bands_table.item(2, c).text() for c in range(9))
     assert p.bands_table.item(0, 3).text() == "-"            # nothing counted
     assert p.targets_table.item(0, 0).text() == "Far"
     assert p.targets_table.item(0, 5).text() == "40%"
@@ -179,8 +181,10 @@ def test_autotune_status_and_live_log_on_panel(qtbot, tmp_path, monkeypatch):
     s.tune_log = [lc.TuneStep(5, 10000, 63, 65, 68, 1140, 24)]
     p = _panel(qtbot, tmp_path, monkeypatch, state)
     p._refresh_stats(force=True)
-    assert "+65 ms" in p.autotune_lbl.text()
-    assert "rolling best" in p.autotune_lbl.text()
+    # The retired server-wide tuner has no line on the page any more (tidy-up
+    # 2026-12-01); a decision its helper really took is still logged.
+    assert "Server-wide" not in p.autotune_lbl.text()
+    assert "rolling best" not in p.autotune_lbl.text() and "1,140" not in p.autotune_lbl.text()
     assert "Auto-tune min #5" in p.event_log_edit.toPlainText()
 
 
@@ -268,7 +272,7 @@ def test_version_4_being_shot_at_has_a_bots_row(qtbot, tmp_path, monkeypatch):
     p._refresh_stats(force=True)
     assert p.bands_table.rowCount() == 4
     row = [p.bands_table.item(3, c).text() for c in range(p.bands_table.columnCount())]
-    assert row == ["Bots (AI)", "40", "0", "-", "300", "40%", "30%", "40", "10", "-"]
+    assert row == ["Bots (AI)", "40", "0", "-", "300", "40%", "30%", "40", "10"]
     assert p.bands_table.minimumHeight() == 134                # room for the fourth row
 
 
@@ -1161,8 +1165,7 @@ def test_a_helper_still_running_the_old_server_wide_auto_tune_gets_it_switched_o
     monkeypatch.setattr(lc, "turn_on", turn_on)
     p._pid = _Mem.pid
     p._refresh_stats(force=True)
-    assert "Server-wide auto-tune (retired, still on in this helper), applied live: Extra " \
-        "<b>+65 ms</b>" in p.autotune_lbl.text()
+    assert "Server-wide" not in p.autotune_lbl.text()   # no line of its own (tidy-up 12-01)
     p.server_tick(_Mem(), writable=False)               # no write access: nothing, no hold-up
     assert calls == []
     assert "ping +65 ms (server-wide auto from +70) (auto-tune per player: watch)" in \
@@ -1229,4 +1232,402 @@ def test_page_with_the_own_extra_column_still_fits_1024x768(qtbot, tmp_path, mon
     left = [g.minimumSizeHint().width() for g in p.findChildren(QGroupBox)
             if g.parent() is session.parent() and g is not session]
     assert session.minimumSizeHint().width() <= max(left)
+    tabs.hide()
+
+
+# ------------------------------------------- helper version 7 (2026-12-01)
+# tmp/lagcomp-v7/SPEC.md: the Knife selector, the knife line and the "Riding
+# with the shooter" line, the old calibration figures gone from the page, and
+# no 30 s snapshot (events log, history file) while nothing is counted.
+KNIFE_TEXTS = [
+    ("Off - a stab is judged as in plain JO", lc.KNIFE_OFF),
+    ("Watch - count what it would change, move no stab", lc.KNIFE_WATCH),
+    ("On - a stab that reached someone on the stabber's screen counts", lc.KNIFE_ON)]
+KNIFE_NOTE = ("A knife stab that reached someone on the stabber's own screen counts. "
+              "A stab that plain JO gives is never taken away.")
+KNIFE_OLDER = ("Knife: needs a newer lag compensation helper than this server runs. "
+               "Tick the box again to load the new one.")
+KNIFE_UNAVAILABLE = "Knife: not available on this server (stabs stay as plain JO)."
+CREW_UNAVAILABLE = ("Riding with the shooter: not available on this server (crew mates "
+                    "are still rewound).")
+
+
+def _v7_state(rows=None, mode=lc.KNIFE_ON, ready=1, knife=(0, 0, 0, 0, 0), crew_ready=1,
+              crew=(0, 0)):
+    """A version 7 helper, on.  knife = (stabs, hit anyway, only with lag comp,
+    moved, held back); crew = (checks left alone, hits kept off crew mates)."""
+    state = _v6_state(_four() if rows is None else rows)
+    state.settings = dataclasses.replace(state.settings, knife_mode=mode)
+    s = state.stats
+    s.has_v7, s.knife_mode, s.knife_ready = True, mode, ready
+    s.knife_stabs, s.knife_plain, s.knife_rewound, s.knife_moved, s.knife_held = knife
+    s.knife_what_if = [0] * 8
+    s.crew_ready, (s.crew_steps, s.crew_saved) = crew_ready, crew
+    return state
+
+
+def _lines(qtbot, tmp_path, monkeypatch, state):
+    """(the knife line, the crew line) the page shows for a state; None = hidden."""
+    p = _panel(qtbot, tmp_path, monkeypatch, state)
+    p._refresh_stats(force=True)
+    return tuple(None if lbl.isHidden() else lbl.text() for lbl in (p.knife_lbl, p.crew_lbl))
+
+
+def _event_rows(tmp_path):
+    import json
+    path = tmp_path / "wolfrat_lag_comp_events.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def _pick_knife(p, mode):
+    p.knife_combo.setCurrentIndex(p.knife_combo.findData(mode))
+    p._settings_settled()
+
+
+def test_the_knife_selector_and_its_help(qtbot, tmp_path, monkeypatch):
+    from PyQt6.QtWidgets import QFormLayout
+    p = _panel(qtbot, tmp_path, monkeypatch, lc.State(lc.STOCK))
+    combo = p.knife_combo
+    assert [(combo.itemText(i), combo.itemData(i)) for i in range(combo.count())] == KNIFE_TEXTS
+    assert combo.currentData() == lc.KNIFE_ON == 2                    # a new install: On
+    assert _saved(tmp_path)["knife_mode"] == 2
+    assert p.findChildren(QFormLayout)[0].labelForField(combo).text() == "Knife:"
+    assert p.knife_note.text() == KNIFE_NOTE == combo.toolTip()       # the one line of help
+    assert not p.knife_note.isHidden() and p.knife_note.wordWrap()
+    # Like the Auto-tune list: it does not size the column by its longest item
+    # (1024x768), and the open list shows every item in full.
+    longest = max(combo.fontMetrics().horizontalAdvance(t) for t, _ in KNIFE_TEXTS)
+    assert combo.minimumSizeHint().width() < longest
+    assert combo.minimumSizeHint().width() == p.tune_combo.minimumSizeHint().width()
+    assert combo.view().minimumWidth() > longest
+    assert [combo.itemData(i, panel_mod.Qt.ItemDataRole.ToolTipRole) for i in range(3)] == \
+        [t for t, _ in KNIFE_TEXTS]
+    # The help box says what it does, and what it never does for crew mates.
+    assert ("<b>Knife.</b> A stab is checked the same way: if it reached someone on the "
+            "stabber's own screen, it counts. A stab that plain JO gives is never taken "
+            "away.") in panel_mod._HELP
+    assert ("<br>• Rewind someone riding with the shooter (the same helicopter, boat or "
+            "truck): on the shooter's screen they sit still beside them.") in panel_mod._HELP
+    # Plain words: no long dashes in any of the new texts.
+    new_texts = [t for t, _ in KNIFE_TEXTS] + [
+        KNIFE_NOTE, panel_mod.KNIFE_LINE, panel_mod.KNIFE_OFF_LINE, panel_mod.KNIFE_NOT_AVAILABLE,
+        panel_mod.KNIFE_OLDER_HELPER, panel_mod.CREW_LINE, panel_mod.CREW_NOT_AVAILABLE,
+        panel_mod.KNIFE_CHANGED, *panel_mod.KNIFE_NONE_YET.values()]
+    assert not any("—" in t or "–" in t for t in new_texts)
+
+
+def test_the_knife_setting_is_saved_and_read_back(qtbot, tmp_path, monkeypatch):
+    import json
+    cfg = tmp_path / "lc.json"
+    before_the_knife = {"on": True, "observe": False, "extra_ms": 70, "max_ms": 300,
+                        "min_ping_ms": 0, "tune_mode": lc.TUNE_WATCH, "reapply": True,
+                        "auto_enabled_once": True, "defaults_level": lc.SETTINGS_LEVEL}
+    monkeypatch.setattr(lc, "loaded_name", lambda data_dir: "wolfrat_lagcomp_test.dll")
+    monkeypatch.setattr(lc, "server_state", lambda pid, name=None: lc.State(lc.STOCK))
+
+    def start(**saved):
+        cfg.write_text(json.dumps(dict(before_the_knife, **saved)), encoding="utf-8")
+        logs = []
+        p = panel_mod.LagCompPanel(cfg, tmp_path / "lc_history.json", tmp_path, log=logs.append)
+        qtbot.addWidget(p)
+        return p, logs
+
+    # A settings file from before the knife: On, and nothing else about the install moves.
+    p, logs = start()
+    assert p._settings.knife_mode == lc.KNIFE_ON and p.knife_combo.currentData() == lc.KNIFE_ON
+    assert not any("Recommended" in line for line in logs)
+    assert _saved(tmp_path) == before_the_knife                       # not rewritten for it
+    _pick_knife(p, lc.KNIFE_WATCH)
+    assert _saved(tmp_path) == dict(before_the_knife, knife_mode=lc.KNIFE_WATCH)
+    # Read back on the next start, each value.
+    for mode in (lc.KNIFE_OFF, lc.KNIFE_WATCH, lc.KNIFE_ON):
+        q, _ = start(knife_mode=mode)
+        assert q._settings.knife_mode == mode and q.knife_combo.currentData() == mode
+    # Something else written there: the default, or the nearest value.
+    assert start(knife_mode="often")[0]._settings.knife_mode == lc.KNIFE_ON
+    assert start(knife_mode=None)[0]._settings.knife_mode == lc.KNIFE_ON
+    assert start(knife_mode=9)[0]._settings.knife_mode == lc.KNIFE_ON
+    assert start(knife_mode=-1)[0]._settings.knife_mode == lc.KNIFE_OFF
+
+
+def test_changing_the_knife_writes_one_log_line_and_goes_into_the_server(
+        qtbot, tmp_path, monkeypatch):
+    state = _v7_state()
+    p, now, calls, logs = _switchable(qtbot, tmp_path, monkeypatch,
+                                      {"on": True, "reapply": True}, state)
+    written, resets = [], []
+
+    def turn_on(pid, memory, data_dir, settings):
+        written.append(settings)
+        return now["state"]
+    monkeypatch.setattr(lc, "turn_on", turn_on)
+    monkeypatch.setattr(lc, "reset_stats", lambda pid, name=None: resets.append(pid) or True)
+    p.server_tick(_Writes(), writable=True)
+    assert written == [] and not p.wants_write()                      # on already
+    had = len(_event_rows(tmp_path))
+
+    _pick_knife(p, lc.KNIFE_WATCH)
+    assert _saved(tmp_path)["knife_mode"] == lc.KNIFE_WATCH
+    assert [line for line in logs if "nife" in line] == ["Lag compensation: Knife: On -> Watch."]
+    new = _event_rows(tmp_path)[had:]
+    assert [(r["kind"], r["message"], r["knife_mode"]) for r in new] == [
+        ("settings", "Knife: On -> Watch", "watch")]                  # one line, and only that
+    assert p.event_log_edit.toPlainText().splitlines()[-1].endswith("] Knife: On -> Watch")
+    assert p.wants_write()
+    p.server_tick(_Writes(), writable=True)
+    assert [s.knife_mode for s in written] == [lc.KNIFE_WATCH]        # with the other settings
+    assert written[0] == lc.Settings(False, 70, 300, 0, lc.TUNE_WATCH, lc.KNIFE_WATCH)
+    assert resets == []                                               # the counters carry on
+    p._settings_settled()                                             # nothing changed: nothing
+    assert len(_event_rows(tmp_path)) == had + 1
+
+    # Together with another setting: that one's line, then the knife's.
+    p.extra_spin.setValue(80)
+    _pick_knife(p, lc.KNIFE_OFF)
+    assert [r["message"] for r in _event_rows(tmp_path)[had + 1:]] == [
+        "Settings updated: ping +80 ms (auto-tune per player: watch), none under 0, max 300",
+        "Knife: Watch -> Off"]
+    # Another setting alone: no knife line.
+    p.extra_spin.setValue(70)
+    p._settings_settled()
+    assert [r["message"] for r in _event_rows(tmp_path)[had + 3:]] == [
+        "Settings updated: ping +70 ms (auto-tune per player: watch), none under 0, max 300"]
+
+
+def test_a_restarted_server_gets_the_knife_setting_back(qtbot, tmp_path, monkeypatch):
+    p, now, calls, logs = _switchable(
+        qtbot, tmp_path, monkeypatch,
+        {"on": True, "reapply": True, "knife_mode": lc.KNIFE_WATCH}, lc.State(lc.STOCK))
+    written = []
+
+    def turn_on(pid, memory, data_dir, settings):
+        written.append(settings)
+        now["state"] = _v7_state(mode=settings.knife_mode)
+        return now["state"]
+    monkeypatch.setattr(lc, "turn_on", turn_on)
+    p.server_tick(_Mem(), writable=True)
+    assert [s.knife_mode for s in written] == [lc.KNIFE_WATCH]
+    assert any("new server - putting it back on" in line for line in logs)
+    now["state"] = lc.State(lc.STOCK)                                 # the server restarts
+    p.server_tick(_Mem2(), writable=True)
+    assert [s.knife_mode for s in written] == [lc.KNIFE_WATCH] * 2
+    assert p.knife_combo.currentData() == lc.KNIFE_WATCH              # the page's choice stands
+
+
+def test_the_knife_line(qtbot, tmp_path, monkeypatch):
+    def knife(state):
+        return _lines(qtbot, tmp_path, monkeypatch, state)[0]
+
+    assert knife(_v7_state(knife=(12, 7, 3, 2, 1))) == (
+        "Knife: 12 stabs - 7 hit anyway, 3 only with lag comp (2 moved, 1 held back)")
+    assert knife(_v7_state(knife=(1234, 700, 534, 500, 34))) == (
+        "Knife: 1,234 stabs - 700 hit anyway, 534 only with lag comp (500 moved, 34 held back)")
+    assert knife(_v7_state(knife=(1, 1, 0, 0, 0))) == (
+        "Knife: 1 stab - 1 hit anyway, 0 only with lag comp (0 moved, 0 held back)")
+    # Watch: counted, nothing moved.
+    assert knife(_v7_state(mode=lc.KNIFE_WATCH, knife=(12, 7, 3, 0, 1))) == (
+        "Knife (watching): 12 stabs - 7 hit anyway, 3 only with lag comp (0 moved, 1 held back)")
+    # Nothing counted yet.
+    assert knife(_v7_state()) == "Knife: on, no stabs from rewound players yet."
+    assert knife(_v7_state(mode=lc.KNIFE_WATCH)) == \
+        "Knife: watching, no stabs from rewound players yet."
+    # Off: said so, whatever was counted before it was switched off.
+    assert knife(_v7_state(mode=lc.KNIFE_OFF)) == "Knife: off - a stab is judged as in plain JO."
+    assert knife(_v7_state(mode=lc.KNIFE_OFF, knife=(12, 7, 3, 2, 1))) == \
+        "Knife: off - a stab is judged as in plain JO."
+
+
+def test_the_knife_line_says_when_the_knife_cannot_run(qtbot, tmp_path, monkeypatch):
+    def knife(state):
+        return _lines(qtbot, tmp_path, monkeypatch, state)[0]
+
+    # A version 7 helper that did not find what the knife needs in this exe.
+    assert knife(_v7_state(ready=0)) == KNIFE_UNAVAILABLE
+    assert knife(_v7_state(ready=0, mode=lc.KNIFE_OFF)) == KNIFE_UNAVAILABLE
+    # An older helper (version 6 and below) never does the knife.
+    assert knife(_v6_state(_four())) == KNIFE_OLDER
+    assert knife(_v5_state()) == KNIFE_OLDER
+    other = _other_version_on()                                       # another WolfRAT's, older
+    assert knife(other) == KNIFE_OLDER
+    # Not said of an exe the helper does not fit at all, nor while lag
+    # compensation is off (the helper is loaded, the game's own calls are in).
+    unfit = _v7_state(ready=0)
+    unfit.ready, unfit.kind = False, lc.STOCK
+    assert knife(unfit) is None
+    for state in (_v7_state(), _v7_state(ready=0), _v6_state(_four())):
+        state.kind = lc.STOCK
+        assert knife(state) is None
+    # Off, but stabs were counted while it was on: the numbers stay to be read.
+    counted = _v7_state(knife=(12, 7, 3, 2, 1))
+    counted.kind = lc.STOCK
+    assert knife(counted) == (
+        "Knife: 12 stabs - 7 hit anyway, 3 only with lag comp (2 moved, 1 held back)")
+
+
+def test_the_riding_with_the_shooter_line(qtbot, tmp_path, monkeypatch):
+    def crew(state):
+        return _lines(qtbot, tmp_path, monkeypatch, state)[1]
+
+    assert crew(_v7_state()) is None                                  # nothing yet: hidden
+    assert crew(_v7_state(crew=(6405, 447))) == (
+        "Riding with the shooter: 6,405 checks left alone, 447 hits kept off crew mates")
+    assert crew(_v7_state(crew=(12, 0))) == (
+        "Riding with the shooter: 12 checks left alone, 0 hits kept off crew mates")
+    # A version 7 helper that cannot tell who rides with whom in this exe.
+    assert crew(_v7_state(crew_ready=0)) == CREW_UNAVAILABLE
+    unfit = _v7_state(crew_ready=0)
+    unfit.ready = False
+    assert crew(unfit) is None
+    off = _v7_state(crew_ready=0)
+    off.kind = lc.STOCK
+    assert crew(off) is None
+    # An older helper has no such rule: no line (the knife line says it is older).
+    assert crew(_v6_state(_four())) is None and crew(_v5_state()) is None
+
+
+def test_no_numbers_means_no_knife_and_no_crew_line(qtbot, tmp_path, monkeypatch):
+    state = {"now": _v7_state(knife=(12, 7, 3, 2, 1), crew=(640, 61))}
+    monkeypatch.setattr(lc, "loaded_name", lambda data_dir: "wolfrat_lagcomp_test.dll")
+    monkeypatch.setattr(lc, "server_state", lambda pid, name=None: state["now"])
+    p = panel_mod.LagCompPanel(tmp_path / "lc.json", tmp_path / "lc_history.json", tmp_path,
+                               log=lambda text: None)
+    qtbot.addWidget(p)
+    assert p.knife_lbl.isHidden() and p.crew_lbl.isHidden()           # before any server
+    p._pid = 1234
+    p._refresh_stats(force=True)
+    assert not p.knife_lbl.isHidden() and not p.crew_lbl.isHidden()
+    state["now"] = lc.State(lc.STOCK)                                 # restarted: no helper yet
+    p._refresh_stats(force=True)
+    assert p.knife_lbl.isHidden() and p.crew_lbl.isHidden()
+    assert p.knife_lbl.text() == "" and p.totals_lbl.text() == "No numbers yet - switch it on."
+
+
+def test_the_old_best_figures_are_gone_from_the_page(qtbot, tmp_path, monkeypatch):
+    """The old calibration read "best +100 ms" on a server whose what-if table
+    peaks at +40 to +80, and the retired server-wide tuner's counters were
+    still shown.  The block still holds them; the page does not show them."""
+    import json
+    from PyQt6.QtWidgets import QLabel, QPushButton, QTableWidget
+    state = _v7_state(knife=(12, 7, 3, 2, 1), crew=(640, 61))
+    s = state.stats
+    s.cal_total, s.cal_median, s.cal_low, s.cal_high = 5000, 100, 60, 140
+    for band in s.bands:
+        band.close_lag, band.hits_lag, band.cal_total, band.cal_median = 400, 120, 900, 100
+    s.has_tuner, s.tune_mode = True, lc.TUNE_OFF                      # as WolfRAT keeps it
+    s.tune_value_ms, s.tune_median_ms, s.tune_samples, s.tune_decisions = 70, 100, 450, 33
+    old_row = {"key": "1-00000001", "started": "2026-11-30 20:00", "minutes": 90,
+               "setting": "ping +70 ms, none under 0, max 300", "hits": 500, "plain_hits": 400,
+               "gained": 150, "lost": 50, "cal_total": 5000, "cal_median": 100}
+    (tmp_path / "lc_history.json").write_text(json.dumps([old_row]), encoding="utf-8")
+    p = _panel(qtbot, tmp_path, monkeypatch, state)
+    p._refresh_stats(force=True)
+
+    assert not hasattr(p, "suggest_btn") and not hasattr(p, "tune_lbl")
+    assert [b.text() for b in p.findChildren(QPushButton)] == ["Start counting again", "Copy log"]
+    shown = [w.text() for w in p.findChildren(QLabel)] + [p.event_log_edit.toPlainText()]
+    for table in p.findChildren(QTableWidget):
+        shown += _header(table)
+        shown += [table.item(r, c).text() for r in range(table.rowCount())
+                  for c in range(table.columnCount()) if table.item(r, c) is not None]
+    text = "\n".join(shown)
+    assert "Snapshot (" in text and "<b>1,200</b> hits" in text       # the page is filled in
+    for gone in ("Best", "best rewind", "Suggested", "Use suggested", "+100", "rolling best",
+                 "Server-wide", "450"):
+        assert gone not in text, gone
+    # The two tables that had a "Best" column.
+    assert _header(p.bands_table) == ["Target ping", "On", "Low shots", "Low hit %", "Lag shots",
+                                      "Lag hit %", "Plain JO %", "Saved", "Cost"]
+    assert _header(p.history_table) == ["Started", "Min", "Setting", "Hits", "Without", "Gain"]
+    rows = [[p.history_table.item(r, c).text() for c in range(p.history_table.columnCount())]
+            for r in range(p.history_table.rowCount())]
+    assert ["2026-11-30 20:00", "90", "ping +70 ms, none under 0, max 300", "500", "400",
+            "+25%"] in rows                                           # an old row still shows
+    # And the help texts.
+    for words in ("Best rewind", "Use suggested", "suggested"):
+        assert words not in panel_mod._HELP
+    assert "<b>Best</b>" not in panel_mod.TARGETS_HELP
+    assert "<b>Plain JO %</b> = the same shots as plain JO would have judged them. If " \
+        "high-ping players" in panel_mod.TARGETS_HELP
+    # The file keeps what it had (analysis scripts read it), old rows included.
+    saved = json.loads((tmp_path / "lc_history.json").read_text(encoding="utf-8"))
+    assert saved[0] == old_row
+
+
+def test_a_quiet_server_stops_writing_the_events_log_and_the_history_file(
+        qtbot, tmp_path, monkeypatch):
+    state = _v7_state()
+    p = _panel(qtbot, tmp_path, monkeypatch, state)
+    p.hide()
+    saves = []
+    real_save = p._history.save
+    monkeypatch.setattr(p._history, "save", lambda: (saves.append(1), real_save()))
+
+    def poll():
+        """One poll with the 30 s up: (snapshot lines so far, history saves so far)."""
+        p._last_record = 0
+        p.server_tick(_Mem(), writable=False)
+        return (sum(r["kind"] == "snapshot" for r in _event_rows(tmp_path)), len(saves))
+
+    assert poll() == (1, 1)
+    assert poll() == (2, 2)                       # nothing new: once more, "gone quiet"
+    assert [poll() for _ in range(5)] == [(2, 2)] * 5
+    assert p._last_record > 0                     # and it looks again in 30 s, not every poll
+    state.stats.tests += 1                        # a bullet check
+    assert [poll() for _ in range(4)] == [(3, 3), (4, 4), (4, 4), (4, 4)]
+    state.stats.near_steps += 1                   # a close step
+    assert [poll() for _ in range(3)] == [(5, 5), (6, 6), (6, 6)]
+    state.stats.knife_stabs += 1                  # a stab
+    assert [poll() for _ in range(3)] == [(7, 7), (8, 8), (8, 8)]
+    state.stats.players.pop()                     # someone left
+    assert [poll() for _ in range(3)] == [(9, 9), (10, 10), (10, 10)]
+    snaps = [r for r in _event_rows(tmp_path) if r["kind"] == "snapshot"]
+    assert snaps[-1]["knife"]["stabs"] == 1 and snaps[-1]["crew"] == {
+        "ready": 1, "steps": 0, "saved": 0}
+    assert "best" not in snaps[-1]["message"].lower()
+    assert "snapshot every 30 s while something is being counted" in "".join(
+        w.text() for w in p.findChildren(panel_mod.QLabel))
+
+
+def test_page_with_the_knife_still_fits_1024x768(qtbot, tmp_path, monkeypatch):
+    from PyQt6.QtWidgets import QApplication, QGroupBox, QScrollArea, QTabWidget
+    state = _v7_state(knife=(1234, 700, 534, 500, 34), crew=(6405, 447))
+    state.stats.what_if = [dataclasses.replace(r, steps=400 + i,
+                                               hits=[40, 30, 35, 50, 70, 60, 45, 20])
+                           for i, r in enumerate(state.stats.what_if)]
+    p = _panel(qtbot, tmp_path, monkeypatch, state)
+    tabs = QTabWidget()
+    qtbot.addWidget(tabs)
+    tabs.addTab(p, "Lag compensation")
+    tabs.resize(1004, 540)
+    tabs.show()
+    p._refresh_stats(force=True)
+    for _ in range(20):
+        QApplication.processEvents()
+    columns = [a for a in p.findChildren(QScrollArea) if a.widgetResizable()]
+    assert len(columns) == 2                                   # still two scrolling columns
+    for group in p.findChildren(QGroupBox):
+        assert group.height() >= group.minimumSizeHint().height(), group.title()
+    assert p.knife_lbl.isVisible() and p.crew_lbl.isVisible() and p.knife_note.isVisible()
+    # The selector, its help line and the two new lines ask for no more width
+    # than the widest box already in the left column.
+    settings_box, session = p.knife_combo.parent(), p.knife_lbl.parent()
+    assert session is p.autotune_lbl.parent() and settings_box is p.tune_combo.parent()
+    left = [g for g in p.findChildren(QGroupBox) if g.parent() is session.parent()]
+    assert settings_box in left and len(left) == 4
+    widest_other = max(g.minimumSizeHint().width() for g in left
+                       if g is not session and g is not settings_box)
+    assert session.minimumSizeHint().width() <= widest_other
+    # In the settings box the new list is as narrow as the Auto-tune list, and
+    # the help line wraps instead of asking for room (as the other notes do).
+    assert p.knife_combo.minimumSizeHint().width() <= p.tune_combo.minimumSizeHint().width()
+    policy = p.knife_note.sizePolicy().horizontalPolicy()
+    assert policy == panel_mod.QSizePolicy.Policy.Ignored and p.knife_note.minimumWidth() == 240
+    hidden = settings_box.minimumSizeHint().width()
+    p.knife_combo.hide()
+    p.knife_note.hide()
+    for _ in range(5):
+        QApplication.processEvents()
+    assert settings_box.minimumSizeHint().width() == hidden    # they add no width to it
     tabs.hide()
