@@ -69,6 +69,8 @@ from wolfrat.web_bridge import PhoneBridge
 from wolfrat.runtime import DesktopRuntime, parse_launch_args
 from wolfrat.qt_dispatcher import CompletionPolicy, QtAdminDispatcher
 from wolfrat.bans_tab import BansTab
+from wolfrat.now_playing_tab import NowPlayingTab
+from wolfrat import web_state
 from wolfrat.auto_balance_panel import AutoBalancePanel
 from wolfrat.keep_stats_panel import KeepStatsPanel
 from wolfrat.career_panel import CareerPanel
@@ -11143,6 +11145,11 @@ class MainWindow(QMainWindow):
             mods=lambda: [name for name, _rank in self.mods_tab.roster.members()],
         )
         self.server._bans_tab = self.bans_tab  # Players tab + mods' !ban go through the list
+        # Now Playing: looks at the match through the Bans tab's read-only handle.
+        self.now_playing_tab = NowPlayingTab(
+            reader=getattr(self.bans_tab, "_reader", None),
+            server_info=self._now_playing_info,
+        )
         self.messages_tab.bans_tab = self.bans_tab  # where-from line reads its connection checks
         self.bans_tab.zone_capture = self.spree_tab.announce_zone_capture
         self.map_voting_tab.zones_left = self.bans_tab.zones_left
@@ -11288,6 +11295,7 @@ class MainWindow(QMainWindow):
         self.signals.missions_signal.connect(self.spree_tab.on_missions_updated)
         self.signals.chat_signal.connect(self.map_voting_tab.on_chat)
         self.signals.players_signal.connect(self.bans_tab.on_players)
+        self.signals.players_signal.connect(self.now_playing_tab.on_players)
         self.signals.players_signal.connect(self.auto_balance_panel.on_players)
         self.signals.players_signal.connect(self.spree_tab.score_tick)
         self.signals.chat_signal.connect(self.auto_balance_panel.on_chat)
@@ -11299,6 +11307,7 @@ class MainWindow(QMainWindow):
         self.signals.available_maps_signal.connect(self.weather_tab.refresh_maps)
 
         self.tabs.addTab(self.server_tab, "🖥️ Server")
+        self.tabs.addTab(self.now_playing_tab, "🎯 Now Playing")
         self.tabs.addTab(self.console_tab, "👥 Console")
         self.tabs.addTab(self.players_tab, "👥 Players")
         self.tabs.addTab(self.missions_tab, "🗺️ Missions")
@@ -11487,6 +11496,33 @@ class MainWindow(QMainWindow):
         else:
             self.server_tab.log(
                 "Full mode for this server: automatic features work as normal.")
+
+    def _now_playing_info(self) -> dict:
+        """What the admin port knows about the running map, for the Now Playing tab."""
+        sm = self.server
+        entries = tuple(sm.mission_entries or ())
+        current = web_state.current_entry(entries)
+        upcoming, guessed = web_state.next_entry(entries)
+
+        def title(entry):
+            if entry is None:
+                return None
+            try:
+                found = self.missions_tab._find_display_name(entry.filename)
+            except Exception:
+                found = None
+            return found or web_state.plain_map_name(entry.filename)
+
+        left, limit = web_state.parse_gametime((sm.game_settings or {}).get("gametime"))
+        return {
+            "connected": bool(sm.is_connected),
+            "map_title": title(current),
+            "map_file": current.filename if current is not None else None,
+            "next_title": title(upcoming),
+            "next_guessed": guessed,
+            "left_min": left,
+            "limit_min": limit,
+        }
 
     def _manual_mode_changed(self):
         panel = getattr(self, "manual_mode_panel", None)
@@ -11909,7 +11945,7 @@ def schedule_desktop_smoke(
                 "web_application": web_application_available,
             }
             checks = {
-                "tab_count": window.tabs.count() == 14,
+                "tab_count": window.tabs.count() == 15,
                 "web_stopped": not window.web_server.is_running,
                 "retail_disconnected": not window.server.is_connected,
                 **resources,
