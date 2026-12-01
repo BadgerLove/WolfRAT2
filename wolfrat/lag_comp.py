@@ -39,9 +39,10 @@ DLL_NAME = "wolfrat_lagcomp.dll"
 LOADED_PREFIX = "wolfrat_lagcomp_"
 EXPORT_NAME = b"WolfRatLagComp"
 MAGIC = 0x31434C57
-VERSION = 6              # 6 = auto-tune per player: each player's own Extra, tested
-                         # at +-40 by the helper, decided by WolfRAT (player_tune.py)
-                         # (5 = claymore shrapnel never rewound, counted apart;
+VERSION = 7              # 7 = the knife, and a shooter's own crew mates left where they are
+                         # (6 = auto-tune per player: each player's own Extra, tested
+                         # at +-40 by the helper, decided by WolfRAT (player_tune.py);
+                         # 5 = claymore shrapnel never rewound, counted apart;
                          # 4 = bots, dead bodies apart, what-if table, owner; 3 = auto-tune)
 
 SLOTS = 250
@@ -77,6 +78,15 @@ PT_UP_LIMIT_MS = 40      # a player's Extra is at most the server Extra + 40
 PT_UP_TOTAL_MS = 250     # above the server Extra, ping + Extra never goes past 250 ms
 PT_ADOPT_WAIT_S = 120    # On: a new value is taken on at death, or after 120 s alive
 
+# The knife (helper version 7; tmp/lagcomp-v7/SPEC.md, 2026-12-01).  A stab is
+# judged by the game where people are on the server; the helper can move a stab
+# that reached nobody there onto the one person it reached on the stabber's own
+# screen.  A stab plain JO gives is never taken away.
+KNIFE_OFF = 0            # no knife pass at all: plain JO
+KNIFE_WATCH = 1          # count what it would do, move nothing
+KNIFE_ON = 2             # move the stab
+KNIFE_MODE_NAMES = {KNIFE_OFF: "off", KNIFE_WATCH: "watch", KNIFE_ON: "on"}
+
 # Retail 1.7.5.7 / TAC / FMJ call sites, so WolfRAT can spot onHook's own
 # lag compensation before loading its helper DLL.
 _RETAIL_SITES = (
@@ -90,6 +100,7 @@ DEFAULT_EXTRA_MS = 70
 DEFAULT_MAX_MS = 300
 DEFAULT_MIN_PING_MS = 0          # everyone is compensated
 DEFAULT_TUNE_MODE = TUNE_WATCH
+DEFAULT_KNIFE_MODE = KNIFE_ON
 
 # Recommended settings, by level.  When the recommended values change, add a
 # step here: (level, {setting: (value before, value now)}).  An install whose
@@ -288,7 +299,30 @@ class _Shared(ctypes.LittleEndianStructure):
                                                     # 0 = Off / Watch: the server Extra is
                 ("pt_spread_ms", ctypes.c_int32),   # helper: 40 (the test spread)
                 ("reserved6", ctypes.c_uint32 * 2),
-                ("player_tune", _PlayerTune * SLOTS)]
+                ("player_tune", _PlayerTune * SLOTS),
+                # version 7, appended (tmp/lagcomp-v7/SPEC.md, 2026-12-01): the knife,
+                # and people riding with the shooter are never rewound for his
+                # bullets.  A WolfRAT that never writes knife_mode (0) = version 6
+                # for the knife.  The crew rule has no switch.
+                ("knife_mode", ctypes.c_int32),     # WolfRAT: 0 off, 1 watch, 2 on
+                ("knife_ready", ctypes.c_uint32),   # helper: 1 = it found what the knife pass
+                                                    # needs in this exe; 0 = it does nothing
+                ("knife_stabs", ctypes.c_uint32),   # helper: stabs of rewound players seen
+                ("knife_plain", ctypes.c_uint32),   # of those: plain JO has someone in reach
+                ("knife_rewound", ctypes.c_uint32),  # of those: nobody in plain JO, someone
+                                                    # where the stabber's rewind puts them
+                ("knife_moved", ctypes.c_uint32),   # of knife_rewound: the stab was moved (mode 2)
+                ("knife_held", ctypes.c_uint32),    # of knife_rewound: not moved, it would have
+                                                    # put someone uninvolved in reach
+                ("knife_what_if", ctypes.c_uint32 * WHATIF_COLS),   # stabs with someone in
+                                                    # reach at each what-if column's rewind
+                ("crew_ready", ctypes.c_uint32),    # helper: 1 = it can tell who rides with the
+                                                    # shooter in this exe; 0 = rule off (version 6)
+                ("crew_steps", ctypes.c_uint32),    # close bullet steps where a crew mate was
+                                                    # left where they are
+                ("crew_saved", ctypes.c_uint32),    # of those: the old rule would have put a
+                                                    # hit on the crew mate, the new one does not
+                ("reserved7", ctypes.c_uint32 * 8)]
 
 
 class _TuneStep(ctypes.LittleEndianStructure):
@@ -312,7 +346,9 @@ _V3_SIZE = _OFF["bot_totals"]              # 28,420: a block this big has the au
 _V4_SIZE = _OFF["device_steps"]            # 28,948: bots, what-if table, owner
 # Pinned the same way: a version 5 helper's block is 28,964 bytes for good.
 _V5_SIZE = _OFF["pt_apply"]                # 28,964: claymore shrapnel counted apart
-_V6_SIZE = SHARED_SIZE                     # 50,980: auto-tune per player
+# And a version 6 helper's block is 50,980 bytes for good.
+_V6_SIZE = _OFF["knife_mode"]              # 50,980: auto-tune per player
+_V7_SIZE = SHARED_SIZE                     # 51,084: the knife, crew mates left alone
 _TUNE_ROW = ctypes.sizeof(_PlayerTune)
 # The helper checks the same numbers when it is built (SPEC.md).
 assert ctypes.sizeof(_WhatIf) == 68
@@ -321,7 +357,8 @@ assert _V4_SIZE == 28948, "the version 4 part of the block must not move"
 assert _V5_SIZE == 28964, "the version 5 part of the block must not move"
 assert _TUNE_ROW == 88
 assert _OFF["player_tune"] == 28980
-assert ctypes.sizeof(_Shared) == 50980, "version 6 block is 50,980 bytes"
+assert _V6_SIZE == 50980, "the version 6 part of the block must not move"
+assert _V7_SIZE == ctypes.sizeof(_Shared) == 51084, "version 7 block is 51,084 bytes"
 assert _OFF["owner_heartbeat"] == _OFF["owner_pid"] + 4
 
 
@@ -332,15 +369,18 @@ class Settings:
     max_ms: int = DEFAULT_MAX_MS
     min_ping_ms: int = DEFAULT_MIN_PING_MS
     tune_mode: int = TUNE_OFF
+    knife_mode: int = DEFAULT_KNIFE_MODE
 
     def clamp(self) -> "Settings":
         return Settings(bool(self.observe), max(-200, min(300, int(self.extra_ms))),
                         max(50, min(900, int(self.max_ms))),
                         max(0, min(500, int(self.min_ping_ms))),
-                        max(TUNE_OFF, min(TUNE_APPLY, int(self.tune_mode))))
+                        max(TUNE_OFF, min(TUNE_APPLY, int(self.tune_mode))),
+                        max(KNIFE_OFF, min(KNIFE_ON, int(self.knife_mode))))
 
     def same_core(self, other: Optional["Settings"]) -> bool:
-        """True when only tune_mode changed (so counters do not need to restart)."""
+        """True when only tune_mode or knife_mode changed (so counters do not
+        need to restart: neither changes how a bullet is judged for everyone)."""
         if other is None:
             return False
         return (self.observe, self.extra_ms, self.max_ms, self.min_ping_ms) == (
@@ -541,6 +581,18 @@ class Stats:
     pt_spread_ms: int = 0                  # the helper's test spread (40)
     player_tune: list = field(default_factory=list)   # PlayerTuneRow: every slot with a
                                            # player, and any empty slot WolfRAT still holds a value in
+    has_v7: bool = False                   # helper version 7 or later: the knife, crew mates
+    knife_mode: int = KNIFE_OFF            # what the helper holds: 0 off, 1 watch, 2 on
+    knife_ready: int = 0                   # 1 = the helper can do the knife on this exe
+    knife_stabs: int = 0                   # stabs of rewound players seen
+    knife_plain: int = 0                   # of those: plain JO already had someone in reach
+    knife_rewound: int = 0                 # of those: only the stabber's rewind had someone
+    knife_moved: int = 0                   # of knife_rewound: the stab was moved (On)
+    knife_held: int = 0                    # of knife_rewound: held back (someone uninvolved near)
+    knife_what_if: list = field(default_factory=list)   # per what-if column: stabs in reach
+    crew_ready: int = 0                    # 1 = the helper can tell who rides with the shooter
+    crew_steps: int = 0                    # close bullet steps with a crew mate left alone
+    crew_saved: int = 0                    # of those: hits the old rule put on the crew mate
 
     @property
     def gain_percent(self) -> Optional[float]:
@@ -618,6 +670,7 @@ def parse_stats(raw: bytes, now_ticks: Optional[int] = None) -> tuple[_Shared, S
     has_v4 = len(raw) >= _V4_SIZE and ver >= 4 and sz >= _V4_SIZE
     has_v5 = len(raw) >= _V5_SIZE and ver >= 5 and sz >= _V5_SIZE
     has_v6 = len(raw) >= _V6_SIZE and ver >= 6 and sz >= _V6_SIZE
+    has_v7 = len(raw) >= _V7_SIZE and ver >= 7 and sz >= _V7_SIZE
     if len(raw) < SHARED_SIZE:
         raw = raw + b"\0" * (SHARED_SIZE - len(raw))
     shared = _Shared.from_buffer_copy(raw[:SHARED_SIZE])
@@ -655,6 +708,14 @@ def parse_stats(raw: bytes, now_ticks: Optional[int] = None) -> tuple[_Shared, S
                 t.down_wins = t.down_losses = t.up_wins = t.up_losses = 0
                 for c in range(WHATIF_COLS):
                     t.what_if_hits[c] = 0
+        # Version 7: the knife and crew counters go; the knife mode (WolfRAT's)
+        # and the two "ready" flags (what the helper found in this exe) stay.
+        if has_v7:
+            shared.knife_stabs = shared.knife_plain = shared.knife_rewound = 0
+            shared.knife_moved = shared.knife_held = 0
+            for c in range(WHATIF_COLS):
+                shared.knife_what_if[c] = 0
+            shared.crew_steps = shared.crew_saved = 0
     cal = list(shared.cal)
     low, mid, high = histogram_quantiles(cal)
     stats = Stats(shared.tests, shared.hits, shared.plain_hits, shared.gained,
@@ -739,6 +800,21 @@ def parse_stats(raw: bytes, now_ticks: Optional[int] = None) -> tuple[_Shared, S
         stats.pt_apply = int(shared.pt_apply)
         stats.pt_spread_ms = int(shared.pt_spread_ms)
         stats.player_tune = player_tune_rows(shared)
+    # And for version 7: past the end of a version 6 block there is no knife
+    # mode and no counter.  An older helper never does the knife.
+    stats.has_v7 = has_v7
+    if has_v7:
+        stats.knife_mode = max(KNIFE_OFF, min(KNIFE_ON, int(shared.knife_mode)))
+        stats.knife_ready = int(shared.knife_ready)
+        stats.knife_stabs = int(shared.knife_stabs)
+        stats.knife_plain = int(shared.knife_plain)
+        stats.knife_rewound = int(shared.knife_rewound)
+        stats.knife_moved = int(shared.knife_moved)
+        stats.knife_held = int(shared.knife_held)
+        stats.knife_what_if = [int(n) for n in shared.knife_what_if]
+        stats.crew_ready = int(shared.crew_ready)
+        stats.crew_steps = int(shared.crew_steps)
+        stats.crew_saved = int(shared.crew_saved)
     return shared, stats
 
 
@@ -873,6 +949,21 @@ def sync_player_tune(memory, state: Optional["State"], wants: dict, apply: bool)
         if r is not None:
             r.want_hash, r.want_extra_ms, r.want_seq = want_hash, want_extra, seq
     return [slot for slot, *_ in changes]
+
+
+# ------------------------------------------------------------ the knife (v7)
+def knife_mode_for(settings: "Settings") -> int:
+    """The knife mode that goes into the helper for these settings.  With
+    "Watch only" ticked no hit may change, so On is written as Watch."""
+    mode = max(KNIFE_OFF, min(KNIFE_ON, int(settings.knife_mode)))
+    return min(mode, KNIFE_WATCH) if settings.observe else mode
+
+
+def write_knife_mode(memory, shared: int, mode: int) -> None:
+    """knifeMode: 0 = off, 1 = watch (count, never move), 2 = on.  Only for a
+    version 7 block: an older one has no room for it."""
+    mode = max(KNIFE_OFF, min(KNIFE_ON, int(mode)))
+    memory.write(shared + _OFF["knife_mode"], struct.pack("<i", mode))
 
 
 def _tick_count() -> int:
@@ -1279,8 +1370,10 @@ def read_state(proc: ServerProcess, wanted_name: Optional[str] = None) -> State:
         return State(kind if kind in (FOREIGN, STOCK) else UNKNOWN)
     block, stats = parse_stats(_read_block(proc, mine.shared))
     alive = ((_tick_count() - block.heartbeat) & 0xFFFFFFFF) < 3000 if block.heartbeat else False
+    # An older helper (version 6 and below) never does the knife: off.
     settings = Settings(bool(block.observe), block.extra_ms, block.max_ms, block.min_ping_ms,
-                        block.tune_mode if stats.has_tuner else TUNE_OFF)
+                        block.tune_mode if stats.has_tuner else TUNE_OFF,
+                        stats.knife_mode if stats.has_v7 else KNIFE_OFF)
     owner_pid, owner_age = 0, None
     if stats.has_v4:
         owner_pid = int(block.owner_pid)
@@ -1367,6 +1460,10 @@ def _write_settings(proc: ServerProcess, shared: int, settings: Settings, enable
             # wander.  Always Off.  Settings.tune_mode is now WolfRAT's tuner per
             # player (player_tune.py), which writes the version 6 fields.
             proc.write(shared + _OFF["tune_mode"], struct.pack("<i", TUNE_OFF))
+        if ver >= 7 and sz >= _V7_SIZE:
+            # The knife (version 7), before the helper is enabled.  An older
+            # block has no such field: past its end is other memory.
+            write_knife_mode(proc, shared, knife_mode_for(s))
     except LagCompError:
         pass
     proc.write(shared + _OFF["enabled"], struct.pack("<i", 1 if enabled else 0))
@@ -1619,6 +1716,28 @@ def v6_record(stats: Stats) -> dict:
     return {"pt_apply": stats.pt_apply, "player_tune": rows}
 
 
+def v7_record(stats: Stats) -> dict:
+    """What a version 7 helper adds, for a history row or a snapshot line: the
+    knife (its mode in the helper, whether the helper can do it on this exe, and
+    its counters) and the crew rule (people riding with the shooter are left
+    where they are).  Older rows and lines simply do not have these keys."""
+    return {"knife": {"mode": KNIFE_MODE_NAMES.get(stats.knife_mode, "off"),
+                      "ready": stats.knife_ready, "stabs": stats.knife_stabs,
+                      "plain": stats.knife_plain, "rewound": stats.knife_rewound,
+                      "moved": stats.knife_moved, "held": stats.knife_held,
+                      "what_if": list(stats.knife_what_if)},
+            "crew": {"ready": stats.crew_ready, "steps": stats.crew_steps,
+                     "saved": stats.crew_saved}}
+
+
+def snapshot_mark(pid: int, stats: Stats) -> tuple:
+    """What says "something was counted" between two 30 s snapshots: the
+    session, the bullet checks, the close steps, the knife stabs and who is on.
+    Two snapshots with the same mark hold the same numbers."""
+    return (pid, stats.since, stats.tests, stats.near_steps, stats.knife_stabs,
+            tuple(sorted(p.name for p in stats.players)))
+
+
 class HistoryBook:
     """One row per counting session (a server run, or since the last restart
     of the counters), kept in a small JSON file.  A row is updated in place
@@ -1668,6 +1787,8 @@ class HistoryBook:
             row.update(v5_record(stats))
         if stats.has_v6:
             row.update(v6_record(stats))
+        if stats.has_v7:
+            row.update(v7_record(stats))
         if player_tune is not None:
             row["auto_tune"] = player_tune
         if stats.has_targets:
@@ -1736,6 +1857,8 @@ class EventLogger:
         self._last_session_key: Optional[str] = None
         self._last_tune_minute: int = 0
         self._logged: set = set()        # (minute, tick_count) already in the .jsonl
+        self._snap_mark: Optional[tuple] = None   # snapshot_mark of the last snapshot written
+        self._snap_quiet = False         # that one already said "nothing new"
         try:
             if os.path.exists(self.log_path):
                 with open(self.log_path, encoding="utf-8", errors="replace") as fh:
@@ -1797,9 +1920,22 @@ class EventLogger:
                 continue                 # a line cut in half by the seek, or not ours
         return seen
 
+    def snapshot_wanted(self, pid: int, stats: Stats) -> bool:
+        """False when a snapshot now would only repeat the last two written.
+
+        An empty server wrote the same snapshot every 30 s for hours (the log
+        reached 166 MB).  When nothing was counted since the last one written
+        (snapshot_mark), one more is written, so the log shows the server went
+        quiet, and then none until something is counted or someone joins or
+        leaves.  A WolfRAT that has just started writes its first one anyway."""
+        if not stats.tests:
+            return False
+        return snapshot_mark(pid, stats) != self._snap_mark or not self._snap_quiet
+
     def record_poll(self, pid: int, stats: Stats, settings: Settings,
                     include_snapshot: bool = False, now: Optional[float] = None) -> list[str]:
-        """Log any new per-minute auto-tune decisions, plus an optional periodic snapshot."""
+        """Log any new per-minute auto-tune decisions, plus an optional periodic
+        snapshot (left out while nothing is being counted: snapshot_wanted)."""
         added: list[str] = []
         session_key = f"{pid}-{stats.since:08x}"
         if session_key != self._last_session_key:
@@ -1831,10 +1967,12 @@ class EventLogger:
                            f"(rolling best {st.median_ms:+d} ms from {st.samples} shots / {st.window_mins} min)")
                 added.append(self.note(msg, kind="tune_step", now=now, pid=pid,
                                        tune_mode=mode_name, step=st.as_dict()))
-        if include_snapshot and stats.tests > 0:
+        if include_snapshot and self.snapshot_wanted(pid, stats):
+            mark = snapshot_mark(pid, stats)
+            self._snap_quiet = mark == self._snap_mark
+            self._snap_mark = mark
             gain = stats.gain_percent
             gain_str = "-" if gain is None else f"{gain:+.0f}%"
-            best_str = "-" if stats.cal_median is None else f"{stats.cal_median:+d} ms"
             # The Extra of everyone without an own value: the setting, unless an
             # older helper's server-wide auto-tune still applies its own.
             live_extra = (stats.tune_value_ms if (stats.has_tuner and stats.tune_mode == TUNE_APPLY)
@@ -1844,11 +1982,10 @@ class EventLogger:
             for b in stats.bands:
                 lag_pct = b.percent(b.hits_lag, b.close_lag)
                 plain_pct = b.percent(b.plain_lag, b.close_lag_plain)
-                b_best = "-" if b.cal_median is None else f"{b.cal_median:+d}"
                 if lag_pct is not None or b.close_low:
                     l_str = "-" if lag_pct is None else f"{lag_pct:.0f}%"
                     p_str = "-" if plain_pct is None else f"{plain_pct:.0f}%"
-                    band_parts.append(f"{b.label}: lag {l_str}/plain {p_str} (best {b_best})")
+                    band_parts.append(f"{b.label}: lag {l_str}/plain {p_str}")
             bands_summary = (" | Bands " + ", ".join(band_parts)) if band_parts else ""
             bots = stats.bot_totals if stats.has_v4 else None
             if bots and (bots.close_lag or bots.close_low):
@@ -1857,7 +1994,7 @@ class EventLogger:
                 bands_summary += (" | bots: lag " + ("-" if lag_pct is None else f"{lag_pct:.0f}%")
                                   + "/plain " + ("-" if plain_pct is None else f"{plain_pct:.0f}%"))
             msg = (f"Snapshot ({stats.seconds // 60}m): {stats.hits} hits vs {stats.plain_hits} plain ({gain_str}), "
-                   f"saved {stats.gained} / cost {stats.lost}, best {best_str} ({stats.cal_total} shots), "
+                   f"saved {stats.gained} / cost {stats.lost}, "
                    f"active Extra {live_extra:+d} ms [per player: {pt_mode}]{bands_summary}")
             added.append(self.note(
                 msg, kind="snapshot", now=now, pid=pid,
@@ -1870,16 +2007,13 @@ class EventLogger:
                 cal_low=stats.cal_low, cal_high=stats.cal_high,
                 tune_mode=mode_name,
                 player_tune_mode=pt_mode,
-                tune_value_ms=stats.tune_value_ms if stats.has_tuner else settings.extra_ms,
-                tune_median_ms=stats.tune_median_ms if stats.has_tuner else None,
-                tune_samples=stats.tune_samples if stats.has_tuner else 0,
-                tune_decisions=stats.tune_decisions if stats.has_tuner else 0,
                 bands=[b.as_dict() for b in stats.bands] if stats.has_targets else [],
                 players=[p.__dict__ for p in stats.players],
                 targets=[t.__dict__ for t in stats.targets] if stats.has_targets else [],
                 **(v4_record(stats) if stats.has_v4 else {}),
                 **(v5_record(stats) if stats.has_v5 else {}),
                 **(v6_record(stats) if stats.has_v6 else {}),
+                **(v7_record(stats) if stats.has_v7 else {}),
             ))
         return added
 

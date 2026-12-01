@@ -32,7 +32,8 @@ def wraps(base):
 def helper_block(base, version=4, status=1, **fields):
     b = lc._Shared()
     b.magic, b.version, b.status = lc.MAGIC, version, status
-    b.size = {1: lc._OFF["targets"], 2: lc._V2_SIZE, 3: lc._V3_SIZE, 4: lc._V4_SIZE}[version]
+    b.size = {1: lc._OFF["targets"], 2: lc._V2_SIZE, 3: lc._V3_SIZE, 4: lc._V4_SIZE,
+              5: lc._V5_SIZE, 6: lc._V6_SIZE, 7: lc._V7_SIZE}[version]
     (b.bone_call, b.bone_func), (b.leg_call, b.leg_func), (b.tick_call, b.tick_func) = SITES
     b.bone_wrap, b.leg_wrap, b.tick_wrap = wraps(base)
     b.extra_ms, b.max_ms, b.min_ping_ms = 70, 400, 80
@@ -685,3 +686,72 @@ def test_module_dir_asks_windows_for_the_helpers_file():
     proc._h, proc._k = 1, Kernel()
     assert proc.module_dir(OTHER_BASE) == r"D:\WolfRAT Live"
     assert proc.module_dir(MINE_BASE) == ""
+
+
+# ------------------------------------------- the knife setting (helper version 7)
+# tmp/lagcomp-v7/SPEC.md: knifeMode goes into the helper with the other settings
+# (so a server restart, which loads the helper again, gets it back like them),
+# and an older helper never does the knife.
+def test_switching_on_writes_the_knife_mode_into_a_version_7_helper(server):
+    server.loadable[MINE] = helper_block(MINE_BASE, version=7)
+    for mode in (lc.KNIFE_WATCH, lc.KNIFE_ON, lc.KNIFE_OFF):
+        after = lc.turn_on(PID, server, "unused",
+                           lc.Settings(False, 60, 300, 0, lc.TUNE_WATCH, mode))
+        assert after.on and server.block(MINE).knife_mode == mode
+        assert after.stats.has_v7 and after.stats.knife_mode == mode
+        assert after.settings.knife_mode == mode                 # read back from the helper
+    assert server.loads == [MINE] and server.block(MINE).extra_ms == 60
+
+
+def test_a_new_server_gets_the_knife_mode_back_with_the_other_settings(server, monkeypatch):
+    """A restarted server is a new process with no helper in it: switching on
+    loads it and writes every setting, the knife's too."""
+    wanted = lc.Settings(False, 70, 300, 0, lc.TUNE_WATCH, lc.KNIFE_WATCH)
+    server.loadable[MINE] = helper_block(MINE_BASE, version=7)
+    assert lc.turn_on(PID, server, "unused", wanted).settings.knife_mode == lc.KNIFE_WATCH
+    restarted = FakeServer()
+    restarted.loadable[MINE] = helper_block(MINE_BASE, version=7)
+    assert restarted.modules() == {}
+    monkeypatch.setattr(lc, "ServerProcess", restarted)
+    monkeypatch.setattr(lc, "_block_at", {})
+    after = lc.turn_on(PID, restarted, "unused", wanted)
+    assert after.on and restarted.block(MINE).knife_mode == lc.KNIFE_WATCH
+    assert (restarted.block(MINE).extra_ms, restarted.block(MINE).max_ms) == (70, 300)
+
+
+def test_new_settings_reach_a_running_version_7_helper(server):
+    server.add_helper(MINE, MINE_BASE, version=7, enabled=1, knife_mode=lc.KNIFE_ON)
+    server.point_calls_at(wraps(MINE_BASE))
+    after = lc.apply_settings(PID, lc.Settings(False, 70, 300, 0, knife_mode=lc.KNIFE_OFF), MINE)
+    assert after.on and server.block(MINE).knife_mode == lc.KNIFE_OFF
+    assert after.settings.knife_mode == lc.KNIFE_OFF
+    # "Watch only" changes no hit: On goes in as Watch.
+    after = lc.apply_settings(PID, lc.Settings(True, 70, 300, 0, knife_mode=lc.KNIFE_ON), MINE)
+    assert server.block(MINE).knife_mode == lc.KNIFE_WATCH and after.observe
+
+
+@pytest.mark.parametrize("version", [3, 4, 5, 6])
+def test_an_older_helper_reads_as_knife_off_and_is_not_written_past_its_end(server, version):
+    """Version 6 and below: the block ends before the knife mode, the state
+    says the knife is off (needs the newer helper), and switching on writes
+    nothing there."""
+    block = helper_block(MINE_BASE, version=version)
+    size = block.size
+    server.loadable[MINE] = block
+    after = lc.turn_on(PID, server, "unused",
+                       lc.Settings(False, 60, 300, 0, lc.TUNE_WATCH, lc.KNIFE_ON))
+    assert after.on and not after.stats.has_v7
+    assert after.settings.knife_mode == lc.KNIFE_OFF and after.stats.knife_mode == lc.KNIFE_OFF
+    assert (after.stats.knife_ready, after.stats.knife_stabs, after.stats.crew_ready) == (0, 0, 0)
+    assert len(server.regions[MINE_BASE + BLOCK_OFFSET]) == size      # nothing past its end
+    assert server.block(MINE).extra_ms == 60 and server.block(MINE).enabled == 1
+    assert (after.stats.has_v4, after.stats.has_v5, after.stats.has_v6) == (
+        version >= 4, version >= 5, version >= 6)
+
+
+def test_switching_off_leaves_a_version_7_helper_disabled(server):
+    server.add_helper(MINE, MINE_BASE, version=7, enabled=1, knife_mode=lc.KNIFE_ON)
+    server.point_calls_at(wraps(MINE_BASE))
+    after = lc.turn_off(PID, server)
+    assert after.kind == lc.STOCK and server.targets() == STOCK_TARGETS
+    assert server.block(MINE).enabled == 0
