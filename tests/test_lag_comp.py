@@ -1093,6 +1093,12 @@ def test_version_7_knife_and_crew_numbers():
     b.knife_ready = b.crew_ready = 0
     _, s = lc.parse_stats(bytes(b), now_ticks=2000)
     assert s.has_v7 and s.knife_ready == 0 and s.crew_ready == 0
+    # The helper does nothing for a mode that is not watch or on: read as off.
+    for odd in (3, 9, -1, 0x7FFFFFFF):
+        b.knife_mode = odd
+        _, s = lc.parse_stats(bytes(b), now_ticks=2000)
+        assert s.knife_mode == lc.KNIFE_OFF
+    assert lc.v7_record(s)["knife"]["mode"] == "off"
 
 
 def _full_v7():

@@ -799,7 +799,9 @@ def parse_stats(raw: bytes, now_ticks: Optional[int] = None) -> tuple[_Shared, S
     # mode and no counter.  An older helper never does the knife.
     stats.has_v7 = has_v7
     if has_v7:
-        stats.knife_mode = max(KNIFE_OFF, min(KNIFE_ON, int(shared.knife_mode)))
+        # As the helper reads it: anything but watch and on is off.
+        mode = int(shared.knife_mode)
+        stats.knife_mode = mode if mode in (KNIFE_WATCH, KNIFE_ON) else KNIFE_OFF
         stats.knife_ready = int(shared.knife_ready)
         stats.knife_stabs = int(shared.knife_stabs)
         stats.knife_plain = int(shared.knife_plain)
