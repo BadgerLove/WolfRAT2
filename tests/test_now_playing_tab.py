@@ -171,3 +171,34 @@ def test_the_feed_and_the_graph_start_again_on_a_new_map(qapp):
     assert len(tab._graph) == 1
     tab.show_snapshot(Snapshot(game_type=n.GAME_TDM, mission="TD-Next.bms"), {})
     assert tab.feed_list.item(0).text().endswith("New map: TD-Next.bms")
+
+
+def test_co_op_gets_objectives_by_name_the_mission_time_and_one_player_list(qapp):
+    from wolfrat.now_playing_tab import objective_rows
+    snapshot = Snapshot(game_type=0x10020, mission="CO-Test.bms", coop=(1, 3), ai=(37, 84), running_s=754.0,
+                        objectives=(n.Objective(1, "Eliminate all resistance", done=True),
+                                    n.Objective(2, "Destroy radio equipment"),
+                                    n.Objective(3, "Reach final waypoint", shown=False)),
+                        failed=("Player dies",), bots=(n.Bot(2, (300.0, 40.0, 2.0)),),
+                        players=(Player("Mako", 1, pos=(5.0, 5.0, 1.0), kills=4), Player("Hex", 1, kills=9)))
+    rows = objective_rows(snapshot)
+    assert [(row.badge, row.title, row.note) for row in rows[:3]] == [
+        ("1", "Eliminate all resistance", "Done"), ("2", "Destroy radio equipment", "To do"),
+        ("3", "Reach final waypoint", "Not given to the players yet")]
+    assert rows[3].title == "Failed: Player dies" and rows[3].plain
+    assert (rows[4].badge, rows[4].title, rows[4].bar) == ("37", "Enemies left: 37 of 84", 37 / 84)
+
+    tab = make_tab(qapp)
+    tab.resize(1004, 557)
+    tab.show()
+    tab._timer.stop()
+    tab.show_snapshot(snapshot, {"map_title": "CO Test", "connected": True})
+    settle(qapp)
+    assert tab.time_lbl.text() == "12:34" and tab.time_cap.text() == "MISSION TIME, NO LIMIT"
+    assert tab.list_caps[0].text() == "PLAYERS (2)" and tab.tables[0].item(0, 0).text() == "Hex"
+    assert not tab.tables[1].isVisible() and tab.tables[0].width() > 900          # one list, the full width
+    assert tab.diagram.bounds(snapshot) is not None                                # the bots are on the drawing
+    tab.show_snapshot(as_snapshot(squad(2)), {"connected": True})                  # back to a team game
+    settle(qapp)
+    assert tab.tables[1].isVisible() and tab.tables[0].width() < 520
+    tab.hide()

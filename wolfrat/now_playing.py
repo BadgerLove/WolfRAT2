@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 import struct
+import sys
 import time
 from dataclasses import dataclass, field
 from typing import Optional
@@ -78,6 +79,21 @@ ITEM_HILL = 6006
 FLAG_ITEMS = {ITEM_BLUE_FLAG: 1, ITEM_RED_FLAG: 2, ITEM_NEUTRAL_FLAG: 0}   # whose flag it is
 BAY_ITEMS = {ITEM_BLUE_BAY: 1, ITEM_RED_BAY: 2}
 ITEM_FAMILY = 100000                 # a mod's copy of an item keeps the last five digits
+
+# Co-op: the mission's objectives, its text table, its bots and how long it has run.
+LOSE_IDS_VA = 0xA76293               # like jp.OBJECTIVE_IDS_VA: ids at [1..8]
+LOST_VA, SHOWN_VA = 0xAC86F0, 0xAC86EC       # beside jp.OBJECTIVES_DONE_VA: one bit per objective
+TEXT_TABLE_VA = 0xB4C2B4             # the loaded mission's text table
+TEXT_HEAD, TEXT_ENTRY = 16, 16
+TEXT_MAX_SECTIONS, TEXT_MAX_KEYS, TEXT_LEN = 64, 4096, 200
+WIN_SECTION, WIN_KEY = "WinConditions", "STRWINCOND%03d"
+LOSE_SECTION, LOSE_KEY = "LoseConditions", "STRLOSECOND%03d"
+MISSION_PHASE_VA, MISSION_SINCE_VA = 0xC87598, 0xC875A0   # the phase, and when it began (Windows' tick count)
+PHASE_PLAYING = 3
+MAX_MISSION_SECONDS = 7 * 86400
+PEOPLE_POOL = 0
+ENTITY_LIVE_OFFSET = 0x1C
+FLAG_HIDDEN = 1
 FLAG_POOLS, HILL_POOLS = (1, 2), (3,)
 RESCAN_SECONDS = 15.0
 MAX_POOL_BYTES = 16 * 1024 * 1024
@@ -120,6 +136,20 @@ class Flag:
 
 @dataclass(frozen=True)
 class Bay:
+    team: int
+    pos: tuple
+
+
+@dataclass(frozen=True)
+class Objective:
+    number: int               # 1 .. 8, the place on the game's own list
+    text: str
+    done: bool = False
+    shown: bool = True        # False = the mission has not given it to the players yet
+
+
+@dataclass(frozen=True)
+class Bot:
     team: int
     pos: tuple
 
@@ -170,6 +200,10 @@ class Snapshot:
     target_goal: Optional[dict] = None               # Attack and Defend: targets each team needs
     coop: Optional[tuple] = None                     # (objectives done, total)
     ai: Optional[tuple] = None                       # (alive, at the start)
+    objectives: tuple = ()                           # co-op: Objective, in the game's order
+    failed: tuple = ()                               # co-op: the words of what was failed
+    bots: tuple = ()                                 # co-op: Bot for every live one
+    running_s: Optional[float] = None                # co-op: how long the mission has been played
     from_memory: bool = True
 
     @property
@@ -210,8 +244,10 @@ class MatchReader:
     None when the process does not look right.  Keeps what is slow to find
     (which entities are flags, bays and hills; weapon names) between reads."""
 
-    def __init__(self, clock=time.time):
+    def __init__(self, clock=time.time, tick_count=None):
         self._clock = clock
+        self._tick_count = tick_count if tick_count is not None else _windows_tick_count()
+        self._texts: dict = {}           # (table, section, key) -> text
         self._found_for = None           # (mission, game type) the lists below belong to
         self._found_at = 0.0
         self._objects: list = []         # (address, item pointer, item id)
@@ -222,6 +258,7 @@ class MatchReader:
     def forget(self) -> None:
         self._found_for, self._objects, self._weapons = None, [], {}
         self._rate, self._clock_mark = CLOCK_PER_SECOND, None
+        self._texts = {}
 
     def _seconds_left(self, mission, clock) -> Optional[float]:
         """The round clock in seconds.  How fast it counts depends on the
@@ -255,15 +292,18 @@ class MatchReader:
         except Exception:
             return None
         mode = mode_of(game_type)
-        players, by_entity = self._players(mem, base, capacity)
+        players, by_entity, bodies = self._players(mem, base, capacity)
         zones = self._zones(mem) if mode == MODE_ZONES else ()
         hills, flags, bays = (), (), ()
         if mode in (MODE_HILL_TEAM, MODE_HILL_SOLO, MODE_FLAGS, MODE_FLAG_ME):
             self._find_objects(mem, mission, game_type, mode)
             hills, flags, bays = self._objects_now(mem, mode, by_entity)
-        coop = ai = None
+        coop = ai = running = None
+        objectives, failed, bots = (), (), ()
         if mode == MODE_COOP:
-            coop, ai = self._coop(mem)
+            coop, ai, objectives, failed = self._coop(mem)
+            bots = self._bots(mem, bodies)
+            running = self._running(mem)
         return Snapshot(
             game_type=game_type, mission=mission,
             seconds_left=self._seconds_left(mission, clock),
@@ -275,17 +315,23 @@ class MatchReader:
             zones=zones, hills=hills, flags=flags, bays=bays,
             teams=self._teams(mem), players=players,
             flag_goal=self._goal(mem, game_type, max_score),
-            target_goal=self._targets(mem, mode), coop=coop, ai=ai)
+            target_goal=self._targets(mem, mode), coop=coop, ai=ai,
+            objectives=objectives, failed=failed, bots=bots, running_s=running)
 
     # -- players
     def _players(self, mem, base, capacity) -> tuple:
-        found, by_entity = [], {}
+        found, by_entity, bodies = [], {}, set()
+        try:
+            bodies.add(struct.unpack("<I", mem.read(base, 4))[0])     # the host's own body is no bot
+        except Exception:
+            pass
         for index in range(1, capacity):                 # slot 0 is the host
             slot = base + index * jp.SLOT_STRIDE
             try:
                 head = mem.read(slot, SLOT_HEAD)
             except Exception:
                 continue
+            bodies.add(struct.unpack_from("<I", head, jp.ENTITY_OFFSET)[0])
             if not head[jp.SLOT_USED_OFFSET]:
                 continue
             name = _text(head[jp.NAME_OFFSET:jp.NAME_OFFSET + jp.NAME_LEN])
@@ -324,7 +370,7 @@ class MatchReader:
                 points=stat(STAT_POINTS), ping=ping if ping is not None and 0 <= ping < 10000 else None,
                 weapon=weapon, hill_s=hill_s if 0 <= hill_s <= jp.MAX_HILL_SECONDS else 0,
                 caps=max(0, stat(STAT_CAPS))))
-        return tuple(found), {address: found[index] for address, index in by_entity.items()}
+        return tuple(found), {address: found[index] for address, index in by_entity.items()}, bodies - {0}
 
     def _weapon(self, mem, index) -> str:
         if index not in self._weapons:
@@ -469,15 +515,139 @@ class MatchReader:
         return goal if any(0 < n < NO_LIMIT for n in goal.values()) else None
 
     def _coop(self, mem) -> tuple:
+        """(objectives done and total, bots alive and at the start, the
+        objectives one by one, the words of what was failed)."""
         coop = ai = None
+        objectives, failed = [], []
         try:
             ids = mem.read(jp.OBJECTIVE_IDS_VA, jp.MAX_OBJECTIVES + 1)
             done = struct.unpack("<I", mem.read(jp.OBJECTIVES_DONE_VA, 4))[0]
             coop = jp.count_objectives(ids, done)
-            ai = jp.ai_left(mem.read(jp.AI_GROUPS_VA, jp.AI_GROUP_STRIDE * jp.AI_GROUP_COUNT))
+            lost, shown = (struct.unpack("<I", mem.read(va, 4))[0] for va in (LOST_VA, SHOWN_VA))
+            for number in range(1, jp.MAX_OBJECTIVES + 1):
+                if ids[number] in (0, 255):
+                    break
+                text = self._text(mem, WIN_SECTION, WIN_KEY % ids[number]) or f"Objective {number}"
+                # a mission that never shows any objective keeps them all in view here
+                objectives.append(Objective(number, text, bool(done & (1 << number)),
+                                            bool(shown & (1 << number)) or not shown))
+            lose_ids = mem.read(LOSE_IDS_VA, jp.MAX_OBJECTIVES + 1)
+            for number in range(1, jp.MAX_OBJECTIVES + 1):
+                if lose_ids[number] in (0, 255):
+                    break
+                if lost & (1 << number):
+                    failed.append(self._text(mem, LOSE_SECTION, LOSE_KEY % lose_ids[number])
+                                  or f"Condition {number}")
         except Exception:
             pass
-        return (coop if coop and coop[1] else None), ai
+        try:
+            ai = jp.ai_left(mem.read(jp.AI_GROUPS_VA, jp.AI_GROUP_STRIDE * jp.AI_GROUP_COUNT))
+        except Exception:
+            ai = None
+        return (coop if coop and coop[1] else None), ai, tuple(objectives), tuple(failed)
+
+    def _text(self, mem, section: str, key: str) -> str:
+        """One line of the loaded mission's text table, "" when it is not there."""
+        try:
+            table = struct.unpack("<I", mem.read(TEXT_TABLE_VA, 4))[0]
+        except Exception:
+            return ""
+        if not table:
+            return ""
+        if self._texts and next(iter(self._texts))[0] != table:
+            self._texts = {}                 # another mission's table
+        where = (table, section.lower(), key.lower())
+        if where not in self._texts:
+            try:
+                self._texts[where] = self._find_text(mem, table, section, key)
+            except Exception:
+                return ""
+        return self._texts[where]
+
+    @staticmethod
+    def _strings(mem, address: int, count: int) -> list:
+        """``count`` texts that lie one after another from ``address``."""
+        found, data = [], b""
+        while len(found) < count and len(data) < 64 * TEXT_MAX_KEYS:
+            try:
+                data += mem.read(address + len(data), 2048)
+            except Exception:
+                data += mem.read(address + len(data), 64)
+            found = data.split(b"\0")[:-1][:count]
+        return [raw.decode("latin-1", "replace") for raw in found]
+
+    def _find_text(self, mem, table: int, section: str, key: str) -> str:
+        _magic, meta, _size, entries = struct.unpack("<4sIII", mem.read(table, TEXT_HEAD))
+        sections = struct.unpack("<I", mem.read(meta, 4))[0]
+        if not 0 < sections <= TEXT_MAX_SECTIONS:
+            return ""
+        rows = struct.unpack(f"<{2 * sections}I", mem.read(meta + 4, 8 * sections))
+        names = self._strings(mem, meta + 4 + 8 * sections, sections)
+        first = 0                            # the section's first line among all the table's lines
+        for index, name in enumerate(names):
+            keys_at, count = rows[2 * index], rows[2 * index + 1]
+            if name.lower() == section.lower():
+                if not 0 < count <= TEXT_MAX_KEYS:
+                    return ""
+                keys = [k.lower() for k in self._strings(mem, keys_at, count)]
+                if key.lower() not in keys:
+                    return ""
+                line = first + keys.index(key.lower())
+                if line >= entries:
+                    return ""
+                text_at = struct.unpack("<I", mem.read(table + TEXT_HEAD + TEXT_ENTRY * line, 4))[0]
+                return " ".join(self._strings(mem, text_at, 1)[0][:TEXT_LEN].split())
+            first += count
+        return ""
+
+    def _bots(self, mem, bodies: set) -> tuple:
+        """Every live body that is not a player's: where it is and whose side it is on."""
+        try:
+            base, stride, used, _capacity = struct.unpack("<IIII", mem.read(POOL_LIST_VA + 16 * PEOPLE_POOL, 16))
+            if not base or not ENTITY_HEAD <= stride < 0x4000 or not 0 < used or used * stride > MAX_POOL_BYTES:
+                return ()
+            block = mem.read(base, used * stride)
+        except Exception:
+            return ()
+        bots = []
+        for index in range(used):
+            at = index * stride
+            if base + at in bodies:
+                continue
+            live, item, flags = struct.unpack_from("<III", block, at + ENTITY_LIVE_OFFSET)
+            if not live or not item or flags & (FLAG_HIDDEN | FLAG_DEAD):
+                continue
+            if struct.unpack_from("<h", block, at + ENTITY_HEALTH_OFFSET)[0] <= 0:
+                continue
+            bots.append(Bot(block[at + jp.ZONE_TEAM_OFFSET],
+                            _metres(struct.unpack_from("<iii", block, at + jp.POSITION_OFFSET))))
+        return tuple(bots)
+
+    def _running(self, mem) -> Optional[float]:
+        """Seconds this mission has been in play, from the server's own mark
+        of when play began.  None while it loads or after it ends."""
+        if self._tick_count is None:
+            return None
+        try:
+            phase = struct.unpack("<I", mem.read(MISSION_PHASE_VA, 4))[0]
+            since = struct.unpack("<I", mem.read(MISSION_SINCE_VA, 4))[0]
+        except Exception:
+            return None
+        if phase != PHASE_PLAYING or not since:
+            return None
+        seconds = ((int(self._tick_count()) - since) & 0xFFFFFFFF) / 1000.0
+        return seconds if seconds <= MAX_MISSION_SECONDS else None
+
+
+def _windows_tick_count():
+    """Windows' own millisecond counter, the one the server stamps with; None elsewhere."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        return ctypes.windll.kernel32.GetTickCount
+    except Exception:
+        return None
 
 
 def plain_snapshot(players) -> Snapshot:
@@ -717,6 +887,28 @@ def leaders(snapshot: Snapshot, rows: int = 8) -> list:
     return [(p.name, str(p.kills), plural(p.deaths, "death")) for p in players[:rows]]
 
 
+def players_side(snapshot: Snapshot) -> int:
+    """The team most players are on (Joint Ops when level): on a co-op map
+    the bots on any other team are the enemy."""
+    counts = {team: sum(1 for p in snapshot.players if p.team == team) for team in TEAMS}
+    return 2 if counts[2] > counts[1] else 1
+
+
+def enemies_text(count: int) -> str:
+    if count <= 0:
+        return "No enemies left"
+    return "1 enemy left" if count == 1 else f"{count} enemies left"
+
+
+def objective_state(objective: Objective) -> tuple:
+    """(words, tone) for a co-op objective row."""
+    if objective.done:
+        return ("Done", "up")
+    if not objective.shown:
+        return ("Not given to the players yet", "")
+    return ("To do", "calm")
+
+
 def flag_name(flag: Flag) -> str:
     return "The ball" if flag.team == 0 else f"{TEAM_NAMES[flag.team]} flag"
 
@@ -758,6 +950,8 @@ def number_now(snapshot: Snapshot) -> Optional[tuple]:
 
 # ---- what just happened --------------------------------------------------------
 TONE_JO, TONE_REB, TONE_PLAIN = "jo", "reb", ""
+TONE_GOOD, TONE_BAD = "up", "hot"
+ENEMY_MARKS = (50, 25, 10, 5, 3, 1, 0)       # co-op: said as the bots left fall to each of these
 
 
 def _tone(team) -> str:
@@ -784,7 +978,30 @@ class Feed:
                 return [(f"New map: {snapshot.mission}", TONE_PLAIN)]
             return []
         return (self._zones(before, snapshot) + self._hill(before, snapshot)
-                + self._flags(before, snapshot) + self._lead(before, snapshot))
+                + self._flags(before, snapshot) + self._lead(before, snapshot)
+                + self._coop(before, snapshot))
+
+    def _coop(self, before, now) -> list:
+        if now.mode != MODE_COOP:
+            return []
+        events = []
+        was = {objective.number: objective for objective in before.objectives}
+        for objective in now.objectives:
+            old = was.get(objective.number)
+            if old is None:
+                continue
+            if objective.done and not old.done:
+                events.append((f"Objective done: {objective.text}", TONE_GOOD))
+            elif objective.shown and not old.shown and not objective.done:
+                events.append((f"New objective: {objective.text}", TONE_PLAIN))
+        for text in now.failed:
+            if text not in before.failed:
+                events.append((f"Failed: {text}", TONE_BAD))
+        if before.ai and now.ai and now.ai[0] < before.ai[0]:
+            passed = [mark for mark in ENEMY_MARKS if now.ai[0] <= mark < before.ai[0]]
+            if passed:
+                events.append((enemies_text(now.ai[0]), TONE_PLAIN))
+        return events
 
     def _zones(self, before, now) -> list:
         events = []
@@ -871,7 +1088,8 @@ class Feed:
         return [(f"{TEAM_NAMES[leader]} take the lead, {max(a, b)} to {min(a, b)}", _tone(leader))]
 
 
-__all__ = ["Bay", "Feed", "Flag", "Hill", "MatchReader", "Player", "Side", "Snapshot", "TeamScore", "Zone",
-           "clock_text", "flag_name", "flag_state", "front_line", "game_name", "headline", "inside",
-           "leaders", "mode_of", "nearest_bay", "number_now", "plain_snapshot", "players_in", "plural",
-           "sides", "where", "win_rule", "zone_state"]
+__all__ = ["Bay", "Bot", "Feed", "Flag", "Hill", "MatchReader", "Objective", "Player", "Side", "Snapshot",
+           "TeamScore", "Zone", "clock_text", "enemies_text", "flag_name", "flag_state", "front_line",
+           "game_name", "headline", "inside", "leaders", "mode_of", "nearest_bay", "number_now",
+           "objective_state", "plain_snapshot", "players_in", "players_side", "plural", "sides", "where",
+           "win_rule", "zone_state"]

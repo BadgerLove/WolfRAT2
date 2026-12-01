@@ -66,6 +66,7 @@ class Row:
     tone: str = ""                # the note's colour (TONE_COLOUR)
     plain: bool = False           # a line of words, no badge
     counts: Optional[tuple] = None    # (Joint Ops, Rebels) inside, drawn in the team colours
+    colour: str = ""              # the badge's own colour, instead of the team's
 
 
 def _names(players, limit: int = 3) -> str:
@@ -141,9 +142,15 @@ def objective_rows(snapshot: Snapshot, before: Optional[Snapshot] = None) -> lis
                 rows.append(Row(str(player.kills), team, player.name, None,
                                 f"{np_.plural(player.kills, 'kill')}, {np_.plural(player.deaths, 'death')}", ""))
     if mode == MODE_COOP:
-        if snapshot.coop:
+        for objective in snapshot.objectives:
+            words, tone = np_.objective_state(objective)
+            colour = TONE_COLOUR["up"] if objective.done else (GOLD if objective.shown else TEAM_COLOUR[0])
+            rows.append(Row(str(objective.number), 0, objective.text, None, words, tone, colour=colour))
+        if not snapshot.objectives and snapshot.coop:
             done, total = snapshot.coop
             rows.append(Row(str(done), 1, f"Objectives done: {done} of {total}", done / total if total else None))
+        for text in snapshot.failed:
+            rows.append(Row(title=f"Failed: {text}", plain=True, tone="hot"))
         if snapshot.ai:
             alive, start = snapshot.ai
             rows.append(Row(str(alive), 2, f"Enemies left: {alive} of {start}",
@@ -291,15 +298,15 @@ class ObjectivePanel(QWidget):
                                  Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap, row.title)
                 y += row_h
                 continue
-            badge = QRectF(8, mid - 9, 22, 18)
-            colour = _colour(row.team)
+            painter.setFont(_font(9, True))
+            badge = QRectF(8, mid - 9, max(22.0, painter.fontMetrics().horizontalAdvance(row.badge) + 10.0), 18)
+            colour = QColor(row.colour) if row.colour else _colour(row.team)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QBrush(colour))
             painter.drawRoundedRect(badge, 4, 4)
             painter.setPen(QColor("#000000"))
-            painter.setFont(_font(9, True))
             painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, row.badge)
-            x = 38.0
+            x = badge.right() + 8.0
             if row.bar is not None:
                 bar = QRectF(x, mid - 5, max(60.0, w * 0.22), 10)
                 painter.fillRect(bar, QColor(FAINT))
@@ -362,6 +369,7 @@ class Diagram(QWidget):
         points += [(b.pos[0], b.pos[1], 0.0) for b in snapshot.bays]
         if not points:
             points = [(p.pos[0], p.pos[1], 0.0) for p in snapshot.players if p.alive and p.pos]
+            points += [(bot.pos[0], bot.pos[1], 0.0) for bot in snapshot.bots]
         if not points:
             return None
         x0 = min(x - r for x, _y, r in points)
@@ -434,6 +442,17 @@ class Diagram(QWidget):
             point, _out = clamp(place(bay.pos))
             painter.setPen(QPen(_colour(bay.team), 1.6))
             painter.drawRect(QRectF(point.x() - 6, point.y() - 6, 12, 12))
+        side = np_.players_side(snapshot)
+        for bot in snapshot.bots:                       # co-op: the enemy solid, bots on the players' side hollow
+            point, _out = clamp(place(bot.pos))
+            colour = _colour(bot.team)
+            if bot.team == side:
+                painter.setPen(QPen(colour, 1.1))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+            else:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QBrush(colour))
+            painter.drawEllipse(point, 2.4, 2.4)
         for player in snapshot.players:
             if not player.alive or not player.pos:
                 continue
@@ -591,6 +610,7 @@ class NowPlayingTab(QWidget):
 
         lists = QHBoxLayout()
         lists.setSpacing(6)
+        self._lists = lists
         self.list_caps, self.tables = [], []
         for _side in TEAMS:
             column = QVBoxLayout()
@@ -686,7 +706,10 @@ class NowPlayingTab(QWidget):
             self.diagram.show_snapshot(None)
             for cap, table in zip(self.list_caps, self.tables):
                 cap.setText("")
+                cap.setVisible(True)
                 table.setRowCount(0)
+                table.setVisible(True)
+            self._lists.setStretch(1, 1)
             return
         before = self._last
         if before is not None and (before.mission != snapshot.mission or before.game_type != snapshot.game_type):
@@ -712,8 +735,9 @@ class NowPlayingTab(QWidget):
                                  if info.get("next_guessed") else "")
         limit = snapshot.limit_min if snapshot.limit_min is not None else info.get("limit_min")
         if snapshot.mode == MODE_COOP:
-            self.time_lbl.setText("-")
-            self.time_cap.setText("NO TIME LIMIT")
+            # no round clock on co-op: how long the mission has been played instead
+            self.time_lbl.setText(np_.clock_text(snapshot.running_s))
+            self.time_cap.setText("MISSION TIME, NO LIMIT" if snapshot.running_s is not None else "NO TIME LIMIT")
         elif snapshot.seconds_left is not None:
             self.time_lbl.setText(np_.clock_text(snapshot.seconds_left))
             self.time_cap.setText(f"TIME LEFT OF {limit} MIN" if limit else "TIME LEFT")
@@ -734,7 +758,12 @@ class NowPlayingTab(QWidget):
             solo = f"{best[0][0]} leads" if best else "Every player for himself"
             self.strip.show_sides({}, "", solo)
         elif mode == MODE_COOP:
-            done = f"{snapshot.coop[0]} of {snapshot.coop[1]} objectives done" if snapshot.coop else "Co-op"
+            done = "Co-op"
+            if snapshot.coop:
+                done = ("All objectives done" if snapshot.coop[0] >= snapshot.coop[1]
+                        else f"{snapshot.coop[0]} of {snapshot.coop[1]} objectives done")
+            if snapshot.ai:
+                done += f"  -  {np_.enemies_text(snapshot.ai[0]).lower()}"
             self.strip.show_sides({}, "", done)
         else:
             self.strip.show_sides(np_.sides(snapshot), np_.headline(snapshot))
@@ -753,6 +782,9 @@ class NowPlayingTab(QWidget):
         and Rebels side by side, or the one list in two halves when the game
         has no teams."""
         order = lambda p: (-p.kills, p.deaths, p.name.casefold())
+        if snapshot.mode == MODE_COOP:               # the other side is the bots: one list, full width
+            everyone = sorted(snapshot.players, key=order)
+            return [(f"PLAYERS ({len(everyone)})", GOLD, everyone), ("", GOLD, [])]
         if snapshot.mode in (MODE_DM, MODE_HILL_SOLO, MODE_FLAG_ME):
             if snapshot.mode == MODE_HILL_SOLO:
                 order = lambda p: (-p.hill_s, -p.kills, p.name.casefold())
@@ -773,6 +805,10 @@ class NowPlayingTab(QWidget):
 
     def _players(self, snapshot: Snapshot) -> None:
         live = snapshot.from_memory
+        one_list = snapshot.mode == MODE_COOP
+        self.list_caps[1].setVisible(not one_list)
+        self.tables[1].setVisible(not one_list)
+        self._lists.setStretch(1, 0 if one_list else 1)
         for (caption, colour, players), cap, table in zip(self.player_lists(snapshot), self.list_caps, self.tables):
             cap.setText(caption)
             cap.setStyleSheet(f"font-size: 8pt; color: {colour}; font-weight: bold;")
@@ -797,8 +833,12 @@ class NowPlayingTab(QWidget):
                     table.setItem(row, column, item)
 
     def _say(self, text: str, tone: str, snapshot: Snapshot) -> None:
-        stamp = (np_.clock_text(snapshot.seconds_left) if snapshot.seconds_left is not None
-                 else time.strftime("%H:%M:%S", time.localtime(self._clock())))
+        if snapshot.seconds_left is not None:
+            stamp = np_.clock_text(snapshot.seconds_left)             # time left on the round
+        elif snapshot.running_s is not None:
+            stamp = np_.clock_text(snapshot.running_s)                # co-op: time into the mission
+        else:
+            stamp = time.strftime("%H:%M:%S", time.localtime(self._clock()))
         item = QListWidgetItem(f"{stamp}  {text}")
         item.setForeground(QColor(TONE_COLOUR.get(tone) or GOLD))
         self.feed_list.insertItem(0, item)
