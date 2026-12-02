@@ -1,1 +1,1 @@
-"""WolfRAT 2.10.33 package."""
+"""WolfRAT 2.10.34 package."""
