@@ -494,7 +494,7 @@ def _spree_tab(store=None):
         _spree_end_enabled=False, _spree_end_min=3, _teams={}, _players_now=[],
         broadcast_ready=lambda: False, broadcast_line=lambda _n, _t: False,
         _lead_rng=random.Random(0))
-    for name in ("_note_players", "_team_colour", "_helper_ready", "_say"):
+    for name in ("_note_players", "_team_colour", "_helper_ready", "_say", "_announce_spree"):
         setattr(tab, name, getattr(app.SpreeTab, name).__get__(tab))
     return tab
 

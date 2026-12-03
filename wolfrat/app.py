@@ -23,6 +23,7 @@ from PyQt6.QtGui import QColor, QIcon, QTextCursor
 from wolfrat import vote_rules
 from wolfrat import map_match
 from wolfrat import first_blood_memory
+from wolfrat import kill_feed_memory
 from wolfrat import weather
 from wolfrat import start_game
 from wolfrat import coop_guard
@@ -5625,8 +5626,7 @@ class SpreeTab(QWidget):
     FIRST_BLOOD_POLL = 1.0          # seconds between player reads while first blood is due
     FIRST_BLOOD_FAST_FOR = 180.0    # ...for at most this long after a map change
     FIRST_BLOOD_MEMORY_POLL = 0.5   # seconds between server memory reads while first blood is due
-    SPREE_END_MEMORY_POLL = 1.0     # seconds between server memory reads for "spree ended"
-    SPREE_END_WAIT_MS = 1500        # a death seen in the list waits this long for the memory's killer
+    KILL_FEED_POLL = 0.5            # seconds between server memory reads for sprees + "spree ended"
     KILLER_KEEP_SECONDS = 30.0      # how long a killer read from the memory is kept
 
     def __init__(
@@ -5700,14 +5700,18 @@ class SpreeTab(QWidget):
         self._memory_timer = QTimer(self)
         self._memory_timer.setInterval(int(self.FIRST_BLOOD_MEMORY_POLL * 1000))
         self._memory_timer.timeout.connect(self._memory_tick)
-        # Who ended a spree: the same server-memory read as first blood, kept
-        # running while "spree ended" is on (a killer name only with WolfRAT on
-        # the server's PC; otherwise the line without one).
-        self._end_memory = first_blood_memory.FirstBloodMemory()
-        self._end_memory_live = False
+        # Sprees and "spree ended" from the server's memory (kill_feed_memory.py,
+        # Dale 2026-12-03): every kill and death in the order it happened, twice a
+        # second, with who killed whom.  The 5 s player list miscounted busy maps
+        # (DM-RedneckChristmas 3 Dec: 25 sprees never said, counts one short).
+        # The list counts them only while the memory can't be read (WolfRAT on
+        # another PC); then "spree ended" has no killer name.
+        self._feed = kill_feed_memory.KillFeedMemory()
+        self._feed_live = False
+        self._mem_streaks = {}            # name (lower case) -> streak, while the feed is live
         self._end_timer = QTimer(self)
-        self._end_timer.setInterval(int(self.SPREE_END_MEMORY_POLL * 1000))
-        self._end_timer.timeout.connect(self._end_memory_tick)
+        self._end_timer.setInterval(int(self.KILL_FEED_POLL * 1000))
+        self._end_timer.timeout.connect(self._feed_tick)
         self._zone_capture_enabled = True
         self._zone_line_player = announce_lines.ZONE_LINE_PLAYER
         self._zone_line_team = announce_lines.ZONE_LINE_TEAM
@@ -5992,6 +5996,10 @@ class SpreeTab(QWidget):
     def _toggle_spree(self, state):
         self._spree_enabled = (state == 2)
         self._save_config()
+        if self._spree_enabled or self._spree_end_enabled:
+            self._start_end_watch(new_map=False)
+        else:
+            self._stop_end_watch()
 
     def _toggle_first_blood(self, state):
         self._first_blood_enabled = (state == 2)
@@ -6105,7 +6113,7 @@ class SpreeTab(QWidget):
         about.setStyleSheet("color: #6a6a30; font-size: 8pt;")
         box.addWidget(about)
         self._show_spree_end_preview()
-        if self._spree_end_enabled:
+        if self._spree_end_enabled or self._spree_enabled:
             self._start_end_watch(new_map=False)
         return group
 
@@ -6122,7 +6130,7 @@ class SpreeTab(QWidget):
     def _toggle_spree_end(self, on):
         self._spree_end_enabled = bool(on)
         self._save_config()
-        if self._spree_end_enabled:
+        if self._spree_end_enabled or self._spree_enabled:
             self._start_end_watch(new_map=False)
         else:
             self._stop_end_watch()
@@ -6187,6 +6195,11 @@ class SpreeTab(QWidget):
             self._first_blood_pending = False
             for stat in self._player_stats.values():
                 stat['streak'] = 0
+            if not self._feed_live:
+                # With the feed live, the memory saw the round end itself and has
+                # been counting the new map since it started: clearing now would
+                # forget kills made before this (5 s) mission list.
+                self._mem_streaks = {}
             if previous is not None:              # a real change, not WolfRAT starting up
                 self._new_map_since = time.monotonic()
                 self._start_fast_poll()
@@ -6455,6 +6468,9 @@ class SpreeTab(QWidget):
         memory = getattr(self, '_fb_memory', None)
         if memory is not None:                    # the memory read counts from the score put back
             memory.restored(name, kills)
+        feed = getattr(self, '_feed', None)
+        if feed is not None:
+            feed.restored(name, kills, deaths)
         store = getattr(self.messages_tab, 'stats_store', None)
         if store and self.messages_tab._kd_enabled:
             store.note_restored(name, kills, deaths)
@@ -6523,7 +6539,10 @@ class SpreeTab(QWidget):
             ):
                 self._announce_first_blood(name)
 
-            if deaths > prev['deaths']:
+            feed_live = getattr(self, '_feed_live', False)
+            if feed_live:
+                pass                              # the server's memory counts the sprees (_feed_tick)
+            elif deaths > prev['deaths']:
                 ended = prev['streak']
                 prev['streak'] = 0
                 if self._spree_end_enabled and ended >= self._spree_end_min:
@@ -6533,25 +6552,31 @@ class SpreeTab(QWidget):
                 old_streak = prev['streak']
                 new_streak = old_streak + gained
                 prev['streak'] = new_streak
-
-                if self._spree_enabled:
-                    thresholds = sorted(self._spree_thresholds.keys(), reverse=True)
-                    for t in thresholds:
-                        if old_streak < t <= new_streak:
-                            if manual_mode.skip("Killing sprees"):
-                                break
-                            step = sorted(self._spree_thresholds).index(t)
-                            line = announce_lines.fill(
-                                announce_lines.auto_spree(self._spree_thresholds[t], step),
-                                {"player": name}, {"player": self._team_colour(name)})
-                            self._say("SPREE", [line], "Announce killing spree", first=name)
-                            break
+                self._announce_spree(name, old_streak, new_streak)
 
             prev['kills'] = kills
             prev['deaths'] = deaths
 
             if kd_enabled and getattr(self.messages_tab, 'stats_store', None):
-                self.messages_tab.stats_store.update_player(name, kills, deaths, prev.get('streak', 0))
+                streak_now = (self._mem_streaks.get(name.lower(), 0) if feed_live
+                              else prev.get('streak', 0))
+                self.messages_tab.stats_store.update_player(name, kills, deaths, streak_now)
+
+    def _announce_spree(self, name, old_streak, new_streak):
+        """The streak went from ``old_streak`` to ``new_streak``: say the highest
+        step it passed, if any."""
+        if not self._spree_enabled:
+            return
+        for t in sorted(self._spree_thresholds.keys(), reverse=True):
+            if old_streak < t <= new_streak:
+                if manual_mode.skip("Killing sprees"):
+                    return
+                step = sorted(self._spree_thresholds).index(t)
+                line = announce_lines.fill(
+                    announce_lines.auto_spree(self._spree_thresholds[t], step),
+                    {"player": name}, {"player": self._team_colour(name)})
+                self._say("SPREE", [line], "Announce killing spree", first=name)
+                return
 
     # ---- sending: the helper in colour, else the old way (announce_lines) -------------
     def _note_players(self, players):
@@ -6605,20 +6630,19 @@ class SpreeTab(QWidget):
 
     # ---- spree ended -------------------------------------------------------------------
     def _spree_ended(self, name, kills):
-        """``name`` died with a ``kills`` streak.  With the server's memory read,
-        give it a moment to show the killer (the list can come first)."""
-        if self._end_memory_live:
-            QTimer.singleShot(self.SPREE_END_WAIT_MS, lambda: self._announce_spree_end(name, kills))
-        else:
-            self._announce_spree_end(name, kills)
+        """From the player list: ``name`` died with a ``kills`` streak (the
+        list only counts sprees while the server's memory can't be read)."""
+        self._announce_spree_end(name, kills)
 
-    def _announce_spree_end(self, name, kills):
+    def _announce_spree_end(self, name, kills, killer=None):
+        """``killer``: who ended it, from the server's memory (None = look in
+        ``_recent_killers``, "" = nobody: suicide, team kill)."""
         if not self._spree_end_enabled or manual_mode.skip("Killing sprees"):
             return
-        killer = None
-        found = self._recent_killers.pop(name.strip().lower(), None)
-        if found and time.monotonic() - found[1] <= self.KILLER_KEEP_SECONDS:
-            killer = found[0]
+        if killer is None:
+            found = self._recent_killers.pop(name.strip().lower(), None)
+            if found and time.monotonic() - found[1] <= self.KILLER_KEEP_SECONDS:
+                killer = found[0]
         values = {"player": name, "kills": kills}
         colours = {"player": self._team_colour(name)}
         if killer and killer.strip().lower() != name.strip().lower():
@@ -6634,32 +6658,72 @@ class SpreeTab(QWidget):
         self._say("SPREE ENDED", [line], "Announce spree ended", first=name)
 
     def _start_end_watch(self, new_map):
-        if not self._spree_end_enabled:
+        """Read kills from the server's memory while sprees or "spree ended" are
+        on.  ``new_map``: a map change seen in the mission list."""
+        if not self._spree_end_enabled and not self._spree_enabled:
             return
-        self._end_memory.start(new_map=new_map)
+        if self._end_timer.isActive():
+            if new_map and self._feed_live:
+                return                          # the feed saw the round end itself (no double count)
+        self._feed.start(new_map=new_map)
         if not self._end_timer.isActive():
             self._end_timer.start()
 
     def _stop_end_watch(self):
         self._end_timer.stop()
-        self._end_memory.stop()
-        self._end_memory_live = False
+        self._feed.stop()
+        self._set_feed_live(False)
         self._recent_killers = {}
 
-    def _end_memory_tick(self):
-        """Once a second while "spree ended" is on: who killed whom, from the
-        server's memory (first_blood_memory, read-only)."""
-        if not self._spree_end_enabled:
+    def _set_feed_live(self, live):
+        """Switch who counts the sprees, carrying the streaks across by name."""
+        if live == self._feed_live:
+            return
+        if live:
+            self._mem_streaks = {}
+            for stat in self._player_stats.values():
+                name = str(stat.get('name', '')).strip().lower()
+                if name and stat.get('streak', 0):
+                    self._mem_streaks[name] = stat['streak']
+            wire_log("[SPREE] sprees: reading kills from the server's memory")
+        else:
+            for stat in self._player_stats.values():
+                name = str(stat.get('name', '')).strip().lower()
+                stat['streak'] = self._mem_streaks.get(name, 0)
+            wire_log(f"[SPREE] sprees: server memory not readable ({self._feed.status}) "
+                     "- the player list counts them")
+        self._feed_live = live
+
+    def _feed_tick(self):
+        """Twice a second while sprees or "spree ended" are on: every kill and
+        death since the last read, in the order they happened (kill_feed_memory)."""
+        if not self._spree_end_enabled and not self._spree_enabled:
             self._stop_end_watch()
             return
-        kills = self._end_memory.poll(skip=self._restoring)
-        self._end_memory_live = kills is not None
-        now = time.monotonic()
-        for kill in kills or []:
-            if kill.victim:
-                self._recent_killers[kill.victim.strip().lower()] = (kill.name, now)
-        self._recent_killers = {v: k for v, k in self._recent_killers.items()
-                                if now - k[1] <= self.KILLER_KEEP_SECONDS}
+        events = self._feed.poll(skip=self._restoring)
+        self._set_feed_live(events is not None)
+        for event in events or []:
+            self._feed_event(event)
+
+    def _feed_event(self, event):
+        if event.kind == "reset":
+            self._mem_streaks = {}
+            return
+        key = event.name.strip().lower()
+        if not key:
+            return
+        if event.kind == "kill":
+            old = self._mem_streaks.get(key, 0)
+            self._mem_streaks[key] = old + 1
+            self._announce_spree(event.name, old, old + 1)
+        elif event.kind == "death":
+            ended = self._mem_streaks.pop(key, 0)
+            if self._spree_end_enabled and ended >= self._spree_end_min:
+                killer = event.other or ""
+                wire_log(f"[SPREE] from memory: {event.name} died on a {ended} streak"
+                         + (f", killed by {killer}" if killer else "")
+                         + (f" (frame {event.clock})" if event.clock is not None else ""))
+                self._announce_spree_end(event.name, ended, killer)
 
     def _announce_first_blood(self, name):
         """First blood to ``name`` (from the server's memory or the player list)."""
