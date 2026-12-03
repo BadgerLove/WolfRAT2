@@ -24,6 +24,7 @@ from wolfrat import vote_rules
 from wolfrat import map_match
 from wolfrat import first_blood_memory
 from wolfrat import kill_feed_memory
+from wolfrat import vote_end_guard
 from wolfrat import weather
 from wolfrat import start_game
 from wolfrat import coop_guard
@@ -6953,6 +6954,11 @@ class ModsTab(QWidget):
         self.roster = ModRoster()  # who is a mod, at which rank
         self._seen_chat_ids = set()  # for dedup
         self._chat_initialized = False
+        # No player !vote / !skip near the end of a map (vote_end_guard, Dale
+        # 2026-12-03).  Wired by the main window: whole minutes left (None =
+        # unknown / co-op) and whether the round is over (None = can't read).
+        self.minutes_left = lambda: None
+        self.round_over_now = lambda: None
         # Map vote state
         self._vote_enabled = True  # controlled from Settings tab
         self._vote_threshold = 51  # controlled from Settings tab
@@ -7616,6 +7622,25 @@ class ModsTab(QWidget):
             if refusals is not None:
                 refusals.append(line)
 
+        def vote_too_late():
+            """True (after telling the player) when a map / skip vote can't
+            start because the map ends too soon or the round is over."""
+            try:
+                minutes = self.minutes_left()
+            except Exception:
+                minutes = None
+            try:
+                over = self.round_over_now()
+            except Exception:
+                over = None
+            if not vote_end_guard.too_late(minutes, over):
+                return False
+            wire_log(f"[VOTE] {cmd} from {sender} refused: map ending "
+                     f"({minutes} min left, round over {over})")
+            refuse(vote_end_guard.CHAT_LINE, "Refuse vote at map end",
+                   phone=vote_end_guard.PHONE_LINE)
+            return True
+
         def no_player():
             """For the phone: nobody on the server has the name typed."""
             tell_phone(f"Player not found: {args[0]}" if args
@@ -7837,6 +7862,8 @@ class ModsTab(QWidget):
                     "Usage: !vote <map name>", "Send vote usage"
                 )
                 return
+            if vote_too_late():
+                return
             # Need 2+ players
             player_count = len(self.server.players)
             if player_count < 2:
@@ -7896,6 +7923,8 @@ class ModsTab(QWidget):
                 refuse(
                     "Skip vote already in progress", "Send skip vote status"
                 )
+                return
+            if vote_too_late():
                 return
             # 15-minute cooldown check
             remaining = int(self._skip_cooldown_until - time.time())
@@ -11133,6 +11162,16 @@ class MainWindow(QMainWindow):
         # Load Preset / Edit Order wait for a fresh map when this one is
         # nearly over (MissionsTab._feed_time_ok).
         self.missions_tab.minutes_left = sky_minutes_left
+        # Players' !vote / !skip are refused near the end of a map (vote_end_guard).
+        self.mods_tab.minutes_left = sky_minutes_left
+
+        def round_over_now():
+            """The server's round-over latch (scoreboard), None when unreadable."""
+            raw = self.weather_tab.read_server(map_weapons.ROUND_OVER_FLAG, 4)
+            if not raw or len(raw) != 4:
+                return None
+            return int.from_bytes(raw, "little") != 0
+        self.mods_tab.round_over_now = round_over_now
         self.server_link_panel = ServerLinkPanel(
             self.weather_tab.link_state,
             self.weather_tab.link_to_server,
