@@ -770,9 +770,9 @@ def test_settings_steps_move_only_values_still_on_the_old_default():
     old = {"on": True, "extra_ms": 70, "max_ms": 400, "min_ping_ms": 80, "tune_mode": lc.TUNE_APPLY,
            "reapply": True, "auto_enabled_once": True}
     out, moved = lc.apply_settings_steps(old)
-    assert (out["max_ms"], out["min_ping_ms"], out["tune_mode"]) == (300, 0, lc.TUNE_WATCH)
+    assert (out["max_ms"], out["min_ping_ms"], out["tune_mode"]) == (450, 0, lc.TUNE_WATCH)
     assert out["extra_ms"] == 70 and out["on"] is True and out["defaults_level"] == lc.SETTINGS_LEVEL
-    assert len(moved) == 3 and any("Minimum ping 80 ms -> 0 (everyone)" in m for m in moved)
+    assert len(moved) == 4 and any("Minimum ping 80 ms -> 0 (everyone)" in m for m in moved)
     assert old["max_ms"] == 400                                  # the caller's dict is not changed
 
     chosen = dict(old, max_ms=500, min_ping_ms=120, tune_mode=lc.TUNE_OFF)
@@ -785,7 +785,7 @@ def test_settings_steps_move_only_values_still_on_the_old_default():
     assert moved == []                                           # put back by the admin: stays
 
     new, moved = lc.apply_settings_steps({})
-    assert (new["max_ms"], new["min_ping_ms"], new["tune_mode"]) == (300, 0, lc.TUNE_WATCH)
+    assert (new["max_ms"], new["min_ping_ms"], new["tune_mode"]) == (450, 0, lc.TUNE_WATCH)
     assert moved == []                                           # a new install: nothing "moved"
 
     newer, moved = lc.apply_settings_steps(dict(old, defaults_level=lc.SETTINGS_LEVEL + 5))
@@ -795,7 +795,8 @@ def test_settings_steps_move_only_values_still_on_the_old_default():
 def test_a_new_install_starts_on_the_recommended_settings(qtbot, tmp_path, monkeypatch):
     p = _panel(qtbot, tmp_path, monkeypatch, lc.State(lc.STOCK))
     s = p._settings
-    assert (s.extra_ms, s.max_ms, s.min_ping_ms, s.tune_mode) == (70, 300, 0, lc.TUNE_WATCH)
+    assert (s.extra_ms, s.max_ms, s.min_ping_ms, s.tune_mode, s.send_budget) == (
+        70, 450, 0, lc.TUNE_WATCH, lc.SEND_BUDGET_HIGH)
     assert p.on_cb.isChecked() and p.reapply_cb.isChecked()
     assert _saved(tmp_path)["defaults_level"] == lc.SETTINGS_LEVEL
 
@@ -826,15 +827,15 @@ def test_an_updating_server_moves_once_and_writes_it_into_the_running_server(
     logs = []
     p = panel_mod.LagCompPanel(cfg, tmp_path / "lc_history.json", tmp_path, log=logs.append)
     qtbot.addWidget(p)
-    assert (p.max_spin.value(), p.min_spin.value()) == (300, 0)
+    assert (p.max_spin.value(), p.min_spin.value()) == (450, 0)
     assert p.tune_combo.currentData() == lc.TUNE_WATCH and p.extra_spin.value() == 70
     assert sum("Recommended settings applied once" in line for line in logs) == 1
     saved = _saved(tmp_path)
-    assert (saved["max_ms"], saved["min_ping_ms"], saved["tune_mode"]) == (300, 0, lc.TUNE_WATCH)
+    assert (saved["max_ms"], saved["min_ping_ms"], saved["tune_mode"]) == (450, 0, lc.TUNE_WATCH)
     assert saved["defaults_level"] == lc.SETTINGS_LEVEL
 
     p.server_tick(_Mem(), writable=True)                 # the server still had 400 / 80 / apply
-    assert written == [lc.Settings(False, 70, 300, 0, lc.TUNE_WATCH)]
+    assert written == [lc.Settings(False, 70, 450, 0, lc.TUNE_WATCH)]
     p.server_tick(_Mem(), writable=True)
     assert len(written) == 1                             # once
 
@@ -845,7 +846,7 @@ def test_an_updating_server_moves_once_and_writes_it_into_the_running_server(
     logs2 = []
     p2 = panel_mod.LagCompPanel(cfg, tmp_path / "lc_history.json", tmp_path, log=logs2.append)
     qtbot.addWidget(p2)
-    assert p2.min_spin.value() == 80 and p2.max_spin.value() == 300
+    assert p2.min_spin.value() == 80 and p2.max_spin.value() == 450
     assert not any("Recommended settings" in line for line in logs2)
 
 
@@ -888,7 +889,7 @@ def _tune_row(slot, name, ping, center=70, **kw):
 
 def _v6_state(rows, pt_apply=0):
     state = _v5_state()
-    state.settings = lc.Settings(False, 70, 300, 0)      # the helper's own auto-tune: Off
+    state.settings = lc.Settings(False, 70, 450, 0)      # the helper's own auto-tune: Off
     s = state.stats
     s.has_v6, s.pt_apply, s.pt_spread_ms = True, pt_apply, 40
     s.players = [lc.PlayerStats(r.slot, r.name, r.ping, r.ping + 70, 900, 300, 250, 60, 10)
@@ -939,10 +940,10 @@ def test_the_auto_tune_combo_and_help_say_it_is_per_player(qtbot, tmp_path, monk
 
 
 def test_settings_step_2_turns_the_old_on_into_watch_once(qtbot, tmp_path, monkeypatch):
-    level1 = {"on": True, "extra_ms": 70, "max_ms": 300, "min_ping_ms": 0, "reapply": True,
+    level1 = {"on": True, "extra_ms": 70, "max_ms": 450, "min_ping_ms": 0, "reapply": True,
               "auto_enabled_once": True, "defaults_level": 1}
     out, moved = lc.apply_settings_steps(dict(level1, tune_mode=lc.TUNE_APPLY))
-    assert out["tune_mode"] == lc.TUNE_WATCH and out["defaults_level"] == 2 == lc.SETTINGS_LEVEL
+    assert out["tune_mode"] == lc.TUNE_WATCH and out["defaults_level"] == lc.SETTINGS_LEVEL
     assert moved == ["Auto-tune per player On -> Watch"]
     for mode in (lc.TUNE_OFF, lc.TUNE_WATCH):                         # an admin's choice stays
         out, moved = lc.apply_settings_steps(dict(level1, tune_mode=mode))
@@ -959,7 +960,7 @@ def test_settings_step_2_turns_the_old_on_into_watch_once(qtbot, tmp_path, monke
                                log=logs.append)
     qtbot.addWidget(p)
     assert p.tune_combo.currentData() == lc.TUNE_WATCH
-    assert _saved(tmp_path)["tune_mode"] == lc.TUNE_WATCH and _saved(tmp_path)["defaults_level"] == 2
+    assert _saved(tmp_path)["tune_mode"] == lc.TUNE_WATCH and _saved(tmp_path)["defaults_level"] == lc.SETTINGS_LEVEL
     assert [line for line in logs if "Recommended" in line] == [
         "Lag compensation: Recommended settings applied once: Auto-tune per player On -> Watch. "
         "Change them back on this page if you prefer."]
@@ -1145,7 +1146,7 @@ def test_a_move_goes_to_the_console_and_the_event_log_with_its_evidence(
     hist = json.loads((tmp_path / "lc_history.json").read_text(encoding="utf-8"))[-1]
     assert hist["auto_tune"]["differ"] == {"ez": 50} and hist["auto_tune"]["mode"] == "watch"
     assert [m["to"] for m in hist["auto_tune"]["moves"]] == [50]
-    assert hist["setting"] == "ping +70 ms (auto-tune per player: watch), none under 0, max 300"
+    assert hist["setting"] == "ping +70 ms (auto-tune per player: watch), none under 0, max 450"
 
 
 def test_a_helper_still_running_the_old_server_wide_auto_tune_gets_it_switched_off(
@@ -1340,7 +1341,8 @@ def test_the_knife_setting_is_saved_and_read_back(qtbot, tmp_path, monkeypatch):
     assert not any("Recommended" in line for line in logs)
     assert _saved(tmp_path) == before_the_knife                       # not rewritten for it
     _pick_knife(p, lc.KNIFE_WATCH)
-    assert _saved(tmp_path) == dict(before_the_knife, knife_mode=lc.KNIFE_WATCH)
+    assert _saved(tmp_path) == dict(before_the_knife, knife_mode=lc.KNIFE_WATCH,
+                                    send_budget=lc.SEND_BUDGET_HIGH)
     # Read back on the next start, each value.
     for mode in (lc.KNIFE_OFF, lc.KNIFE_WATCH, lc.KNIFE_ON):
         q, _ = start(knife_mode=mode)
@@ -1378,7 +1380,7 @@ def test_changing_the_knife_writes_one_log_line_and_goes_into_the_server(
     assert p.wants_write()
     p.server_tick(_Writes(), writable=True)
     assert [s.knife_mode for s in written] == [lc.KNIFE_WATCH]        # with the other settings
-    assert written[0] == lc.Settings(False, 70, 300, 0, lc.TUNE_WATCH, lc.KNIFE_WATCH)
+    assert written[0] == lc.Settings(False, 70, 450, 0, lc.TUNE_WATCH, lc.KNIFE_WATCH)
     assert resets == []                                               # the counters carry on
     p._settings_settled()                                             # nothing changed: nothing
     assert len(_event_rows(tmp_path)) == had + 1
@@ -1387,13 +1389,13 @@ def test_changing_the_knife_writes_one_log_line_and_goes_into_the_server(
     p.extra_spin.setValue(80)
     _pick_knife(p, lc.KNIFE_OFF)
     assert [r["message"] for r in _event_rows(tmp_path)[had + 1:]] == [
-        "Settings updated: ping +80 ms (auto-tune per player: watch), none under 0, max 300",
+        "Settings updated: ping +80 ms (auto-tune per player: watch), none under 0, max 450",
         "Knife: Watch -> Off"]
     # Another setting alone: no knife line.
     p.extra_spin.setValue(70)
     p._settings_settled()
     assert [r["message"] for r in _event_rows(tmp_path)[had + 3:]] == [
-        "Settings updated: ping +70 ms (auto-tune per player: watch), none under 0, max 300"]
+        "Settings updated: ping +70 ms (auto-tune per player: watch), none under 0, max 450"]
 
 
 def test_a_restarted_server_gets_the_knife_setting_back(qtbot, tmp_path, monkeypatch):
@@ -1516,7 +1518,7 @@ def test_the_old_best_figures_are_gone_from_the_page(qtbot, tmp_path, monkeypatc
     for band in s.bands:
         band.close_lag, band.hits_lag, band.cal_total, band.cal_median = 400, 120, 900, 100
     s.has_tuner, s.tune_mode = True, lc.TUNE_OFF                      # as WolfRAT keeps it
-    s.tune_value_ms, s.tune_median_ms, s.tune_samples, s.tune_decisions = 70, 100, 450, 33
+    s.tune_value_ms, s.tune_median_ms, s.tune_samples, s.tune_decisions = 70, 100, 457, 33
     old_row = {"key": "1-00000001", "started": "2026-11-30 20:00", "minutes": 90,
                "setting": "ping +70 ms, none under 0, max 300", "hits": 500, "plain_hits": 400,
                "gained": 150, "lost": 50, "cal_total": 5000, "cal_median": 100}
@@ -1534,7 +1536,7 @@ def test_the_old_best_figures_are_gone_from_the_page(qtbot, tmp_path, monkeypatc
     text = "\n".join(shown)
     assert "Snapshot (" in text and "<b>1,200</b> hits" in text       # the page is filled in
     for gone in ("Best", "best rewind", "Suggested", "Use suggested", "+100", "rolling best",
-                 "Server-wide", "450"):
+                 "Server-wide", "457"):
         assert gone not in text, gone
     # The two tables that had a "Best" column.
     assert _header(p.bands_table) == ["Target ping", "On", "Low shots", "Low hit %", "Lag shots",
@@ -1553,6 +1555,23 @@ def test_the_old_best_figures_are_gone_from_the_page(qtbot, tmp_path, monkeypatc
     # The file keeps what it had (analysis scripts read it), old rows included.
     saved = json.loads((tmp_path / "lc_history.json").read_text(encoding="utf-8"))
     assert saved[0] == old_row
+
+
+def test_v8_send_budget_combo_and_hitfix_lines(qtbot, tmp_path, monkeypatch):
+    state = _v7_state()
+    s = state.stats
+    s.has_v8 = True
+    s.send_budget_ready, s.send_budget_bytes, s.send_budget_live = 1, 1150, 1150
+    s.hit_fix_mode = 1
+    s.corpse_passed, s.order_saved, s.live_bone_aligned = 19, 4, 210
+    p = _panel(qtbot, tmp_path, monkeypatch, state)
+    p._refresh_stats(force=True)
+    assert not p.budget_lbl.isHidden()
+    assert "1,150 B per update" in p.budget_lbl.text()
+    assert not p.hitfix_lbl.isHidden()
+    assert "19 dead-body blocks skipped" in p.hitfix_lbl.text()
+    assert "4 close-target order saves" in p.hitfix_lbl.text()
+    assert p.budget_combo.currentData() == lc.SEND_BUDGET_HIGH
 
 
 def test_a_quiet_server_stops_writing_the_events_log_and_the_history_file(

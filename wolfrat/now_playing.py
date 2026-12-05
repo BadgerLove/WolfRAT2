@@ -321,20 +321,33 @@ class MatchReader:
     # -- players
     def _players(self, mem, base, capacity) -> tuple:
         found, by_entity, bodies = [], {}, set()
-        try:
-            bodies.add(struct.unpack("<I", mem.read(base, 4))[0])     # the host's own body is no bot
-        except Exception:
-            pass
+        bulk = None
+        if hasattr(mem, "read_bulk"):
+            try:
+                bulk = mem.read_bulk(base, capacity * jp.SLOT_STRIDE)
+            except Exception:
+                bulk = None
+        if bulk is not None:
+            bodies.add(struct.unpack_from("<I", bulk, 0)[0])
+        else:
+            try:
+                bodies.add(struct.unpack("<I", mem.read(base, 4))[0])     # the host's own body is no bot
+            except Exception:
+                pass
         for index in range(1, capacity):                 # slot 0 is the host
             slot = base + index * jp.SLOT_STRIDE
-            try:
-                head = mem.read(slot, SLOT_HEAD)
-            except Exception:
-                continue
+            if bulk is not None:
+                off = index * jp.SLOT_STRIDE
+                head = bulk[off:off + SLOT_HEAD]
+            else:
+                try:
+                    head = mem.read(slot, SLOT_HEAD)
+                except Exception:
+                    continue
             bodies.add(struct.unpack_from("<I", head, jp.ENTITY_OFFSET)[0])
             if not head[jp.SLOT_USED_OFFSET]:
                 continue
-            name = _text(head[jp.NAME_OFFSET:jp.NAME_OFFSET + jp.NAME_LEN])
+            name = _text(bytes(head[jp.NAME_OFFSET:jp.NAME_OFFSET + jp.NAME_LEN]))
             if not name:
                 continue
             entity = struct.unpack_from("<I", head, jp.ENTITY_OFFSET)[0]
@@ -342,12 +355,18 @@ class MatchReader:
             stat = lambda n: struct.unpack_from("<i", head, SLOT_STATS_OFFSET + 4 * n)[0]
             ping = alive = None
             hill_s = 0
-            try:
-                ping = struct.unpack("<i", mem.read(slot + SLOT_PING_OFFSET, 4))[0]
-                alive = bool(mem.read(slot + SLOT_ALIVE_OFFSET, 1)[0])
-                hill_s = struct.unpack("<i", mem.read(slot + jp.SLOT_HILL_OFFSET, 4))[0]
-            except Exception:
-                pass
+            if bulk is not None:
+                off = index * jp.SLOT_STRIDE
+                ping = struct.unpack_from("<i", bulk, off + SLOT_PING_OFFSET)[0]
+                alive = bool(bulk[off + SLOT_ALIVE_OFFSET])
+                hill_s = struct.unpack_from("<i", bulk, off + jp.SLOT_HILL_OFFSET)[0]
+            else:
+                try:
+                    ping = struct.unpack("<i", mem.read(slot + SLOT_PING_OFFSET, 4))[0]
+                    alive = bool(mem.read(slot + SLOT_ALIVE_OFFSET, 1)[0])
+                    hill_s = struct.unpack("<i", mem.read(slot + jp.SLOT_HILL_OFFSET, 4))[0]
+                except Exception:
+                    pass
             pos = health = None
             weapon = ""
             if entity:

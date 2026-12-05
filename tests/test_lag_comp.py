@@ -547,8 +547,8 @@ def test_reading_a_version_4_helpers_block_falls_back_to_its_own_size():
             return data[address:address + size]
 
     raw = lc._read_block(Proc(), 0)
-    assert asked == [51084, 4, 28948]                  # all of it, its size, then that much
-    assert len(raw) == lc.SHARED_SIZE and raw[V4_BYTES:] == b"\0" * (51084 - V4_BYTES)
+    assert asked == [lc.SHARED_SIZE, 4, 28948]         # all of it, its size, then that much
+    assert len(raw) == lc.SHARED_SIZE and raw[V4_BYTES:] == b"\0" * (lc.SHARED_SIZE - V4_BYTES)
     block, s = lc.parse_stats(raw, now_ticks=2000)
     assert s.has_v4 and not s.has_v5 and s.dead_hits == 7 and s.what_if[5].steps == 60
     assert block.owner_pid == 4242
@@ -1047,30 +1047,28 @@ def _crew(s):
 
 
 def test_version_7_block_layout_matches_the_spec():
-    assert lc.VERSION == 7
+    assert lc.VERSION == 8
     assert [(k, lc._OFF[k], getattr(lc._Shared, k).size) for k, _, _ in V7_LAYOUT] == \
         list(V7_LAYOUT)
-    # They are the last fields, in the spec's order, with no gap between them.
-    assert [name for name, _ in lc._Shared._fields_][-len(V7_LAYOUT):] == \
-        [k for k, _, _ in V7_LAYOUT]
     # knifeMode is the one signed field (int32_t); the others are uint32_t.
     kinds = dict(lc._Shared._fields_)
     assert kinds["knife_mode"] is lc.ctypes.c_int32
     assert all(kinds[k] is lc.ctypes.c_uint32 for k, _, size in V7_LAYOUT[1:] if size == 4)
     assert lc.ctypes.sizeof(kinds["knife_what_if"]) == 4 * lc.WHATIF_COLS == 32
-    # Nothing before it moves: the version 6 block ends where the knife begins.
+    # Nothing before it moves: the version 6 block ends where the knife begins,
+    # and version 7 stays 51,084 bytes where version 8 begins.
     assert lc._OFF["knife_mode"] == lc._V6_SIZE == V6_BYTES == 50980
-    assert lc._OFF["reserved7"] + 32 == lc._V7_SIZE == lc.SHARED_SIZE == V7_BYTES
-    assert lc.ctypes.sizeof(lc._Shared) == 51084
-    assert (lc._V2_SIZE, lc._V3_SIZE, lc._V4_SIZE, lc._V5_SIZE, lc._V6_SIZE) == (
-        26344, 28420, 28948, 28964, 50980)
+    assert lc._OFF["reserved7"] + 32 == lc._V7_SIZE == lc._OFF["send_budget_bytes"] == V7_BYTES
+    assert lc._V8_SIZE == lc.SHARED_SIZE == lc.ctypes.sizeof(lc._Shared) == 51132
+    assert (lc._V2_SIZE, lc._V3_SIZE, lc._V4_SIZE, lc._V5_SIZE, lc._V6_SIZE, lc._V7_SIZE) == (
+        26344, 28420, 28948, 28964, 50980, 51084)
     assert lc._OFF["player_tune"] == 28980 and lc._OFF["pt_apply"] == 28964
 
 
 def test_version_7_numbers_are_read_from_the_specs_own_offsets():
     """Bytes written where the helper's C code puts them, not through the
     Python layout: a field in the wrong place here would read the wrong one."""
-    raw = bytearray(bytes(_v7(stats_since=1000, tests=900)))
+    raw = bytearray(bytes(_v7(stats_since=1000, tests=900))[:V7_BYTES])
     struct.pack_into("<iIIIIII", raw, 50980, 1, 1, 12, 7, 3, 2, 1)
     struct.pack_into("<8I", raw, 51008, 7, 1, 2, 9, 10, 10, 8, 5)
     struct.pack_into("<III", raw, 51040, 1, 640, 61)
@@ -1185,8 +1183,8 @@ def test_reading_a_version_6_helpers_block_falls_back_to_its_own_size():
             return data[address:address + size]
 
     raw = lc._read_block(Proc(), 0)
-    assert asked == [51084, 4, 50980]
-    assert len(raw) == lc.SHARED_SIZE and raw[V6_BYTES:] == b"\0" * 104
+    assert asked == [lc.SHARED_SIZE, 4, 50980]
+    assert len(raw) == lc.SHARED_SIZE and raw[V6_BYTES:] == b"\0" * (lc.SHARED_SIZE - V6_BYTES)
     _, s = lc.parse_stats(raw, now_ticks=2000)
     assert s.has_v6 and not s.has_v7 and s.player_tune[0].steps == 900 and s.pt_apply == 1
 
@@ -1278,17 +1276,46 @@ def test_the_knife_setting_its_default_and_what_it_leaves_alone():
 
 
 def test_the_recommended_settings_steps_are_as_they_were():
-    """The knife's default comes from DEFAULT_KNIFE_MODE, not from a step: no
-    install is 'moved', and the level stays 2."""
-    assert lc.SETTINGS_LEVEL == 2
+    """Step 3 moves max_ms 300 -> 450 once for 340+ ping players (Nova); custom
+    values stay untouched."""
+    assert lc.SETTINGS_LEVEL == 3
     assert lc.SETTINGS_STEPS == (
         (1, {"tune_mode": (lc.TUNE_APPLY, lc.TUNE_WATCH), "max_ms": (400, 300),
              "min_ping_ms": (80, 0)}),
-        (2, {"tune_mode": (lc.TUNE_APPLY, lc.TUNE_WATCH)}))
-    out, moved = lc.apply_settings_steps({"defaults_level": 2, "knife_mode": lc.KNIFE_WATCH})
-    assert out == {"defaults_level": 2, "knife_mode": lc.KNIFE_WATCH} and moved == []
+        (2, {"tune_mode": (lc.TUNE_APPLY, lc.TUNE_WATCH)}),
+        (3, {"max_ms": (300, 450)}))
+    out, moved = lc.apply_settings_steps({"defaults_level": 3, "knife_mode": lc.KNIFE_WATCH})
+    assert out == {"defaults_level": 3, "knife_mode": lc.KNIFE_WATCH} and moved == []
+    out, moved = lc.apply_settings_steps({"defaults_level": 2, "max_ms": 300})
+    assert out["max_ms"] == 450 and out["defaults_level"] == 3
+    assert moved == ["Maximum rewind 300 ms -> 450 ms"]
+    out, moved = lc.apply_settings_steps({"defaults_level": 2, "max_ms": 250})
+    assert out["max_ms"] == 250 and moved == []
     out, moved = lc.apply_settings_steps({})
     assert "knife_mode" not in out and moved == []
+
+
+def test_version_8_block_send_budget_and_hit_fix_counters():
+    b = _full_v7()
+    b.version, b.size = 8, 51132
+    b.send_budget_bytes, b.send_budget_ready, b.send_budget_live = 1150, 1, 1150
+    b.hit_fix_mode = 1
+    b.corpse_passed, b.order_saved, b.live_bone_aligned = 42, 9, 310
+    b.send_budget_addr = 0x00C8FC50
+    _, s = lc.parse_stats(bytes(b), now_ticks=2000)
+    assert s.has_v8 and s.send_budget_bytes == 1150 and s.send_budget_ready == 1
+    assert s.send_budget_live == 1150 and s.hit_fix_mode == 1
+    assert (s.corpse_passed, s.order_saved, s.live_bone_aligned) == (42, 9, 310)
+    rec = lc.v8_record(s)
+    assert rec == {
+        "send_budget": {"bytes": 1150, "ready": 1, "live": 1150},
+        "hit_fix": {"mode": 1, "corpse_passed": 42, "order_saved": 9, "live_bone_aligned": 310},
+    }
+    # Pending reset clears hit_fix counters and preserves budget state:
+    b.reset_seq, b.seen_reset_seq = 5, 4
+    _, s_rst = lc.parse_stats(bytes(b), now_ticks=2000)
+    assert (s_rst.corpse_passed, s_rst.order_saved, s_rst.live_bone_aligned) == (0, 0, 0)
+    assert s_rst.send_budget_ready == 1 and s_rst.send_budget_bytes == 1150
 
 
 # ------------------------------- the snapshot: knife and crew in, old figures out

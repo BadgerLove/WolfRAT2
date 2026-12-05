@@ -455,7 +455,7 @@ def test_what_was_learned_is_saved_and_read_back(tmp_path):
     t.entry("Locky").top_seconds = 75.5
     assert t.save(now=T0 + 10)
     data = json.loads(path.read_text(encoding="utf-8"))
-    assert data["version"] == 1 and sorted(data["players"]) == ["Locky", "ez"]
+    assert data["version"] == 2 and sorted(data["players"]) == ["Locky", "ez"]
     again = pt.PlayerTuner(path)
     assert {n: e.to_json() for n, e in again.players.items()} == \
         {n: e.to_json() for n, e in t.players.items()}
@@ -463,6 +463,47 @@ def test_what_was_learned_is_saved_and_read_back(tmp_path):
     assert (ez.offset, ez.since_move, ez.down_wins, ez.ping) == (-20, 4, 3, 60)
     assert ez.down == pytest.approx(0.786) and ez.moves[0]["to"] == 50
     assert again.entry("Locky").locked and not again.problem
+
+
+def test_burst_spike_after_losing_session_never_triggers_false_move_and_v1_cleans_up(tmp_path):
+    """Regression (2026-12-05): OscarMike (228/475 = 48.0%) and AngelExalted
+    (457/919 = 49.7%) moved down from +70 to +50 because a late burst pushed
+    the 0-floored CUSUM over 4.7 even though -40 lost overall."""
+    path = tmp_path / pt.FILE_NAME
+    t = pt.PlayerTuner(path)
+    s = Seat(t, name="OscarMike247", ping=135)
+    for _ in range(210):
+        s.look(dw=1, dl=1)
+    s.look(dl=37)
+    moves = s.look(dw=18)                               # 228 / 475 = 48.0% < 55%
+    assert moves == [] and s.entry.offset == 0
+    assert s.entry.down == pt.CUSUM_DOWN_H              # capped, waiting for real >=55% majority
+
+    v1_data = {
+        "version": 1,
+        "players": {
+            "OscarMike247": {
+                "offset": -20, "since_move": 100, "down_wins": 10, "down_losses": 10,
+                "up_wins": 5, "up_losses": 5, "down": 0.5, "up": 0.1,
+                "first_seen": T0, "last_seen": T0, "top_seconds": 0.0,
+                "ping": 141, "locked": False,
+                "moves": [{"time": T0, "why": "down", "from": 70, "to": 50,
+                           "shots": 475, "wins": 228}],
+            },
+            "RealMover": {
+                "offset": -20, "since_move": 0, "down_wins": 0, "down_losses": 0,
+                "up_wins": 0, "up_losses": 0, "down": 0.0, "up": 0.0,
+                "first_seen": T0, "last_seen": T0, "top_seconds": 0.0,
+                "ping": 120, "locked": False,
+                "moves": [{"time": T0, "why": "down", "from": 70, "to": 50,
+                           "shots": 200, "wins": 140}],
+            },
+        },
+    }
+    path.write_text(json.dumps(v1_data), encoding="utf-8")
+    reloaded = pt.PlayerTuner(path)
+    assert reloaded.entry("OscarMike247").offset == 0
+    assert reloaded.entry("RealMover").offset == -20
 
 
 def test_it_saves_when_something_changed_at_most_once_a_minute(tmp_path):

@@ -39,7 +39,9 @@ DLL_NAME = "wolfrat_lagcomp.dll"
 LOADED_PREFIX = "wolfrat_lagcomp_"
 EXPORT_NAME = b"WolfRatLagComp"
 MAGIC = 0x31434C57
-VERSION = 7              # 7 = the knife, and a shooter's own crew mates left where they are
+VERSION = 8              # 8 = server send budget, corpse pass-through, closest-hit order,
+                         # live-bone align, and 50-250p tournament scaling
+                         # (7 = the knife, and a shooter's own crew mates left where they are
                          # (6 = auto-tune per player: each player's own Extra, tested
                          # at +-40 by the helper, decided by WolfRAT (player_tune.py);
                          # 5 = claymore shrapnel never rewound, counted apart;
@@ -87,6 +89,17 @@ KNIFE_WATCH = 1          # count what it would do, move nothing
 KNIFE_ON = 2             # move the stab
 KNIFE_MODE_NAMES = {KNIFE_OFF: "off", KNIFE_WATCH: "watch", KNIFE_ON: "on"}
 
+# Server entity send budget (helper version 8, 2026-12-05).  Stock JO caps
+# g_EntitySendBudget at 600 B per update (~13 players while firing) and resets
+# it on every map load.  1,150 B doubles player + gunfire capacity while staying
+# inside a single <1,300 B UDP packet on retail and TAC clients alike.
+SEND_BUDGET_OFF = 0      # leave the server's g_EntitySendBudget alone (stock 600 B)
+SEND_BUDGET_STOCK = 600
+SEND_BUDGET_HIGH = 1150
+SEND_BUDGET_MAX = 1600
+HIT_FIX_OFF = 0
+HIT_FIX_ON = 1
+
 # Retail 1.7.5.7 / TAC / FMJ call sites, so WolfRAT can spot onHook's own
 # lag compensation before loading its helper DLL.
 _RETAIL_SITES = (
@@ -97,10 +110,11 @@ _RETAIL_SITES = (
 _LEG_TAIL = (0x4EA5C4, b"\x83\xc4\x08\x85\xc0\x75\x2d")
 
 DEFAULT_EXTRA_MS = 70
-DEFAULT_MAX_MS = 300
+DEFAULT_MAX_MS = 450
 DEFAULT_MIN_PING_MS = 0          # everyone is compensated
 DEFAULT_TUNE_MODE = TUNE_WATCH
 DEFAULT_KNIFE_MODE = KNIFE_ON
+DEFAULT_SEND_BUDGET = SEND_BUDGET_HIGH
 
 # Recommended settings, by level.  When the recommended values change, add a
 # step here: (level, {setting: (value before, value now)}).  An install whose
@@ -121,6 +135,9 @@ SETTINGS_STEPS = (
     # from evidence nobody has looked at yet: it starts by watching, once.
     # Off stays off and Watch stays Watch (an admin's choice either way).
     (2, {"tune_mode": (TUNE_APPLY, TUNE_WATCH)}),
+    # 2026-12-05 (v8): players at 340-380 ms (Nova / xresonance) need ~410-450 ms
+    # of rewind (ping + 70); 300 ms cut 110+ ms off every shot.
+    (3, {"max_ms": (300, 450)}),
 )
 SETTINGS_LEVEL = SETTINGS_STEPS[-1][0]
 _TUNE_TEXT = {TUNE_OFF: "Off", TUNE_WATCH: "Watch", TUNE_APPLY: "On"}
@@ -322,7 +339,17 @@ class _Shared(ctypes.LittleEndianStructure):
                                                     # left where they are
                 ("crew_saved", ctypes.c_uint32),    # of those: the old rule would have put a
                                                     # hit on the crew mate, the new one does not
-                ("reserved7", ctypes.c_uint32 * 8)]
+                ("reserved7", ctypes.c_uint32 * 8),
+                # version 8, appended (2026-12-05): server send budget + hit fixes.
+                ("send_budget_bytes", ctypes.c_int32),
+                ("send_budget_ready", ctypes.c_uint32),
+                ("send_budget_live", ctypes.c_int32),
+                ("hit_fix_mode", ctypes.c_int32),
+                ("corpse_passed", ctypes.c_uint32),
+                ("order_saved", ctypes.c_uint32),
+                ("live_bone_aligned", ctypes.c_uint32),
+                ("send_budget_addr", ctypes.c_uint32),
+                ("reserved8", ctypes.c_uint32 * 4)]
 
 
 class _TuneStep(ctypes.LittleEndianStructure):
@@ -348,7 +375,8 @@ _V4_SIZE = _OFF["device_steps"]            # 28,948: bots, what-if table, owner
 _V5_SIZE = _OFF["pt_apply"]                # 28,964: claymore shrapnel counted apart
 # And a version 6 helper's block is 50,980 bytes for good.
 _V6_SIZE = _OFF["knife_mode"]              # 50,980: auto-tune per player
-_V7_SIZE = SHARED_SIZE                     # 51,084: the knife, crew mates left alone
+_V7_SIZE = _OFF["send_budget_bytes"]       # 51,084: the knife, crew mates left alone
+_V8_SIZE = SHARED_SIZE                     # 51,132: send budget + hit fixes
 _TUNE_ROW = ctypes.sizeof(_PlayerTune)
 # The helper checks the same numbers when it is built (SPEC.md).
 assert ctypes.sizeof(_WhatIf) == 68
@@ -358,8 +386,16 @@ assert _V5_SIZE == 28964, "the version 5 part of the block must not move"
 assert _TUNE_ROW == 88
 assert _OFF["player_tune"] == 28980
 assert _V6_SIZE == 50980, "the version 6 part of the block must not move"
-assert _V7_SIZE == ctypes.sizeof(_Shared) == 51084, "version 7 block is 51,084 bytes"
+assert _V7_SIZE == 51084, "the version 7 part of the block must not move"
+assert _V8_SIZE == ctypes.sizeof(_Shared) == 51132, "version 8 block is 51,132 bytes"
 assert _OFF["owner_heartbeat"] == _OFF["owner_pid"] + 4
+
+
+def _clamp_budget(value: int) -> int:
+    v = int(value)
+    if v <= 0:
+        return SEND_BUDGET_OFF
+    return max(SEND_BUDGET_STOCK, min(SEND_BUDGET_MAX, v))
 
 
 @dataclass
@@ -370,13 +406,15 @@ class Settings:
     min_ping_ms: int = DEFAULT_MIN_PING_MS
     tune_mode: int = TUNE_OFF
     knife_mode: int = DEFAULT_KNIFE_MODE
+    send_budget: int = DEFAULT_SEND_BUDGET
 
     def clamp(self) -> "Settings":
         return Settings(bool(self.observe), max(-200, min(300, int(self.extra_ms))),
                         max(50, min(900, int(self.max_ms))),
                         max(0, min(500, int(self.min_ping_ms))),
                         max(TUNE_OFF, min(TUNE_APPLY, int(self.tune_mode))),
-                        max(KNIFE_OFF, min(KNIFE_ON, int(self.knife_mode))))
+                        max(KNIFE_OFF, min(KNIFE_ON, int(self.knife_mode))),
+                        _clamp_budget(self.send_budget))
 
     def same_core(self, other: Optional["Settings"]) -> bool:
         """True when only tune_mode or knife_mode changed (so counters do not
@@ -594,6 +632,15 @@ class Stats:
     crew_ready: int = 0                    # 1 = the helper can tell who rides with the shooter
     crew_steps: int = 0                    # close bullet steps with a crew mate left alone
     crew_saved: int = 0                    # of those: hits the old rule put on the crew mate
+    has_v8: bool = False                   # helper version 8 or later: send budget + hit fixes
+    send_budget_bytes: int = 0             # what WolfRAT asked for (0 = stock 600)
+    send_budget_ready: int = 0             # 1 = g_EntitySendBudget found in this exe
+    send_budget_live: int = 0              # current value in the server
+    hit_fix_mode: int = 0                  # 1 = corpse/order/live-bone fixes active
+    corpse_passed: int = 0                 # dead-body bone checks skipped
+    order_saved: int = 0                   # closer live person beat an earlier array slot
+    live_bone_aligned: int = 0             # bone checks aligned to live entity->Position
+    send_budget_addr: int = 0              # address of g_EntitySendBudget in the server
 
     @property
     def gain_percent(self) -> Optional[float]:
@@ -666,6 +713,7 @@ def parse_stats(raw: bytes, now_ticks: Optional[int] = None) -> tuple[_Shared, S
     has_v5 = len(raw) >= _V5_SIZE and ver >= 5 and sz >= _V5_SIZE
     has_v6 = len(raw) >= _V6_SIZE and ver >= 6 and sz >= _V6_SIZE
     has_v7 = len(raw) >= _V7_SIZE and ver >= 7 and sz >= _V7_SIZE
+    has_v8 = len(raw) >= _V8_SIZE and ver >= 8 and sz >= _V8_SIZE
     if len(raw) < SHARED_SIZE:
         raw = raw + b"\0" * (SHARED_SIZE - len(raw))
     shared = _Shared.from_buffer_copy(raw[:SHARED_SIZE])
@@ -711,6 +759,8 @@ def parse_stats(raw: bytes, now_ticks: Optional[int] = None) -> tuple[_Shared, S
             for c in range(WHATIF_COLS):
                 shared.knife_what_if[c] = 0
             shared.crew_steps = shared.crew_saved = 0
+        if has_v8:
+            shared.corpse_passed = shared.order_saved = shared.live_bone_aligned = 0
     cal = list(shared.cal)
     low, mid, high = histogram_quantiles(cal)
     stats = Stats(shared.tests, shared.hits, shared.plain_hits, shared.gained,
@@ -812,6 +862,16 @@ def parse_stats(raw: bytes, now_ticks: Optional[int] = None) -> tuple[_Shared, S
         stats.crew_ready = int(shared.crew_ready)
         stats.crew_steps = int(shared.crew_steps)
         stats.crew_saved = int(shared.crew_saved)
+    stats.has_v8 = has_v8
+    if has_v8:
+        stats.send_budget_bytes = _clamp_budget(shared.send_budget_bytes)
+        stats.send_budget_ready = int(shared.send_budget_ready)
+        stats.send_budget_live = int(shared.send_budget_live)
+        stats.hit_fix_mode = int(shared.hit_fix_mode)
+        stats.corpse_passed = int(shared.corpse_passed)
+        stats.order_saved = int(shared.order_saved)
+        stats.live_bone_aligned = int(shared.live_bone_aligned)
+        stats.send_budget_addr = int(shared.send_budget_addr)
     return shared, stats
 
 
@@ -1227,6 +1287,7 @@ class _Helper:
 
 
 _block_at: dict = {}     # (pid, name, base) -> address of the helper's block
+_fast_mine: dict = {}    # (pid, name) -> (base, shared) so 1 s refreshes skip 120-DLL walks
 
 
 def _read_block(proc: ServerProcess, address: int) -> bytes:
@@ -1351,7 +1412,54 @@ def _switch_calls(proc: ServerProcess, memory, changes: list) -> None:
                        "The change is half done; WolfRAT finishes it on the next try.")) from exc
 
 
+def _fast_state(proc: ServerProcess, wanted_name: str) -> Optional[State]:
+    """Fast path for 1 s UI refreshes on a real ServerProcess: read the cached
+    shared block and the 3 call sites directly (4 ReadProcessMemory calls
+    instead of K32EnumProcessModulesEx + ~120 K32GetModuleBaseNameW calls).
+    Falls back to None whenever anything changed."""
+    cached = _fast_mine.get((proc.pid, wanted_name))
+    if cached is None:
+        return None
+    base, shared = cached
+    try:
+        raw = _read_block(proc, shared)
+        block = _Shared.from_buffer_copy(raw[:SHARED_SIZE])
+        if block.magic != MAGIC or block.status != 1:
+            return None
+        targets = [_call_target(proc, site) for site, _, _ in _sites(block)]
+        if targets == [w for _, _, w in _sites(block)]:
+            kind = ON
+        elif targets == [f for _, f, _ in _sites(block)]:
+            kind = STOCK
+        else:
+            return None
+        _, stats = parse_stats(raw)
+        if stats.has_v8 and stats.send_budget_ready and stats.send_budget_addr and not stats.send_budget_live:
+            try:
+                stats.send_budget_live = struct.unpack("<i", proc.read(stats.send_budget_addr, 4))[0]
+            except LagCompError:
+                pass
+        alive = ((_tick_count() - block.heartbeat) & 0xFFFFFFFF) < 3000 if block.heartbeat else False
+        settings = Settings(bool(block.observe), block.extra_ms, block.max_ms, block.min_ping_ms,
+                            block.tune_mode if stats.has_tuner else TUNE_OFF,
+                            stats.knife_mode if stats.has_v7 else KNIFE_OFF,
+                            stats.send_budget_bytes if stats.has_v8 else DEFAULT_SEND_BUDGET)
+        owner_pid = int(block.owner_pid) if stats.has_v4 else 0
+        owner_age = (((_tick_count() - block.owner_heartbeat) & 0xFFFFFFFF)
+                     if stats.has_v4 and block.owner_heartbeat else None)
+        return State(kind, base, shared, True,
+                     block.error.split(b"\0")[0].decode("latin-1"), bool(block.observe),
+                     settings, stats, alive, stats.has_v4, owner_pid, owner_age, "")
+    except LagCompError:
+        _fast_mine.pop((proc.pid, wanted_name), None)
+        return None
+
+
 def read_state(proc: ServerProcess, wanted_name: Optional[str] = None) -> State:
+    if wanted_name and type(proc) is ServerProcess:
+        fast = _fast_state(proc, wanted_name)
+        if fast is not None:
+            return fast
     helpers = _helpers(proc)
     mine = next((h for h in helpers if h.name == wanted_name), None) if wanted_name else None
     if mine is None and helpers and wanted_name is None:
@@ -1365,12 +1473,20 @@ def read_state(proc: ServerProcess, wanted_name: Optional[str] = None) -> State:
         mine = owner
     if mine is None:
         return State(kind if kind in (FOREIGN, STOCK) else UNKNOWN)
+    if wanted_name and mine.name == wanted_name and type(proc) is ServerProcess:
+        _fast_mine[(proc.pid, wanted_name)] = (mine.base, mine.shared)
     block, stats = parse_stats(_read_block(proc, mine.shared))
+    if stats.has_v8 and stats.send_budget_ready and stats.send_budget_addr and not stats.send_budget_live:
+        try:
+            stats.send_budget_live = struct.unpack("<i", proc.read(stats.send_budget_addr, 4))[0]
+        except LagCompError:
+            pass
     alive = ((_tick_count() - block.heartbeat) & 0xFFFFFFFF) < 3000 if block.heartbeat else False
     # An older helper (version 6 and below) never does the knife: off.
     settings = Settings(bool(block.observe), block.extra_ms, block.max_ms, block.min_ping_ms,
                         block.tune_mode if stats.has_tuner else TUNE_OFF,
-                        stats.knife_mode if stats.has_v7 else KNIFE_OFF)
+                        stats.knife_mode if stats.has_v7 else KNIFE_OFF,
+                        stats.send_budget_bytes if stats.has_v8 else DEFAULT_SEND_BUDGET)
     owner_pid, owner_age = 0, None
     if stats.has_v4:
         owner_pid = int(block.owner_pid)
@@ -1461,6 +1577,23 @@ def _write_settings(proc: ServerProcess, shared: int, settings: Settings, enable
             # The knife (version 7), before the helper is enabled.  An older
             # block has no such field: past its end is other memory.
             write_knife_mode(proc, shared, knife_mode_for(s))
+        if ver >= 8 and sz >= _V8_SIZE:
+            budget = s.send_budget if enabled else SEND_BUDGET_OFF
+            hit_fix = HIT_FIX_ON if (enabled and not s.observe) else HIT_FIX_OFF
+            proc.write(shared + _OFF["send_budget_bytes"], struct.pack("<i", budget))
+            proc.write(shared + _OFF["hit_fix_mode"], struct.pack("<i", hit_fix))
+            ready, _, _, _, _, _, addr = struct.unpack(
+                "<IiIIII I".replace(" ", ""),
+                proc.read(shared + _OFF["send_budget_ready"], 28))
+            if ready and addr >= 0x400000:
+                # Apply or restore immediately too, so even an empty server
+                # (not ticking yet) reflects the chosen budget right away.
+                want_live = budget if (enabled and not s.observe and budget >= SEND_BUDGET_STOCK) else SEND_BUDGET_STOCK
+                try:
+                    proc.write(addr, struct.pack("<i", want_live))
+                    proc.write(shared + _OFF["send_budget_live"], struct.pack("<i", want_live))
+                except LagCompError:
+                    pass
     except LagCompError:
         pass
     proc.write(shared + _OFF["enabled"], struct.pack("<i", 1 if enabled else 0))
@@ -1727,6 +1860,15 @@ def v7_record(stats: Stats) -> dict:
                      "saved": stats.crew_saved}}
 
 
+def v8_record(stats: Stats) -> dict:
+    """What a version 8 helper adds: server send budget and hit-fix counters."""
+    return {"send_budget": {"bytes": stats.send_budget_bytes, "ready": stats.send_budget_ready,
+                            "live": stats.send_budget_live},
+            "hit_fix": {"mode": stats.hit_fix_mode, "corpse_passed": stats.corpse_passed,
+                        "order_saved": stats.order_saved,
+                        "live_bone_aligned": stats.live_bone_aligned}}
+
+
 def snapshot_mark(pid: int, stats: Stats) -> tuple:
     """What says "something was counted" between two 30 s snapshots: the
     session, the bullet checks, the close steps, the knife stabs and who is on.
@@ -1786,6 +1928,8 @@ class HistoryBook:
             row.update(v6_record(stats))
         if stats.has_v7:
             row.update(v7_record(stats))
+        if stats.has_v8:
+            row.update(v8_record(stats))
         if player_tune is not None:
             row["auto_tune"] = player_tune
         if stats.has_targets:
@@ -2011,6 +2155,7 @@ class EventLogger:
                 **(v5_record(stats) if stats.has_v5 else {}),
                 **(v6_record(stats) if stats.has_v6 else {}),
                 **(v7_record(stats) if stats.has_v7 else {}),
+                **(v8_record(stats) if stats.has_v8 else {}),
             ))
         return added
 

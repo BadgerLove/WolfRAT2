@@ -284,6 +284,27 @@ class KillFeedMemory:
         if not base or not 0 < capacity <= MAX_CAPACITY:
             raise ValueError("no slot table")
         rows = {}
+        bulk = None
+        if hasattr(mem, "read_bulk"):
+            try:
+                bulk = mem.read_bulk(base, capacity * SLOT_STRIDE)
+            except Exception:
+                bulk = None
+        if bulk is not None:
+            for index in range(capacity):
+                off = index * SLOT_STRIDE
+                if not bulk[off + ACTIVE_OFFSET]:
+                    continue
+                raw_name = bytes(bulk[off + NAME_OFFSET:off + NAME_OFFSET + NAME_LEN])
+                name = raw_name.split(b"\0", 1)[0].decode("latin-1", "replace")
+                if not name:
+                    continue
+                rows[index] = _Row(name,
+                                   struct.unpack_from("<I", bulk, off + ENTITY_OFFSET)[0],
+                                   struct.unpack_from("<i", bulk, off + KILLS_OFFSET)[0],
+                                   struct.unpack_from("<i", bulk, off + DEATHS_OFFSET)[0],
+                                   struct.unpack_from("<I", bulk, off + DEATH_CLOCK_OFFSET)[0])
+            return rows
         for index in range(capacity):
             address = base + index * SLOT_STRIDE
             head = mem.read(address, HEAD_SIZE)

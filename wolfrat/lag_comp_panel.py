@@ -140,6 +140,21 @@ CREW_LINE = ("Riding with the shooter: {steps:,} checks left alone, {saved:,} hi
              "crew mates")
 CREW_NOT_AVAILABLE = ("Riding with the shooter: not available on this server (crew mates "
                       "are still rewound).")
+# Server send budget + hit fixes (helper version 8).
+BUDGET_ITEMS = (
+    ("High (1,150 B) - 2x players & gunfire per packet (recommended)", lc.SEND_BUDGET_HIGH),
+    ("Normal JO (600 B) - stock server limit", lc.SEND_BUDGET_OFF),
+)
+BUDGET_HELP = ("Stock JO stops filling each update at 600 bytes (~13 players while firing) "
+               "and resets on every map change. 1,150 bytes doubles capacity while staying "
+               "inside a single UDP packet on retail and TAC clients alike.")
+BUDGET_WORDS = {lc.SEND_BUDGET_OFF: "Normal JO (600 B)", lc.SEND_BUDGET_HIGH: "High (1,150 B)"}
+BUDGET_CHANGED = "Send budget: {before} -> {now}"
+BUDGET_LINE_ON = "Send budget: {live:,} B per update (held across map changes)"
+BUDGET_LINE_OFF = "Send budget: stock JO ({live:,} B per update)"
+BUDGET_NOT_AVAILABLE = "Send budget: not available on this server exe"
+HITFIX_LINE = ("Hit fixes: {corpse:,} dead-body blocks skipped · {order:,} close-target "
+               "order saves · {bone:,} live-bone alignments")
 # Being shot at (helper version 2).  "Low" = shooters under the minimum ping
 # (never rewound), "Lag" = rewound shooters; % = hits / close shots.
 _BAND_COLUMNS = ["Target ping", "On", "Low shots", "Low hit %", "Lag shots", "Lag hit %",
@@ -239,6 +254,28 @@ def crew_line(st: lc.State, s: lc.Stats) -> str:
     return CREW_LINE.format(steps=s.crew_steps, saved=s.crew_saved)
 
 
+def budget_line(st: lc.State, s: lc.Stats) -> str:
+    """The server send-budget line under the totals (helper version 8)."""
+    if not s.has_v8 or not _running(st):
+        return ""
+    if not s.send_budget_ready:
+        return BUDGET_NOT_AVAILABLE if st.ready else ""
+    live = s.send_budget_live or lc.SEND_BUDGET_STOCK
+    if s.send_budget_bytes >= lc.SEND_BUDGET_STOCK and not st.observe:
+        return BUDGET_LINE_ON.format(live=live)
+    return BUDGET_LINE_OFF.format(live=live)
+
+
+def hitfix_line(st: lc.State, s: lc.Stats) -> str:
+    """The hit-fixes counter line under the totals (helper version 8)."""
+    if not s.has_v8:
+        return ""
+    if not (s.corpse_passed or s.order_saved or s.live_bone_aligned):
+        return ""
+    return HITFIX_LINE.format(corpse=s.corpse_passed, order=s.order_saved,
+                              bone=s.live_bone_aligned)
+
+
 class LagCompPanel(QWidget):
     def __init__(self, settings_file: Path, history_file: Path, data_dir: Path,
                  log: Callable[[str], None], poll_now: Optional[Callable[[], None]] = None,
@@ -289,11 +326,15 @@ class LagCompPanel(QWidget):
             knife_mode = int(saved.get("knife_mode", lc.DEFAULT_KNIFE_MODE))
         except (TypeError, ValueError):
             knife_mode = lc.DEFAULT_KNIFE_MODE
+        try:
+            send_budget = int(saved.get("send_budget", lc.DEFAULT_SEND_BUDGET))
+        except (TypeError, ValueError):
+            send_budget = lc.DEFAULT_SEND_BUDGET
         self._settings = lc.Settings(bool(saved.get("observe", False)),
                                      extra_ms,
                                      int(saved.get("max_ms", lc.DEFAULT_MAX_MS)),
                                      int(saved.get("min_ping_ms", lc.DEFAULT_MIN_PING_MS)),
-                                     tune_mode, knife_mode).clamp()
+                                     tune_mode, knife_mode, send_budget).clamp()
         self._dirty = False             # a click waits to be written into the server
         self._retry_at = 0.0            # a failed switch-on tries again from then (0 = none)
         self._fail_since = 0.0          # when this run of failures began (0 = none)
@@ -416,6 +457,18 @@ class LagCompPanel(QWidget):
         self.knife_note.setMinimumWidth(240)
         self.knife_note.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         form.addRow(self.knife_note)
+        self.budget_combo = QComboBox()
+        for text, val in BUDGET_ITEMS:
+            self.budget_combo.addItem(text, val)
+            self.budget_combo.setItemData(self.budget_combo.count() - 1, text,
+                                          Qt.ItemDataRole.ToolTipRole)
+        self.budget_combo.setToolTip(BUDGET_HELP)
+        self.budget_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.budget_combo.setMinimumContentsLength(24)
+        self.budget_combo.view().setMinimumWidth(
+            max(metrics.horizontalAdvance(text) for text, _ in BUDGET_ITEMS) + 32)
+        form.addRow("Send budget:", self.budget_combo)
         box.addLayout(form)
         self.reapply_cb = QCheckBox("Put it back on by itself after a server restart")
         box.addWidget(self.reapply_cb)
@@ -437,7 +490,9 @@ class LagCompPanel(QWidget):
         # with nothing to say is hidden.
         self.knife_lbl = QLabel()
         self.crew_lbl = QLabel()
-        for lbl in (self.knife_lbl, self.crew_lbl):
+        self.budget_lbl = QLabel()
+        self.hitfix_lbl = QLabel()
+        for lbl in (self.knife_lbl, self.crew_lbl, self.budget_lbl, self.hitfix_lbl):
             lbl.setWordWrap(True)
             lbl.setTextFormat(Qt.TextFormat.PlainText)
             lbl.setStyleSheet("font-size: 10pt; color: #c8b040; padding: 4px;")
@@ -561,6 +616,7 @@ class LagCompPanel(QWidget):
         self.min_spin.valueChanged.connect(self._setting_changed)
         self.max_spin.valueChanged.connect(self._setting_changed)
         self.knife_combo.currentIndexChanged.connect(self._setting_changed)
+        self.budget_combo.currentIndexChanged.connect(self._setting_changed)
         self.reapply_cb.toggled.connect(self._reapply_clicked)
         self.reset_btn.clicked.connect(self._reset_clicked)
         self.copy_log_btn.clicked.connect(self._copy_log)
@@ -591,6 +647,9 @@ class LagCompPanel(QWidget):
             self.max_spin.setValue(self._settings.max_ms)
             self.knife_combo.setCurrentIndex(
                 max(0, self.knife_combo.findData(self._settings.knife_mode)))
+            b_idx = self.budget_combo.findData(self._settings.send_budget)
+            self.budget_combo.setCurrentIndex(
+                0 if b_idx < 0 and self._settings.send_budget > 0 else max(0, b_idx))
             self.reapply_cb.setChecked(self._reapply)
         finally:
             self._updating = False
@@ -622,16 +681,19 @@ class LagCompPanel(QWidget):
     def _settings_settled(self):
         mode_val = self.tune_combo.currentData()
         knife_val = self.knife_combo.currentData()
+        budget_val = self.budget_combo.currentData()
         new = lc.Settings(self.observe_cb.isChecked(), self.extra_spin.value(),
                           self.max_spin.value(), self.min_spin.value(),
                           lc.TUNE_OFF if mode_val is None else int(mode_val),
-                          lc.DEFAULT_KNIFE_MODE if knife_val is None else int(knife_val)).clamp()
+                          lc.DEFAULT_KNIFE_MODE if knife_val is None else int(knife_val),
+                          lc.DEFAULT_SEND_BUDGET if budget_val is None else int(budget_val)).clamp()
         if new == self._settings:
             return
         before = self._settings
         self._settings = new
         self._save()
-        if dataclasses.replace(new, knife_mode=before.knife_mode) != before:
+        if dataclasses.replace(new, knife_mode=before.knife_mode,
+                               send_budget=before.send_budget) != before:
             desc = lc.describe_setting(new)
             self._log("Lag compensation: " + desc + ".")
             self._events.note("Settings updated: " + desc, kind="settings")
@@ -642,6 +704,12 @@ class LagCompPanel(QWidget):
             self._log("Lag compensation: " + text + ".")
             self._events.note(text, kind="settings",
                               knife_mode=lc.KNIFE_MODE_NAMES[new.knife_mode])
+        if new.send_budget != before.send_budget:
+            b_before = BUDGET_WORDS.get(before.send_budget, f"{before.send_budget} B")
+            b_now = BUDGET_WORDS.get(new.send_budget, f"{new.send_budget} B")
+            text = BUDGET_CHANGED.format(before=b_before, now=b_now)
+            self._log("Lag compensation: " + text + ".")
+            self._events.note(text, kind="settings", send_budget=new.send_budget)
         self._show_event_log()
         if self._wish_on:
             self._dirty = True
@@ -1093,10 +1161,12 @@ class LagCompPanel(QWidget):
         self.autotune_lbl.setText(self._tune_status_html(st, s))
 
     def _show_knife(self, st: Optional[lc.State], s: Optional[lc.Stats]) -> None:
-        """The knife line and the 'Riding with the shooter' line (helper version
-        7); a line with nothing to say is hidden."""
+        """The knife, crew, send-budget and hit-fix lines; a line with nothing to
+        say is hidden."""
         for lbl, text in ((self.knife_lbl, knife_line(st, s) if s is not None else ""),
-                          (self.crew_lbl, crew_line(st, s) if s is not None else "")):
+                          (self.crew_lbl, crew_line(st, s) if s is not None else ""),
+                          (self.budget_lbl, budget_line(st, s) if s is not None and st is not None else ""),
+                          (self.hitfix_lbl, hitfix_line(st, s) if s is not None and st is not None else "")):
             lbl.setText(text)
             lbl.setVisible(bool(text))
 
@@ -1250,6 +1320,7 @@ class LagCompPanel(QWidget):
         data = {"on": self._wish_on, "observe": s.observe, "extra_ms": s.extra_ms,
                 "max_ms": s.max_ms, "min_ping_ms": s.min_ping_ms,
                 "tune_mode": s.tune_mode, "knife_mode": s.knife_mode,
+                "send_budget": s.send_budget,
                 "reapply": self._reapply,
                 "auto_enabled_once": self._auto_enabled_once,
                 "defaults_level": self._defaults_level}

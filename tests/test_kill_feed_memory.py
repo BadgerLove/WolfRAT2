@@ -329,3 +329,41 @@ def test_a_busy_deathmatch_counts_every_streak(server, clock):
         pass
     assert got_spree == true_spree
     assert got_end == true_end
+
+
+def test_bulk_250_slot_read_uses_one_bulk_call(clock):
+    class BulkMem:
+        def __init__(self, cap=250):
+            self.cap = cap
+            self.bulk = bytearray(cap * fbm.SLOT_STRIDE)
+            self.small = {}
+            self.bulk_calls = 0
+            self.read_calls = 0
+
+        def u32(self, addr, val):
+            self.small[addr] = struct.pack("<I", val & 0xFFFFFFFF)
+
+        def read(self, addr, size):
+            self.read_calls += 1
+            return self.small.get(addr, b"\0" * size)[:size]
+
+        def read_bulk(self, addr, size):
+            self.bulk_calls += 1
+            assert addr == BASE and size == self.cap * fbm.SLOT_STRIDE
+            return memoryview(self.bulk)
+
+    bm = BulkMem(250)
+    bm.u32(fbm.ROUND_OVER_FLAG, 0)
+    bm.u32(fbm.CAPACITY_VA, 250)
+    bm.u32(fbm.SLOTPTR_VA, BASE)
+    for i in (1, 64, 249):
+        off = i * fbm.SLOT_STRIDE
+        struct.pack_into("<I", bm.bulk, off + fbm.ENTITY_OFFSET, ENTITIES + i * 0x1000)
+        bm.bulk[off + fbm.ACTIVE_OFFSET] = 1
+        bm.bulk[off + fbm.NAME_OFFSET:off + fbm.NAME_OFFSET + 10] = f"P{i:03d}".encode().ljust(10, b"\0")
+        struct.pack_into("<i", bm.bulk, off + kfm.KILLS_OFFSET, i)
+        struct.pack_into("<i", bm.bulk, off + kfm.DEATHS_OFFSET, 2)
+    rows = kfm.KillFeedMemory._read_slots(bm)
+    assert bm.bulk_calls == 1 and bm.read_calls == 2
+    assert sorted(rows) == [1, 64, 249]
+    assert rows[249].name == "P249" and rows[249].kills == 249

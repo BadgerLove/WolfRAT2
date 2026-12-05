@@ -43,7 +43,7 @@ from typing import Callable, Iterable, Optional
 from wolfrat import lag_comp as lc
 
 FILE_NAME = "wolfrat_player_tune.json"
-FILE_VERSION = 1
+FILE_VERSION = 2
 
 OFF, WATCH, ON = lc.TUNE_OFF, lc.TUNE_WATCH, lc.TUNE_APPLY
 MODE_WORDS = {OFF: "off", WATCH: "watch", ON: "on"}
@@ -59,6 +59,7 @@ CUSUM_LOSS = -0.357                   # ln(0.35 / 0.5): the centre hit, the othe
 CUSUM_DOWN_H = 4.7                    # move down (-20) at this score
 CUSUM_UP_H = 6.0                      # move up (+20) at this score
 PT_MIN_BETWEEN = 150                  # disagreeing shots (down + up, wins + losses) between moves
+PT_MIN_WIN_PCT = 55                   # candidate must also win >= 55% of disagreements overall
 PT_FADE_DAYS = 14                     # back after this long away: half the learned difference
 PT_FADE_PING_MS = 50                  # the same when the ping moved more than this
 
@@ -344,22 +345,25 @@ class PlayerTuner:
         if entry.since_move < PT_MIN_BETWEEN:
             return None                     # a score may stand above its line meanwhile
         # Down first: less rewind only ever affects the shooter.
+        # Require a real cumulative majority (>= PT_MIN_WIN_PCT%) as well as the
+        # CUSUM threshold so one correlated burst at the end of a long losing
+        # run (e.g. 228/475 = 48.0% or 457/919 = 49.7%) can never trigger a move.
         if entry.down >= CUSUM_DOWN_H:
-            if can_go_down(entry.offset, g, row.ping):
-                shots, wins = entry.down_wins + entry.down_losses, entry.down_wins
+            shots, wins = entry.down_wins + entry.down_losses, entry.down_wins
+            if can_go_down(entry.offset, g, row.ping) and shots > 0 and wins * 100 >= PT_MIN_WIN_PCT * shots:
                 return self._move(entry, row, g, mode, now, entry.offset - PT_STEP_MS, "down",
                                   f"of {shots} shots where -{PT_SPREAD_MS} and the current "
                                   f"answer disagreed, -{PT_SPREAD_MS} hit {wins}",
                                   shots, wins, entry.down)
-            entry.down = CUSUM_DOWN_H       # no rewind left: it cannot go lower
+            entry.down = CUSUM_DOWN_H       # at the limit or below 55% overall: held, not run up
         if entry.up >= CUSUM_UP_H:
-            if can_go_up(entry.offset, g, row.ping):
-                shots, wins = entry.up_wins + entry.up_losses, entry.up_wins
+            shots, wins = entry.up_wins + entry.up_losses, entry.up_wins
+            if can_go_up(entry.offset, g, row.ping) and shots > 0 and wins * 100 >= PT_MIN_WIN_PCT * shots:
                 return self._move(entry, row, g, mode, now, entry.offset + PT_STEP_MS, "up",
                                   f"of {shots} shots where +{PT_SPREAD_MS} and the current "
                                   f"answer disagreed, +{PT_SPREAD_MS} hit {wins}",
                                   shots, wins, entry.up)
-            entry.up = CUSUM_UP_H           # at the top limit: held there, not run up
+            entry.up = CUSUM_UP_H           # at the top limit or below 55% overall: held
         return None
 
     def _move(self, entry: PlayerEntry, row, g: int, mode: int, now: float, new_offset: int,
@@ -579,8 +583,22 @@ class PlayerTuner:
         try:
             if not isinstance(data, dict) or not isinstance(data.get("players"), dict):
                 raise ValueError("no players table")
+            file_ver = data.get("version", 1)
             self.players = {str(n): PlayerEntry.from_json(str(n), d)
                             for n, d in data["players"].items()}
+            if isinstance(file_ver, int) and file_ver < 2:
+                # One-time v1 -> v2 clean-up: drop offsets learned from burst spikes
+                # where the candidate offset won < 55% of disagreements overall.
+                for e in self.players.values():
+                    if e.offset and not e.locked and e.moves:
+                        last = e.moves[-1]
+                        sh, wi = last.get("shots", 0), last.get("wins", 0)
+                        if isinstance(sh, int) and isinstance(wi, int) and sh > 0 and wi * 100 < PT_MIN_WIN_PCT * sh:
+                            e.offset = 0
+                            e.down = e.up = 0.0
+                            e.since_move = e.down_wins = e.down_losses = e.up_wins = e.up_losses = 0
+                            self._dirty = True
+                self._dirty = True
         except Exception as exc:
             self._broken(exc)
 

@@ -853,6 +853,8 @@ class ProcessMemory:
                 "Windows would not let WolfRAT open the server process. If the "
                 "server runs as administrator, run WolfRAT as administrator too."
             )
+        self._bulk_buf = None
+        self._bulk_cap = 0
 
     def read(self, address: int, size: int) -> bytes:
         buffer = ctypes.create_string_buffer(size)
@@ -861,6 +863,19 @@ class ProcessMemory:
                                          size, ctypes.byref(done)) or done.value != size:
             raise WeatherError("Could not read the server's memory (has it closed?).")
         return buffer.raw
+
+    def read_bulk(self, address: int, size: int) -> memoryview:
+        """Read a large contiguous table (such as 64-250 player slots) in one
+        ReadProcessMemory syscall into a reusable buffer, avoiding hundreds of
+        per-slot syscalls and heap allocations per second."""
+        if size > self._bulk_cap or self._bulk_buf is None:
+            self._bulk_buf = (ctypes.c_char * size)()
+            self._bulk_cap = size
+        done = ctypes.c_size_t()
+        if not self._k.ReadProcessMemory(self._handle, ctypes.c_void_p(address), self._bulk_buf,
+                                         size, ctypes.byref(done)) or done.value != size:
+            raise WeatherError("Could not read the server's memory (has it closed?).")
+        return memoryview(self._bulk_buf)[:size]
 
     def write(self, address: int, data: bytes) -> None:
         done = ctypes.c_size_t()
