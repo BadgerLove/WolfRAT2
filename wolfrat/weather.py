@@ -867,7 +867,13 @@ class ProcessMemory:
     def read_bulk(self, address: int, size: int) -> memoryview:
         """Read a large contiguous table (such as 64-250 player slots) in one
         ReadProcessMemory syscall into a reusable buffer, avoiding hundreds of
-        per-slot syscalls and heap allocations per second."""
+        per-slot syscalls and heap allocations per second.
+
+        The view is of plain bytes (format ``B``): ``view[i]`` is an int, as
+        with ``bytes``.  A view straight off the ctypes buffer has format
+        ``<c``, which Python will not index at all (2.10.36: Now Playing and
+        the kill feed raised NotImplementedError on every read).  It is only
+        good until the next ``read_bulk`` on this object."""
         if size > self._bulk_cap or self._bulk_buf is None:
             self._bulk_buf = (ctypes.c_char * size)()
             self._bulk_cap = size
@@ -875,7 +881,7 @@ class ProcessMemory:
         if not self._k.ReadProcessMemory(self._handle, ctypes.c_void_p(address), self._bulk_buf,
                                          size, ctypes.byref(done)) or done.value != size:
             raise WeatherError("Could not read the server's memory (has it closed?).")
-        return memoryview(self._bulk_buf)[:size]
+        return memoryview(self._bulk_buf).cast("B")[:size]
 
     def write(self, address: int, data: bytes) -> None:
         done = ctypes.c_size_t()

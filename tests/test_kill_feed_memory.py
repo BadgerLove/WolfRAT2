@@ -331,6 +331,71 @@ def test_a_busy_deathmatch_counts_every_streak(server, clock):
     assert got_end == true_end
 
 
+class RealBulkServer:
+    """The fake server's memory, with its slot table read through the REAL
+    ProcessMemory.read_bulk (out of this test process) on every poll: the bytes
+    come back in exactly the type WolfRAT gets from a live server."""
+
+    def __init__(self, server, capacity=16):
+        import os
+
+        from wolfrat import weather
+
+        self._mem = server.mem
+        self._size = capacity * fbm.SLOT_STRIDE
+        self._real = weather.ProcessMemory(os.getpid(), writable=False)
+        self._keep = None
+        self.bulk_reads = 0
+
+    def read(self, address, size):
+        return self._mem.read(address, size)
+
+    def read_bulk(self, address, size):
+        import ctypes
+
+        assert address == BASE and size == self._size
+        table = bytearray(size)
+        for at, value in self._mem.data.items():
+            if BASE <= at < BASE + size:
+                table[at - BASE] = value
+        self._keep = ctypes.create_string_buffer(bytes(table), size)
+        self.bulk_reads += 1
+        return self._real.read_bulk(ctypes.addressof(self._keep), size)
+
+    def close(self):
+        self._real.close()
+
+
+@pytest.mark.skipif(__import__("sys").platform != "win32", reason="Windows only")
+def test_kills_are_read_through_the_real_one_go_read_of_a_process(server, clock):
+    """2.10.36: the one-read slot table came back as a view Python would not
+    index; every poll of a running map raised, the reader was let go and the
+    5 s player list counted the sprees again (late)."""
+    server.join(1, "Mako")
+    server.join(2, "Hex")
+    server.join(3, "Ivy")
+    real = RealBulkServer(server)
+    reader = FakeReader(server)
+    reader.handle = lambda: real
+    feed = kfm.KillFeedMemory(reader=reader, clock=clock, timer=clock)
+    try:
+        assert feed.poll() == []                       # the first read: nothing to compare yet
+        assert reader.released == [], feed.status
+        server.die(1, 2, frame=1000)
+        server.die(1, 3, frame=1010)
+        clock.now += 0.5
+        events = feed.poll()
+        assert reader.released == [], feed.status
+        assert [(e.kind, e.name, e.other) for e in events if e.kind == "kill"] == [
+            ("kill", "Mako", "Hex"), ("kill", "Mako", "Ivy")]
+        assert sorted(e.name for e in events if e.kind == "death") == ["Hex", "Ivy"]
+        assert real.bulk_reads == 2
+        # and it gives the same rows as the slot-by-slot read
+        assert kfm.KillFeedMemory._read_slots(real) == kfm.KillFeedMemory._read_slots(server.mem)
+    finally:
+        real.close()
+
+
 def test_bulk_250_slot_read_uses_one_bulk_call(clock):
     class BulkMem:
         def __init__(self, cap=250):

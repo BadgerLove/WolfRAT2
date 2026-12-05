@@ -160,6 +160,61 @@ def test_players_come_with_score_health_weapon_and_place():
     assert (waiting.playing, waiting.alive, waiting.pos) == (False, False, None)
 
 
+class RealBulkMemory:
+    """The fake server, with its slot table read through the REAL
+    ProcessMemory.read_bulk (out of this test process): the bytes come back in
+    exactly the type WolfRAT gets from a live server."""
+
+    def __init__(self, memory, capacity):
+        import ctypes
+        import os
+
+        from wolfrat import weather
+
+        size = capacity * jp.SLOT_STRIDE
+        table = bytearray(size)
+        for start, data in memory.blocks.items():
+            if SLOTS <= start and start + len(data) <= SLOTS + size:
+                table[start - SLOTS:start - SLOTS + len(data)] = data
+        self._memory = memory
+        self._table = ctypes.create_string_buffer(bytes(table), size)
+        self._at = ctypes.addressof(self._table)
+        self._real = weather.ProcessMemory(os.getpid(), writable=False)
+        self.bulk_reads = 0
+
+    def read(self, address, size):
+        return self._memory.read(address, size)
+
+    def read_bulk(self, address, size):
+        self.bulk_reads += 1
+        return self._real.read_bulk(self._at + (address - SLOTS), size)
+
+    def close(self):
+        self._real.close()
+
+
+@pytest.mark.skipif(__import__("sys").platform != "win32", reason="Windows only")
+def test_players_read_in_one_go_from_a_real_process_are_the_same_players():
+    """2.10.36: the one-read slot table came back as a view Python would not
+    index, and the tab raised on every refresh of a live server."""
+    memory = base_memory(n.GAME_TDM)
+    add_weapon(memory, 7, "M4")
+    add_player(memory, 1, "Mako", 1, 0x50000000, pos=(10, 20, 3), kills=9, deaths=4, points=95,
+               ping=61, health=72, weapon=0x0307, hill_s=12)
+    add_player(memory, 2, "Hex", 2, 0x50001000, alive=True, dead_body=True)
+    add_player(memory, 3, "Waiting", 2, 0, state=5, alive=False)
+    slot_by_slot = n.MatchReader().read(memory).players
+    real = RealBulkMemory(memory, capacity=4)
+    try:
+        in_one_go = n.MatchReader().read(real).players
+    finally:
+        real.close()
+    assert real.bulk_reads == 1
+    assert in_one_go == slot_by_slot
+    assert [p.name for p in in_one_go] == ["Mako", "Hex", "Waiting"]
+    assert (in_one_go[0].team, in_one_go[0].ping, in_one_go[0].alive, in_one_go[0].hill_s) == (1, 61, True, 12)
+
+
 def test_team_scores_come_from_the_teams_own_records():
     memory = base_memory(n.GAME_TDM)
     for team, kills in ((1, 58), (2, 61)):

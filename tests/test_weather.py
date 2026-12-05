@@ -356,6 +356,32 @@ def test_process_memory_reads_and_writes_another_process():
         child.kill()
 
 
+@pytest.mark.skipif(__import__("sys").platform != "win32", reason="Windows only")
+def test_read_bulk_gives_plain_bytes_that_can_be_indexed():
+    """2.10.36 gave back a view of format ``<c``: Python refuses ``view[i]`` on
+    it, so Now Playing and the kill feed raised on every read of a live server.
+    The fakes in the other tests returned memoryview(bytearray) and never saw it:
+    this one goes through the real ReadProcessMemory path."""
+    import ctypes
+    import os
+
+    table = ctypes.create_string_buffer(bytes(range(256)) * 4, 1024)
+    memory = w.ProcessMemory(os.getpid(), writable=False)
+    try:
+        view = memory.read_bulk(ctypes.addressof(table), 1024)
+        assert view.format == "B" and len(view) == 1024
+        assert view[5] == 5 and view[300] == 300 % 256          # an int, as bytes gives
+        assert not view[0] and view[1]                         # usable as a flag
+        assert bytes(view[16:20]) == b"\x10\x11\x12\x13"
+        assert struct.unpack_from("<I", view, 16)[0] == 0x13121110
+        assert bool(view[0:1][0]) is False                     # a slice indexes too
+        # a smaller read after a bigger one reuses the buffer and is cut to size
+        small = memory.read_bulk(ctypes.addressof(table) + 8, 4)
+        assert len(small) == 4 and small[0] == 8 and small.format == "B"
+    finally:
+        memory.close()
+
+
 def test_clear_means_the_maps_own_sky_not_a_bare_one():
     server = FakeServer(map_fog_m=1024)
     server.poke(Addr.FOG_MAP, 300 << 16)             # a map built foggy and drizzly
