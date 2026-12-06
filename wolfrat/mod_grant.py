@@ -1,7 +1,7 @@
 """!mod and !unmod: giving somebody a rank, or taking it away, from the game chat.
 
     !mod Badger Moderator        Badger gets the Moderator rank
-    !mod Badger                  the same (Moderator when no rank is typed)
+    !mod Badger                  the same (the default rank when none is typed)
     !unmod Badger                Badger holds no rank any more
 
 Pure rules, no Qt (same idea as mod_ranks.py and mod_entrance.py).  The Mods
@@ -10,9 +10,10 @@ say; it does the saving, the chat and the lightning itself.
 
 The rules, in the order they matter:
 
-* Off until the owner switches it on (``GrantConfig.enabled``).  The command
-  is also a tick-box on the Ranks page ("mod" in mod_ranks.py), off for every
-  rank but Admin, which always has every command.
+* One lock: the tick-box "!mod / !unmod" on the Ranks page ("mod" in
+  mod_ranks.py).  No rank has it, Admin included, until the owner ticks it.
+  (The first test build also had a main switch in this box; with Admin an
+  ordinary rank it was one switch too many, Dale 2026-12-06.)
 * Nobody hands out more than they hold: the rank given may only have commands
   the person typing has too, and a moderator who holds commands the typer
   does not have cannot be changed or removed by them.  The owner (the phone
@@ -21,8 +22,7 @@ The rules, in the order they matter:
   piece of it, the same without dashes and dots, or a near miss ("bager").
   Two players who fit equally well are both named and nothing is done.
 * The last word is the rank when it names one ("Moderator", or the start of
-  exactly one rank name).  Admin is never guessed from a few letters: it has
-  to be typed in full.
+  exactly one rank name).
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ from typing import Iterable, Optional, Sequence
 
 from wolfrat import chat_markup
 from wolfrat.admin_commands import MAX_CHAT_TOKENS, chat_limit, extended_chat
-from wolfrat.mod_ranks import ADMIN, MODERATOR, ModRoster
+from wolfrat.mod_ranks import MODERATOR, ModRoster
 
 # In colour, every word of it and never white (Dale, 2026-12-06: "these
 # messages need colour ... never white").  Colour codes only show on a server
@@ -73,7 +73,6 @@ RANK_PREFIX_MIN = 3       # letters of a rank name that are enough to mean it
 
 @dataclass
 class GrantConfig:
-    enabled: bool = False             # !mod / !unmod work at all
     announce: bool = True             # say it in chat when somebody is given a rank
     lightning: bool = True            # ...after a crack of lightning
     line: str = DEFAULT_LINE
@@ -83,7 +82,6 @@ class GrantConfig:
     def from_dict(cls, data) -> "GrantConfig":
         data = data if isinstance(data, dict) else {}
         cfg = cls()
-        cfg.enabled = bool(data.get("enabled", cfg.enabled))
         cfg.announce = bool(data.get("announce", cfg.announce))
         cfg.lightning = bool(data.get("lightning", cfg.lightning))
         line = data.get("line")
@@ -102,7 +100,6 @@ class GrantConfig:
 
     def to_dict(self) -> dict:
         return {
-            "enabled": self.enabled,
             "announce": self.announce,
             "lightning": self.lightning,
             "line": self.line,
@@ -203,8 +200,7 @@ def read_rank(word, rank_names: Iterable[str]) -> Optional[str]:
             return name
     if len(want) < RANK_PREFIX_MIN:
         return None
-    hits = [name for name in names
-            if _folded(name).startswith(want) and _folded(name) != _folded(ADMIN)]
+    hits = [name for name in names if _folded(name).startswith(want)]
     return hits[0] if len(hits) == 1 else None
 
 

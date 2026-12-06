@@ -90,8 +90,11 @@ class ModGrantPanel(QGroupBox):
                  flash: Callable[[], bool],
                  log: Optional[Callable[[str], None]] = None,
                  rng: Optional[random.Random] = None,
+                 allowed_ranks: Optional[Callable[[], Iterable[str]]] = None,
                  parent=None):
-        super().__init__("Make moderators from the game (!mod / !unmod)", parent)
+        super().__init__("When somebody is made a moderator in game (!mod)", parent)
+        # The ranks that may type !mod / !unmod (the Ranks page's tick-box).
+        self._allowed_ranks = allowed_ranks or (lambda: ())
         self._path = os.path.join(str(settings_dir), SETTINGS_FILE)
         self._announce = announce
         self._flash = flash
@@ -127,21 +130,14 @@ class ModGrantPanel(QGroupBox):
         cfg = self.config
         layout = QVBoxLayout(self)
 
-        self.enabled_cb = QCheckBox("Allow !mod and !unmod in the game chat")
-        self.enabled_cb.setChecked(cfg.enabled)
-        self.enabled_cb.setToolTip(
-            "!mod Badger Moderator gives a player on the server a rank; !unmod Badger takes it away.\n"
-            "Off: nobody can use them. On: Admins can, and every rank you tick\n"
-            "'!mod / !unmod' for on the Ranks page. Nobody can give a rank that has\n"
-            "commands they don't have themselves.")
-        self.enabled_cb.toggled.connect(self._changed)
-        layout.addWidget(self.enabled_cb)
-        # Two tick-boxes had Dale asking why (2026-12-06): say what each is for.
-        self.who_lbl = QLabel("This is the main switch. Which ranks may use them is the tick-box "
-                              "'!mod / !unmod' on the Ranks page above (Admin always can).")
+        # No switch here: who may type !mod / !unmod is one tick-box per rank
+        # on the Ranks page.  This line says which ranks have it now.
+        self.who_lbl = QLabel()
         self.who_lbl.setTextFormat(Qt.TextFormat.PlainText)
         self.who_lbl.setWordWrap(True)
-        self.who_lbl.setStyleSheet("font-size: 9pt; color: #a89830;")
+        self.who_lbl.setToolTip(
+            "!mod Badger Moderator gives a player on the server a rank; !unmod Badger takes it away.\n"
+            "Nobody can give a rank that has commands they don't have themselves.")
         layout.addWidget(self.who_lbl)
 
         self.announce_cb = QCheckBox("Announce a new moderator in chat")
@@ -198,7 +194,6 @@ class ModGrantPanel(QGroupBox):
         if self._loading:
             return
         cfg = self.config
-        cfg.enabled = self.enabled_cb.isChecked()
         cfg.announce = self.announce_cb.isChecked()
         cfg.lightning = self.lightning_cb.isChecked()
         cfg.line = " ".join(self.line_edit.text().split()) or DEFAULT_LINE
@@ -215,15 +210,29 @@ class ModGrantPanel(QGroupBox):
     def _try_now(self):
         self.perform(SAMPLE_NAME, MODERATOR, force=True)
 
+    def refresh_status(self):
+        """The ranks changed (a tick on the Ranks page, a rename): say who may
+        type !mod now."""
+        self._refresh_status()
+
     def _refresh_status(self, last: str = ""):
         cfg = self.config
-        if not cfg.enabled:
-            text = "Off. Nobody can make a moderator from the game chat."
-        elif not cfg.announce:
-            text = "On - a new moderator gets one plain chat line."
+        try:
+            ranks = [str(name) for name in self._allowed_ranks()]
+        except Exception:                             # the label is never worth a crash
+            ranks = []
+        if ranks:
+            self.who_lbl.setText("!mod and !unmod can be typed by: " + ", ".join(ranks)
+                                 + ". Change it with the tick-box '!mod / !unmod' on the "
+                                 "Ranks page above.")
+        else:
+            self.who_lbl.setText("No rank may type !mod or !unmod yet. To allow it, pick a rank "
+                                 "on the Ranks page above and tick '!mod / !unmod'.")
+        if not cfg.announce:
+            text = "A new moderator gets one short chat line."
         else:
             sayings = len(cfg.sayings)
-            text = (f"On - announced {'with' if cfg.lightning else 'without'} lightning, "
+            text = (f"Announced {'with' if cfg.lightning else 'without'} lightning, "
                     + (f"then one of {sayings} saying{'s' if sayings != 1 else ''}."
                        if sayings else "no saying after it."))
         if last:

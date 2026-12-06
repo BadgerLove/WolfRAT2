@@ -45,7 +45,7 @@ from wolfrat.weather_tab import WeatherTab, scroll_column
 from wolfrat import mod_grant
 from wolfrat.mod_entrance_panel import ModEntrancePanel
 from wolfrat.mod_grant_panel import ModGrantPanel
-from wolfrat.mod_ranks import MODERATOR, ModRoster
+from wolfrat.mod_ranks import ModRoster
 from wolfrat.mod_ranks_panel import ModRanksPanel
 from wolfrat.private_welcome_panel import PrivateWelcomePanel
 from wolfrat.protocol import (
@@ -7319,22 +7319,10 @@ class ModsTab(QWidget):
         )
         left_col.addWidget(self.ranks_panel, 1)
 
-        # Map database info
-        maps_group = QGroupBox("Map Database")
-        maps_layout = QVBoxLayout()
-        self.maps_info = QLabel(
-            f"Rotation: {self.missions_store.rotation_count} maps | "
-            f"Available: {self.missions_store.available_count} maps"
-        )
-        self.maps_info.setStyleSheet("font-size: 10pt; color: #a89830;")
-        maps_layout.addWidget(self.maps_info)
-
-        refresh_maps_btn = SatisfyingButton("Refresh Maps from Server")
-        refresh_maps_btn.clicked.connect(self._refresh_maps)
-        maps_layout.addWidget(refresh_maps_btn)
-
-        maps_group.setLayout(maps_layout)
-        left_col.addWidget(maps_group)
+        # (The "Map Database" box with "Refresh Maps from Server" was here until
+        # 2.10.38.  Taken out, Dale 2026-12-06: both lists are read at every
+        # connect, the rotation every poll, and again after Rescan Maps; the
+        # Missions tab has the Refresh buttons.)
 
         # A little fanfare (and thunder) when a moderator joins
         self.entrance_panel = ModEntrancePanel(
@@ -7344,12 +7332,14 @@ class ModsTab(QWidget):
             log=self._entrance_log,
         )
         left_col.addWidget(self.entrance_panel)
-        # !mod / !unmod: off until the owner switches it on here
+        # What is said when !mod gives somebody a rank (who may type it is a
+        # tick-box on the Ranks page)
         self.grant_panel = ModGrantPanel(
             os.path.dirname(self._config_path()),
             announce=lambda text: self._send_mod_chat(text, "New moderator"),
             flash=self._grant_flash,
             log=self._entrance_log,
+            allowed_ranks=lambda: self.roster.ranks_allowing('!mod'),
         )
         left_col.addWidget(self.grant_panel)
         # the ranks panel takes whatever height is left over
@@ -7480,10 +7470,11 @@ class ModsTab(QWidget):
             ("!add <name>", "Add a map to the rotation", False),
             ("!remove <name>", "Remove a map from the rotation", False),
         )),
-        ("Moderators (mods - switch on in the '!mod / !unmod' box on this tab)", (
+        ("Making moderators (mods - tick '!mod / !unmod' for a rank on the Ranks page)", (
             ("!mod <player> [rank]", "Give a player on the server a rank: !mod Badger Moderator. "
-             "Part of the name is enough; no rank typed = Moderator. Nobody can give a rank "
-             "that has commands they don't have themselves", False),
+             "Part of the name is enough; no rank typed = Moderator (your lowest rank if "
+             "there is none called that). Nobody can give a rank that has commands they "
+             "don't have themselves", False),
             ("!unmod <player>", "Take a moderator's rank away", False),
         )),
         ("Everyone", (
@@ -7572,21 +7563,9 @@ class ModsTab(QWidget):
         self._save_config()
         self._fill_command_table()
         self._filter_commands(self.cmd_filter.text())
-
-    def _refresh_maps(self):
-        """Re-fetch missions from server to update the store."""
-        self.server.refresh_missions()
-        self.server.refresh_available_maps()
-        self.mod_log.addItem(f"[{time.strftime('%H:%M:%S')}] Refreshing maps from server...")
-        # Update info label after a short delay (responses arrive async)
-        schedule_once(self, 2000, self._update_maps_info)
-
-    def _update_maps_info(self):
-        """Update the maps info label from store."""
-        self.maps_info.setText(
-            f"Rotation: {self.missions_store.rotation_count} maps | "
-            f"Available: {self.missions_store.available_count} maps"
-        )
+        grant_panel = getattr(self, 'grant_panel', None)
+        if grant_panel is not None:
+            grant_panel.refresh_status()      # which ranks may type !mod
 
     def _entrance_log(self, text):
         wire_log(f"[MODS] {text}")
@@ -7619,13 +7598,6 @@ class ModsTab(QWidget):
         def note(text):
             wire_log(f"[MODS] {text}")
             self.mod_log.addItem(f"[{now}] {text}")
-
-        if not self.grant_panel.config.enabled:
-            note(f"{who} tried {cmd} - switched off")
-            refuse(f"{cmd} is switched off in WolfRAT.", f"Refuse {cmd} (off)",
-                   phone=f"{cmd} is switched off: tick 'Allow !mod and !unmod in the game "
-                         "chat' on WolfRAT's Mods tab.")
-            return
 
         if cmd == '!unmod':
             typed = ' '.join(words)
@@ -7674,7 +7646,7 @@ class ModsTab(QWidget):
                        "Send !mod not found",
                        phone=f"Player not found: {request.player} (they must be on the server)")
             return
-        rank_name = request.rank or MODERATOR
+        rank_name = request.rank or self.roster.default_rank().name
         problem = mod_grant.give_problem(self.roster, giver, match.name, rank_name)
         if problem:
             note(f"{who} tried to give {match.name} {rank_name} - {problem}")
@@ -11211,7 +11183,6 @@ class MainWindow(QMainWindow):
         self.signals.gamestate_signal.connect(self.phone_bridge.schedule_publish)
         self.signals.missions_signal.connect(self.missions_tab.update_missions)
         self.signals.missions_signal.connect(self.missions_store.update_rotation)
-        self.signals.missions_signal.connect(lambda m: self.mods_tab._update_maps_info())
         self.signals.available_maps_signal.connect(self.missions_tab.update_available_maps)
         self.signals.available_maps_signal.connect(self.missions_store.update_available)
         self.signals.gamestate_signal.connect(self._update_status_bar)

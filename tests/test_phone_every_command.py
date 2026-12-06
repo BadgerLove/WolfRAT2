@@ -86,8 +86,7 @@ def unbanned(rig):
 
 
 def allow_mod_first(rig):
-    """!mod and !unmod are off until the owner ticks them on the Mods tab."""
-    rig.tab.grant_panel.enabled_cb.setChecked(True)
+    """The phone page is the owner's: it needs no rank ticked for !mod."""
     rig.tab.grant_panel.announce_cb.setChecked(False)      # one plain line, no dice
 
 

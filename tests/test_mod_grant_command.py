@@ -2,8 +2,8 @@
 tab (tests/command_rig.py): who gets a rank, who may give it, what is said and
 when the lightning cracks.
 
-The rig's moderators: Dale (Admin) and Ham (Moderator).  On the server: Ham,
-Dale and Griefer."""
+The rig's moderators: Dale (Admin) and Ham (Moderator), in a mods file from
+before Admin became an ordinary rank.  On the server: Ham, Dale and Griefer."""
 
 import json
 import random
@@ -17,9 +17,12 @@ LINE = "Griefer has been granted Moderator powers!"
 
 
 def switch_on(rig, **settings):
-    """The owner ticks 'Allow !mod and !unmod' (and sets what the test needs)."""
+    """The owner ticks '!mod / !unmod' for the Admin rank on the Ranks page
+    (and sets what the test needs in the announcement box)."""
+    ranks_page = rig.tab.ranks_panel
+    ranks_page.rank_list.setCurrentRow(rig.tab.roster.rank_names().index(ADMIN))
+    ranks_page._perm_boxes["mod"].setChecked(True)
     panel = rig.tab.grant_panel
-    panel.enabled_cb.setChecked(True)
     for key, value in settings.items():
         getattr(panel, f"{key}_cb").setChecked(value)
     panel._rng = random.Random(1)
@@ -43,24 +46,28 @@ def said_a_saying(lines):
     return len(lines) == 2 and lines[1] in PLAIN_SAYINGS
 
 
-# ---- off until the owner switches it on ------------------------------------------------
+# ---- off until the owner ticks it for a rank ---------------------------------------------
 
 def test_off_by_default_even_for_an_admin(rig):
-    assert rig.tab.grant_panel.config.enabled is False
+    """One lock: the Ranks page's tick-box.  No rank has it after the update,
+    Admin neither."""
+    assert rig.tab.roster.ranks_allowing("!mod") == []
     rig.game("Dale", "!mod Griefer Moderator")
-    assert rig.server.chat == ["!mod is switched off in WolfRAT."]
+    assert rig.server.chat == ["!mod is not allowed for Admin."]
     assert "Griefer" not in ranks(rig) and rig.memory.flashes == []
     rig.game("Dale", "!unmod Ham")
-    assert rig.server.chat == ["!unmod is switched off in WolfRAT."] and ranks(rig)["Ham"] == MODERATOR
-    answer = rig.phone("!mod Griefer")
-    assert answer["ok"] is False and "switched off" in answer["error"]
-    assert "Mods tab" in answer["error"] and rig.server.chat == []
-    assert "switched off" in rig.last_log()
+    assert rig.server.chat == ["!unmod is not allowed for Admin."] and ranks(rig)["Ham"] == MODERATOR
+    assert "not allowed for that rank" in rig.last_log()
+    assert "No rank may type !mod or !unmod yet" in rig.tab.grant_panel.who_lbl.text()
+    assert not hasattr(rig.tab.grant_panel, "enabled_cb")          # no second switch
 
 
-def test_no_rank_has_it_ticked_until_the_owner_ticks_it(rig):
+def test_the_tick_on_the_ranks_page_is_the_only_switch(rig):
     switch_on(rig)
     assert rig.tab.roster.ranks_allowing("!mod") == [ADMIN]
+    assert "can be typed by: Admin." in rig.tab.grant_panel.who_lbl.text()
+    assert "mod" in {rank["name"]: rank["permissions"] for rank in json.load(
+        open(rig.rt.path("wolfrat_mods.json")))["ranks"]}[ADMIN]
     rig.game("Ham", "!mod Griefer")                      # a Moderator: not in his rank
     assert rig.server.chat == ["!mod is not allowed for Moderator."]
     assert "Griefer" not in ranks(rig)
@@ -245,7 +252,8 @@ def test_undoing_a_wrong_guess(rig):
 # ---- from the phone page ---------------------------------------------------------------------
 
 def test_the_owner_on_the_phone_may_give_any_rank(rig):
-    switch_on(rig)
+    """The phone page is the owner's: it needs no rank and no tick."""
+    assert rig.tab.roster.ranks_allowing("!mod") == []
     assert rig.phone("!mod Griefer Admin") == {"ok": True, "command": "!mod"}
     assert ranks(rig)["Griefer"] == ADMIN
     assert rig.server.chat[0] == "Griefer has been granted Admin powers!"
@@ -267,16 +275,16 @@ def test_the_settings_are_kept_in_their_own_file(rig, qtbot):
     panel.line_edit.editingFinished.emit()
     with open(rig.rt.path("wolfrat_mod_grant.json"), encoding="utf-8") as handle:
         kept = json.load(handle)
-    assert kept["enabled"] is True and kept["lightning"] is False and kept["announce"] is True
+    assert "enabled" not in kept and kept["lightning"] is False and kept["announce"] is True
     assert kept["line"] == "{player} is {rank} now" and kept["sayings"] == list(mod_grant.DEFAULT_SAYINGS)
-    assert "On - announced without lightning, then one of 10 sayings." in panel.status_lbl.text()
-    assert "main switch" in panel.who_lbl.text() and "Ranks page" in panel.who_lbl.text()
+    assert "Announced without lightning, then one of 10 sayings." in panel.status_lbl.text()
+    assert "Ranks page" in panel.who_lbl.text()
     panel.line_edit.setText("A new moderator!")
     assert "No {player}" in panel.line_lbl.text()
 
 
 def test_try_it_now_gives_nobody_a_rank(rig):
-    panel = rig.tab.grant_panel                           # works while the commands are off
+    panel = rig.tab.grant_panel                           # works while no rank may type !mod
     panel._rng = random.Random(1)
     before = ranks(rig)
     rig.forget()
@@ -291,11 +299,35 @@ def test_the_command_reference_and_the_ranks_page_list_it(rig):
               for command, text, _lit in commands}
     assert "!mod <player> [rank]" in listed and "!unmod <player>" in listed
     table = rig.tab.cmd_table
-    rows = [table.item(row, 1).text() for row in range(table.rowCount())
-            if table.item(row, 0) and table.item(row, 0).text().startswith("!mod")]
-    assert rows and rows[0].endswith("Ranks: Admin")       # only Admin until a rank is ticked
+
+    def who():
+        rows = [table.item(row, 1).text() for row in range(table.rowCount())
+                if table.item(row, 0) and table.item(row, 0).text().startswith("!mod")]
+        return rows[0].rpartition("Ranks: ")[2] if "Ranks: " in rows[0] else ""
+
+    assert who() == ""                                      # no rank until one is ticked
+    switch_on(rig)
+    assert who() == "Admin"
     rig.tab.roster.set_permission(MODERATOR, "mod", True)
     rig.tab._roster_changed()
-    rows = [table.item(row, 1).text() for row in range(table.rowCount())
-            if table.item(row, 0) and table.item(row, 0).text().startswith("!mod")]
-    assert rows[0].endswith("Ranks: Admin, Moderator")
+    assert who() == "Admin, Moderator"
+    assert "can be typed by: Admin, Moderator." in rig.tab.grant_panel.who_lbl.text()
+    # The Ranks page heading says what the tick is for.
+    from wolfrat import mod_ranks
+    assert ("Making moderators", "mod") in [(section, key) for section, perms in
+                                             mod_ranks.PERMISSION_GROUPS for key, _l, _c in perms]
+
+
+def test_the_map_database_box_is_gone_from_the_mods_tab(rig):
+    """Dale, 2026-12-06: 'Refresh Maps from Server' is no longer needed (both
+    map lists are read at every connect, the rotation every poll, and again
+    after Rescan Maps)."""
+    from PyQt6.QtWidgets import QGroupBox, QPushButton
+
+    titles = [box.title() for box in rig.tab.findChildren(QGroupBox)]
+    assert "Map Database" not in titles
+    assert not any("Refresh Maps" in button.text() for button in rig.tab.findChildren(QPushButton))
+    assert not hasattr(rig.tab, "_refresh_maps") and not hasattr(rig.tab, "maps_info")
+    # !map still finds maps: the store is fed by the server's own lists.
+    rig.game("Dale", "!map cross roads")
+    assert rig.server.names() == ["switch_mission"]

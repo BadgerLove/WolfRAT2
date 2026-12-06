@@ -83,10 +83,17 @@ def test_the_last_word_is_the_rank_when_it_names_one(words, player, rank):
     assert g.read_request(words, RANKS) == g.Request(player, rank)
 
 
-def test_admin_is_never_guessed_from_a_few_letters():
-    for word in ("adm", "admi", "ad"):
-        assert g.read_request(["Badger", word], RANKS) == g.Request(f"Badger {word}", None)
-    assert g.read_rank("adm", RANKS) is None and g.read_rank("admin", RANKS) == ADMIN
+def test_three_letters_that_start_one_rank_name_are_enough_two_are_not():
+    assert g.read_request(["Badger", "adm"], RANKS) == g.Request("Badger", ADMIN)
+    assert g.read_request(["Badger", "tri"], RANKS) == g.Request("Badger", "Trial")
+    assert g.read_request(["Badger", "ad"], RANKS) == g.Request("Badger ad", None)
+    assert g.read_rank("admin", RANKS) == ADMIN and g.read_rank("owner", RANKS) is None
+    # The owner's own rank names work the same way.
+    own = ["Server Owner", "Senior Mod", "Helper"]
+    assert g.read_request(["Badger", "Server", "Owner"], own) == g.Request("Badger", "Server Owner")
+    assert g.read_request(["Badger", "help"], own) == g.Request("Badger", "Helper")
+    assert g.read_request(["Badger", "se"], own) == g.Request("Badger se", None)
+    assert g.read_request(["Badger", "ser"], own) == g.Request("Badger", "Server Owner")
 
 
 def test_letters_that_start_two_ranks_name_neither():
@@ -103,6 +110,7 @@ def test_no_words_is_no_request():
 
 def roster():
     made = ModRoster()
+    made.set_permission(ADMIN, "mod", True)             # the owner ticked it for both
     made.set_permission(MODERATOR, "mod", True)
     made.add_rank("Trial", copy_from=MODERATOR)
     for key in ("kick", "kill", "swap", "mixteams", "balanceteams", "mod"):
@@ -234,7 +242,6 @@ def test_colour_follows_the_chat_tabs_long_chat_tick(monkeypatch):
 def test_a_settings_file_with_the_first_plain_ones_gets_the_coloured_ones():
     old = {"enabled": True, "line": g.PLAIN_LINE, "sayings": list(g.PLAIN_SAYINGS)}
     loaded = g.GrantConfig.from_dict(old)
-    assert loaded.enabled is True
     assert loaded.line == g.DEFAULT_LINE and loaded.sayings == list(g.DEFAULT_SAYINGS)
     # Anything the owner wrote himself is kept as it is.
     own = {"line": "{player} is {rank} now", "sayings": ["Unlimited power!", "My own line"]}
@@ -273,15 +280,19 @@ def test_several_players_are_named_in_one_chat_line():
 
 # ---- the settings --------------------------------------------------------------------------
 
-def test_off_by_default_and_the_settings_survive_a_save():
+def test_the_settings_survive_a_save_and_there_is_no_switch_in_them():
+    """Who may type !mod is the Ranks page's tick-box alone (mod_ranks.py)."""
     fresh = g.GrantConfig()
-    assert fresh.enabled is False and fresh.announce is True and fresh.lightning is True
+    assert fresh.announce is True and fresh.lightning is True
     assert fresh.line == g.DEFAULT_LINE and fresh.sayings == list(g.DEFAULT_SAYINGS)
-    fresh.enabled, fresh.lightning = True, False
+    assert "enabled" not in fresh.to_dict()
+    fresh.lightning = False
     fresh.line, fresh.sayings = "{player}: {rank}", ["Unlimited power!"]
     assert g.GrantConfig.from_dict(fresh.to_dict()) == fresh
     assert g.GrantConfig.from_dict({"sayings": []}).sayings == []            # none is a choice
+    # The first test build's file had an "enabled" key: read past it.
+    assert g.GrantConfig.from_dict({"enabled": True, "lightning": False}).lightning is False
     for damaged in (None, [], "x", {"line": "   ", "sayings": "no"}, {"enabled": None}):
         loaded = g.GrantConfig.from_dict(damaged)
-        assert loaded.enabled is False and loaded.line == g.DEFAULT_LINE
+        assert loaded.announce is True and loaded.line == g.DEFAULT_LINE
         assert loaded.sayings == list(g.DEFAULT_SAYINGS)

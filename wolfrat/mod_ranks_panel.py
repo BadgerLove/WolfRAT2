@@ -17,8 +17,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFrame,
                              QScrollArea, QTableWidget, QTableWidgetItem,
                              QTabWidget, QVBoxLayout, QWidget)
 
-from wolfrat.mod_ranks import (ADMIN, MODERATOR, PERMISSION_GROUPS, ModRoster,
-                               RankError)
+from wolfrat.mod_ranks import PERMISSION_GROUPS, ModRoster, RankError
 
 _LIST_STYLE = """
     QListWidget, QTableWidget {
@@ -174,12 +173,13 @@ class ModRanksPanel(QTabWidget):
         self._filling = True
         try:
             rank_names = self.roster.rank_names()
+            usual = self.roster.default_rank().name
 
-            keep = self.new_rank_combo.currentText() or MODERATOR
+            keep = self.new_rank_combo.currentText() or usual
             self.new_rank_combo.clear()
             self.new_rank_combo.addItems(rank_names)
             self.new_rank_combo.setCurrentText(
-                keep if keep in rank_names else MODERATOR
+                keep if keep in rank_names else usual
             )
 
             selected = self._selected_person()
@@ -211,7 +211,8 @@ class ModRanksPanel(QTabWidget):
 
     def _refresh_rank_list(self, select_rank: Optional[str] = None) -> None:
         rank_names = self.roster.rank_names()
-        current = select_rank or self._selected_rank() or MODERATOR
+        usual = self.roster.default_rank().name
+        current = select_rank or self._selected_rank() or usual
         self._filling = True
         try:
             self.rank_list.clear()
@@ -220,7 +221,7 @@ class ModRanksPanel(QTabWidget):
                 self.rank_list.addItem(f"{rank}  ({count})")
             self.rank_list.setCurrentRow(
                 rank_names.index(current) if current in rank_names
-                else rank_names.index(MODERATOR)
+                else rank_names.index(usual)
             )
         finally:
             self._filling = False
@@ -235,18 +236,17 @@ class ModRanksPanel(QTabWidget):
         try:
             for key, box in self._perm_boxes.items():
                 box.setChecked(key in rank.permissions)
-                box.setEnabled(not rank.locked)
+                box.setEnabled(True)
         finally:
             self._filling = False
-        self.rename_rank_btn.setEnabled(not rank.builtin)
-        self.delete_rank_btn.setEnabled(not rank.builtin)
-        if rank.locked:
-            self.rank_hint.setText(f"{ADMIN} always has every command.")
-        else:
-            self.rank_hint.setText(
-                f"Tick the commands a {rank.name} may type in game chat. "
-                "Saved as you tick."
-            )
+        # Every rank is the owner's own: any of them can be changed, renamed
+        # or deleted (the last one stays: people need a rank to be added at).
+        self.rename_rank_btn.setEnabled(True)
+        self.delete_rank_btn.setEnabled(len(self.roster.ranks()) > 1)
+        self.rank_hint.setText(
+            f"Tick the commands a {rank.name} may type in game chat. "
+            "Saved as you tick."
+        )
 
     def set_online_players(self, names: Iterable[str]) -> None:
         current = self.player_combo.currentText()
@@ -271,7 +271,7 @@ class ModRanksPanel(QTabWidget):
         return names[row] if 0 <= row < len(names) else None
 
     def _add(self, name: str) -> bool:
-        rank = self.new_rank_combo.currentText() or MODERATOR
+        rank = self.new_rank_combo.currentText() or self.roster.default_rank().name
         existing = self.roster.rank_of(name)
         if existing is not None:
             self._warn(
@@ -338,12 +338,13 @@ class ModRanksPanel(QTabWidget):
         name = self._ask_name("New rank", "Rank name (e.g. Super Moderator):", "")
         if name is None:
             return
+        source = self.roster.default_rank().name
         try:
             rank = self.roster.add_rank(name)
         except RankError as problem:
             self._warn(str(problem))
             return
-        self._log(f"Rank added: {rank.name} (starts with Moderator's commands)")
+        self._log(f"Rank added: {rank.name} (starts with {source}'s commands)")
         self._commit(select_rank=rank.name)
 
     def _rename_rank(self) -> None:
@@ -371,7 +372,7 @@ class ModRanksPanel(QTabWidget):
             self._warn(str(problem))
             return
         self._log(f"Rank deleted: {name}")
-        self._commit(select_rank=MODERATOR)
+        self._commit()
 
     def _commit(self, select_rank: Optional[str] = None) -> None:
         self._changed()

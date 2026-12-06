@@ -128,15 +128,46 @@ def test_custom_rank_gets_some_admin_commands(tmp_path):
     assert not again.tab.roster.allows("ham", "!map")
 
 
-def test_admin_boxes_are_locked_and_builtins_cannot_be_deleted(tmp_path):
-    rig = Rig(tmp_path, {"mods": ["Ham"]})
+def test_admin_is_an_ordinary_rank_it_can_be_unticked_renamed_and_deleted(tmp_path):
+    """Dale, 2026-12-06: ranks are the server owner's to set up; Admin is there
+    to start with, but it is custom and can be changed or renamed."""
+    rig = Rig(tmp_path, {"mods": ["Dale", "Ham"], "mod_ranks": {"Dale": "Admin"}})
     panel = rig.tab.ranks_panel
     panel.rank_list.setCurrentRow(0)
-    assert all(box.isChecked() and not box.isEnabled() for box in panel._perm_boxes.values())
-    assert not panel.delete_rank_btn.isEnabled() and not panel.rename_rank_btn.isEnabled()
-    panel.rank_list.setCurrentRow(1)
-    assert all(box.isEnabled() for box in panel._perm_boxes.values())
-    assert not panel.delete_rank_btn.isEnabled()
+    boxes = panel._perm_boxes
+    assert all(box.isEnabled() for box in boxes.values())
+    # On a server from before, Admin still has everything it had; !mod is new and off.
+    assert all(box.isChecked() for key, box in boxes.items() if key != "mod")
+    assert not boxes["mod"].isChecked()
+    assert panel.rename_rank_btn.isEnabled() and panel.delete_rank_btn.isEnabled()
+    assert "always has every command" not in panel.rank_hint.text()
+    assert "Tick the commands a Admin may type" in panel.rank_hint.text()
+
+    boxes["ban"].setChecked(False)                     # an Admin without every power
+    assert rig.who_column("!kick") == "Admin, Moderator"
+    rig.tab._check_mod_command("Dale: !ban Griefer")
+    assert rig.actions == [] and rig.said == ["!ban is not allowed for Admin."]
+    saved = {rank["name"]: rank["permissions"] for rank in rig.saved()["ranks"]}
+    assert "ban" not in saved[ADMIN] and "kick" in saved[ADMIN]
+    assert rig.saved()["ranks_version"] == 2
+
+    rig.answers = ["Server Owner"]
+    panel._rename_rank()
+    assert rig.tab.roster.rank_names() == ["Server Owner", MODERATOR]
+    assert rig.tab.roster.rank_of("dale").name == "Server Owner"
+    assert panel.rank_list.currentItem().text() == "Server Owner  (1)"
+
+    again = Rig(tmp_path)                              # restart: as the owner left it
+    assert again.tab.roster.rank_names() == ["Server Owner", MODERATOR]
+    assert not again.tab.roster.allows("dale", "!ban") and again.tab.roster.allows("dale", "!kick")
+
+    panel = again.tab.ranks_panel
+    panel.people_table.cellWidget(0, 1).setCurrentText(MODERATOR)     # Dale moves down
+    panel.rank_list.setCurrentRow(0)
+    panel._delete_rank()
+    assert again.tab.roster.rank_names() == [MODERATOR] and again.warned == []
+    assert not panel.delete_rank_btn.isEnabled()       # the last rank stays
+    assert panel.new_rank_combo.currentText() == MODERATOR
 
 
 def test_delete_rank_with_people_in_it_is_refused_in_plain_words(tmp_path):
@@ -153,7 +184,7 @@ def test_delete_rank_with_people_in_it_is_refused_in_plain_words(tmp_path):
     panel.rank_list.setCurrentRow(2)
     panel._delete_rank()
     assert rig.tab.roster.rank_names() == [ADMIN, MODERATOR]
-    assert [r["name"] for r in rig.saved()["ranks"]] == [MODERATOR]
+    assert [r["name"] for r in rig.saved()["ranks"]] == [ADMIN, MODERATOR]
 
 
 def test_add_and_remove_people(tmp_path):
