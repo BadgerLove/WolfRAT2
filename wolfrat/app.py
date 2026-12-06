@@ -86,6 +86,7 @@ from wolfrat import manual_mode
 from wolfrat.manual_mode_panel import ManualModeDialog, ManualModePanel
 from wolfrat.map_order_dialog import MapOrderDialog, OrderEntry
 from wolfrat import map_list_import
+from wolfrat import map_rescan
 from PyQt6.QtMultimedia import QSoundEffect
 from PyQt6.QtCore import QUrl
 
@@ -1758,6 +1759,10 @@ class MissionsTab(QWidget):
     # time through MapClock, the same reading the sky timer uses.
     minutes_left = staticmethod(lambda: None)
 
+    # Rescan Maps: the result (a map_rescan.Result or the error text) comes
+    # back from its worker thread through this.
+    _rescan_done = pyqtSignal(object)
+
     def __init__(
         self,
         server: ServerManager,
@@ -1867,6 +1872,17 @@ class MissionsTab(QWidget):
         refresh_avail_btn = SatisfyingButton("Refresh")
         refresh_avail_btn.clicked.connect(self.server.refresh_available_maps)
         avail_btns.addWidget(refresh_avail_btn)
+
+        self.rescan_btn = SatisfyingButton("Rescan Maps")
+        self.rescan_btn.setToolTip(
+            "Copied new map files into the server folder? This makes the running "
+            "server find them, with no restart. WolfRAT must be on the server's own PC "
+            "and the server must be running a game."
+        )
+        self.rescan_btn.clicked.connect(self._rescan_maps)
+        self._rescan_done.connect(self._rescan_finished)
+        self._rescan_running = False
+        avail_btns.addWidget(self.rescan_btn)
 
         add_btn = SatisfyingButton("Add to Rotation (1x)")
         add_btn.clicked.connect(lambda: self._add_to_rotation("1x"))
@@ -2151,6 +2167,59 @@ class MissionsTab(QWidget):
             print(f"[WolfRAT] update_missions error: {e}")
         finally:
             self.setUpdatesEnabled(True)
+
+    # ---- Rescan Maps (Dale, 2026-12-06) ----
+    # The game reads its mission files once, at start-up, so a map copied in
+    # later could not be added without a server restart. map_rescan.py makes
+    # the running server read them again (WolfRAT on the server's own PC).
+
+    def _rescan_maps(self):
+        if self._rescan_running or self._feed_busy("Rescan Maps"):
+            return
+        pids = weather.find_process_ids()
+        if not pids:
+            self.server._log(
+                "Rescan Maps: WolfRAT must be connected to the server and "
+                "running on the server's own PC."
+            )
+            return
+        pid = pids[0]
+        known = [m.get('file', '') for m in self._all_maps]
+        data_dir = str(self.runtime.data_dir)
+        self._rescan_running = True
+        self.rescan_btn.setEnabled(False)
+        self.server._log("Rescan Maps: asking the server to read its map files again...")
+
+        def work():
+            try:
+                outcome = map_rescan.rescan(pid, data_dir, known)
+            except map_rescan.MapRescanError as error:
+                outcome = str(error)
+            except Exception as error:  # never leave the button dead
+                outcome = f"Rescan failed: {error}"
+            self._rescan_done.emit(outcome)
+
+        threading.Thread(target=work, name="map-rescan", daemon=True).start()
+
+    def _rescan_finished(self, outcome):
+        self._rescan_running = False
+        self.rescan_btn.setEnabled(True)
+        if isinstance(outcome, map_rescan.Result):
+            self.server._log(outcome.line())
+            # The server's list has new numbers now: read both lists again.
+            self.server.refresh_available_maps()
+            self.server.refresh_missions()
+            if outcome.too_long:
+                QMessageBox.warning(
+                    self, "Rescan Maps",
+                    "Do not add: " + ", ".join(outcome.too_long) + "\n\n"
+                    f"A map file name over {map_rescan.MAX_FILE_NAME} characters "
+                    "(with the extension) crashes the server when the map loads. "
+                    "Rename the file first.",
+                )
+        else:
+            self.server._log(f"Rescan Maps: {outcome}")
+            QMessageBox.warning(self, "Rescan Maps", str(outcome))
 
     def update_available_maps(self, data: str):
         """Update the available maps table from mission available response."""

@@ -5,6 +5,7 @@ application_data = [
     ("wolfrat/icon.ico", "wolfrat"),
     ("wolfrat/wolfrat_lagcomp.dll", "wolfrat"),
     ("wolfrat/wolfrat_ranktone.dll", "wolfrat"),
+    ("wolfrat/wolfrat_maprescan.dll", "wolfrat"),
     ("wolfrat/sounds/*.wav", "wolfrat/sounds"),
     ("wolfrat/web_templates/*.css", "wolfrat/web_templates"),
     ("wolfrat/web_templates/*.html", "wolfrat/web_templates"),
