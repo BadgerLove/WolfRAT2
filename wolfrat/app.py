@@ -7320,7 +7320,7 @@ class ModsTab(QWidget):
         left_col.addWidget(self.ranks_panel, 1)
 
         # (The "Map Database" box with "Refresh Maps from Server" was here until
-        # 2.10.38.  Taken out, Dale 2026-12-06: both lists are read at every
+        # Rescan Maps came.  Taken out, Dale 2026-12-06: both lists are read at every
         # connect, the rotation every poll, and again after Rescan Maps; the
         # Missions tab has the Refresh buttons.)
 
