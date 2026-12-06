@@ -356,9 +356,10 @@ async def test_the_key_is_made_once_and_saved(rig, push):
     auth, _device = await sign_in(client)
     saves.clear()
     first = await (await client.get("/api/push", headers=auth)).json()
-    assert first == {"public_key": "B" + "1".zfill(43), "subscribed": False, "first_joins": 2}
+    assert first == {"public_key": "B" + "1".zfill(43), "subscribed": False, "first_joins": 2,
+                     "busy_step": 4}
     assert saves                                      # the new key goes to wolfrat_web.json
-    assert service.push_config() == {"notify_first_joins": 2,
+    assert service.push_config() == {"notify_first_joins": 2, "notify_busy_step": 4,
                                      "web_push_vapid": "1".zfill(43)}
     again = await (await client.get("/api/push", headers=auth)).json()
     assert again["public_key"] == first["public_key"] and push.generated == 1
@@ -469,6 +470,33 @@ async def test_the_first_joins_setting(rig, push):
     assert service.notify_first_joins == 0
 
 
+async def test_the_getting_busier_step_setting(rig, push):
+    service, _manager, client, saves = rig
+    auth, _device = await sign_in(client)
+    assert (await (await client.get("/api/push", headers=auth)).json())["busy_step"] == 4
+    saves.clear()
+    answer = await client.post("/api/push/settings", headers=auth, json={"busy_step": 5})
+    assert await answer.json() == {"ok": True, "busy_step": 5}     # first_joins not touched
+    assert saves and service.push_config()["notify_busy_step"] == 5
+    assert service.notify_first_joins == 2
+    assert (await (await client.get("/api/push", headers=auth)).json())["busy_step"] == 5
+    saves.clear()
+    same = await client.post("/api/push/settings", headers=auth, json={"busy_step": 5})
+    assert same.status == 200 and not saves            # nothing changed: nothing saved
+    both = await client.post("/api/push/settings", headers=auth,
+                             json={"first_joins": 1, "busy_step": 10})
+    assert await both.json() == {"ok": True, "first_joins": 1, "busy_step": 10}
+    for value in (1, 0, 51, -4, "4", True, 4.5, None):
+        response = await client.post("/api/push/settings", headers=auth,
+                                     json={"busy_step": value})
+        assert response.status == 400, value
+    # One bad value and neither is taken.
+    mixed = await client.post("/api/push/settings", headers=auth,
+                              json={"first_joins": 3, "busy_step": 99})
+    assert mixed.status == 400
+    assert service.notify_busy_step == 10 and service.notify_first_joins == 1
+
+
 async def test_every_push_route_needs_a_key(rig):
     _service, _manager, client, _saves = rig
     assert (await client.get("/api/push")).status == 401
@@ -532,12 +560,17 @@ def test_saved_subscriptions_and_settings_load_back(push):
     assert all("push" not in loaded[record["id"]] for record in records)
 
     again.load_push_config({"web_push_vapid": "v" * 43, "notify_first_joins": 5})
-    assert again.push_config() == {"web_push_vapid": "v" * 43, "notify_first_joins": 5}
+    assert again.push_config() == {"web_push_vapid": "v" * 43, "notify_first_joins": 5,
+                                   "notify_busy_step": 4}
+    again.load_push_config({"notify_busy_step": 6})
+    assert again.push_config()["notify_busy_step"] == 6
     for bad in ({"notify_first_joins": 11}, {"notify_first_joins": "3"},
-                {"notify_first_joins": True}, {}):
+                {"notify_first_joins": True}, {},
+                {"notify_busy_step": 1}, {"notify_busy_step": 51},
+                {"notify_busy_step": "4"}, {"notify_busy_step": True}):
         fresh = WolfWebServer(Manager(), host="127.0.0.1", port=0)
         fresh.load_push_config({**bad, "web_push_vapid": "not a key!"})
-        assert fresh.push_config() == {"notify_first_joins": 2}
+        assert fresh.push_config() == {"notify_first_joins": 2, "notify_busy_step": 4}
 
 
 # --- the notification session, the badge ---------------------------------------------

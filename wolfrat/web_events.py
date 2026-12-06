@@ -10,6 +10,8 @@ made-up clock:
 * ``PlayerWatch`` turns the player lists into join and leave events and says
   which joins should go to the phones ("the first couple that join" a server
   that has been empty).
+* ``BusyWatch`` says when the server is getting busier: one event each time
+  the number of players on climbs past the next step (4, 8, 12, ...).
 * ``LinkWatch`` turns the admin link into "the game server stopped", "lost
   the link" and "back", for the bell and for the phones.
 * ``MapWatch`` and ``VoteWatch`` turn the current map and the vote into
@@ -34,14 +36,17 @@ LEAVE_AFTER = 2 * 60      # ...and as gone once missing for 2 minutes (map loads
 EMPTY_AFTER = 10 * 60     # no players for 10 minutes while the link is up = empty
 LINK_LOST_AFTER = 2 * 60  # the admin link down this long is worth an alert
 DOWN_NOTICE_AFTER = 3 * 60  # ...and down this long is worth a notification
+BUSY_STEP = 4             # "getting busier" at every 4 players on: 4, 8, 12, ...
+BUSY_STEP_MIN = 2
+BUSY_STEP_MAX = 50
 
 KINDS = ("join", "leave", "map", "vote", "kick", "ban", "warn", "server",
-         "zone", "flag")
+         "zone", "flag", "busy")
 
 # --- What each phone hears about ---
 # Every kind of event belongs to one group; a phone switches each group on or
 # off twice: for its bell (the list on the page) and for its notifications.
-GROUPS = ("join", "leave", "map", "vote", "admin", "server", "objective")
+GROUPS = ("join", "leave", "map", "vote", "admin", "server", "objective", "busy")
 KIND_GROUPS = {
     "join": "join",
     "leave": "leave",
@@ -53,19 +58,20 @@ KIND_GROUPS = {
     "server": "server",
     "zone": "objective",
     "flag": "objective",
+    "busy": "busy",
 }
 CHANNELS = ("bell", "phone")
 # What a phone gets until it chooses.
 DEFAULT_PREFS = {
     "bell": {"join": True, "leave": False, "map": False, "vote": False,
-             "admin": True, "server": True, "objective": False},
+             "admin": True, "server": True, "objective": False, "busy": True},
     "phone": {"join": True, "leave": False, "map": False, "vote": False,
-              "admin": False, "server": True, "objective": False},
+              "admin": False, "server": True, "objective": False, "busy": True},
 }
 # Groups whose every event is one notification.  Not "join" (only the first
 # joins on an empty server notify, see PlayerWatch) and not "server" (the
 # phones get their own lines, see LinkWatch).
-EVENT_NOTICE_GROUPS = frozenset({"leave", "map", "vote", "admin", "objective"})
+EVENT_NOTICE_GROUPS = frozenset({"leave", "map", "vote", "admin", "objective", "busy"})
 
 
 def group_of(kind):
@@ -252,6 +258,13 @@ class PlayerWatch:
     def armed(self):
         return self._armed
 
+    @property
+    def players_on(self):
+        """How many players are on by this watch's own rules: a player missing
+        from the list still counts until gone for 2 minutes, so a map load
+        (which empties the list for a moment) does not move the number."""
+        return sum(1 for seen in self._seen.values() if seen.on)
+
     def update(self, connected, names, now, first_joins=2):
         events, notify = [], []
         if not connected:
@@ -324,6 +337,57 @@ class PlayerWatch:
             self._armed = True
             self._notified = 0
         return events, notify
+
+
+def clean_busy_step(value, default=BUSY_STEP):
+    """A usable step (a whole number from 2 to 50), else ``default``."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return default
+    return value if BUSY_STEP_MIN <= value <= BUSY_STEP_MAX else default
+
+
+def busy_text(count):
+    """The line for the bell and the phones: "Getting busier: 8 players on"."""
+    return f"Getting busier: {_players_text(count)}"
+
+
+class BusyWatch:
+    """"Getting busier: 8 players on" each time the server climbs to the next
+    step of players (every ``step``: 4, 8, 12, ... by default).
+
+    ``update(connected, count, now, step)`` takes one reading (``count`` =
+    ``PlayerWatch.players_on``) and returns the events, at most one:
+
+    * The first reading with the link up is the baseline (WolfRAT started
+      with 9 players on: nothing, and the next line is at 12).
+    * A climb past several steps in one reading is one line, with the real
+      number of players.
+    * A step is said again only after the server fell back a whole step
+      below it: 8, 7, 8 says nothing; 8, down to 4, back to 8 does.
+    * Players leaving say nothing.  A reading with the link down says
+      nothing and changes nothing.
+    * A new ``step`` (the admin changed the setting) is a new baseline.
+    """
+
+    def __init__(self):
+        self._told = None             # the highest step already reached; None = no reading yet
+        self._step = None
+
+    def update(self, connected, count, now, step=BUSY_STEP):
+        if not connected:
+            return []
+        step = clean_busy_step(step)
+        count = max(0, int(count))
+        level = (count // step) * step
+        if self._told is None or step != self._step:
+            self._told, self._step = level, step
+            return []
+        if level > self._told:
+            self._told = level
+            return [Event('busy', busy_text(count), None, now)]
+        if count <= self._told - step:
+            self._told = level
+        return []
 
 
 class LinkWatch:

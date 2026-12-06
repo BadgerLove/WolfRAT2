@@ -11,14 +11,14 @@ from wolfrat import web_events
 from wolfrat.admin_commands import PlayerEntry
 from wolfrat.web_server import WolfWebServer
 
-GROUPS = ["join", "leave", "map", "vote", "admin", "server", "objective"]
+GROUPS = ["join", "leave", "map", "vote", "admin", "server", "objective", "busy"]
 # CONTRACT section 2, to the letter.
 DEFAULTS = {
     "groups": GROUPS,
     "bell": {"join": True, "leave": False, "map": False, "vote": False,
-             "admin": True, "server": True, "objective": False},
+             "admin": True, "server": True, "objective": False, "busy": True},
     "phone": {"join": True, "leave": False, "map": False, "vote": False,
-              "admin": False, "server": True, "objective": False},
+              "admin": False, "server": True, "objective": False, "busy": True},
 }
 
 
@@ -81,6 +81,7 @@ def test_every_kind_has_its_group():
         "join": "join", "leave": "leave", "map": "map", "vote": "vote",
         "kick": "admin", "ban": "admin", "warn": "admin",
         "server": "server", "zone": "objective", "flag": "objective",
+        "busy": "busy",
     }
     assert set(web_events.KIND_GROUPS.values()) == set(GROUPS)
     for unknown in ("swap", "", None, 7):
@@ -277,7 +278,8 @@ async def test_the_server_still_sends_every_event_whatever_the_bell_choices(rig)
     texts = {"join": "Kestrel joined", "leave": "Kestrel left", "map": "New map: Snakebite",
              "vote": "Map vote started", "kick": "Ali was kicked", "ban": "Ali was banned",
              "warn": "Ali was warned", "server": "Game server stopped",
-             "zone": "Rebels took zone C (3 of 5)", "flag": "Joint Ops captured a flag (2 of 5)"}
+             "zone": "Rebels took zone C (3 of 5)", "flag": "Joint Ops captured a flag (2 of 5)",
+             "busy": "Getting busier: 8 players on"}
     assert set(texts) == set(web_events.KINDS)
     for kind, text in texts.items():
         added = service.add_event(kind, text)          # zone and flag are taken like the rest

@@ -5,6 +5,7 @@ Plain Python with a made-up clock."""
 from wolfrat import web_events
 from wolfrat.web_events import (
     EMPTY_AFTER,
+    BusyWatch,
     EventFeed,
     Join,
     LinkWatch,
@@ -333,7 +334,111 @@ def test_votes_start_and_end():
         ("vote", "Map vote started: Snakebite")]
 
 
+# --- getting busier: 4, 8, 12 players on ---------------------------------------------
+
+
+def busy(watch, counts, step=4, connected=True):
+    """The lines the watch gives for one reading per number in ``counts``."""
+    lines = []
+    for now, count in enumerate(counts):
+        lines.extend(event.text for event in watch.update(connected, count, now, step))
+    return lines
+
+
+def test_one_line_at_each_step_on_the_way_up():
+    watch = BusyWatch()
+    assert busy(watch, range(0, 14)) == [
+        "Getting busier: 4 players on",
+        "Getting busier: 8 players on",
+        "Getting busier: 12 players on",
+    ]
+    event = watch.update(True, 16, 99.0)[0]
+    assert (event.kind, event.name, event.ts) == ("busy", None, 99.0)
+    assert web_events.group_of("busy") == "busy"
+
+
+def test_the_first_reading_is_a_baseline():
+    watch = BusyWatch()
+    assert busy(watch, [9, 9, 10, 11]) == []           # WolfRAT started with 9 on
+    assert busy(watch, [12]) == ["Getting busier: 12 players on"]
+
+
+def test_hovering_at_a_step_says_it_once():
+    watch = BusyWatch()
+    assert busy(watch, [0, 3, 4, 3, 4, 5, 3, 4, 2, 4, 1, 4]) == ["Getting busier: 4 players on"]
+    watch = BusyWatch()
+    assert busy(watch, [0, 8, 7, 8, 6, 8, 5, 8]) == ["Getting busier: 8 players on"]
+
+
+def test_a_step_is_said_again_after_falling_a_whole_step():
+    watch = BusyWatch()
+    assert busy(watch, [0, 4, 0, 4]) == ["Getting busier: 4 players on"] * 2
+    watch = BusyWatch()
+    assert busy(watch, [0, 8, 4, 7, 8]) == ["Getting busier: 8 players on"] * 2
+    watch = BusyWatch()
+    # 12 down to 5 is back on the 4 step: 8 is news again, 4 is not.
+    assert busy(watch, [0, 12, 5, 4, 3, 4, 8]) == [
+        "Getting busier: 12 players on", "Getting busier: 8 players on"]
+
+
+def test_a_jump_past_several_steps_is_one_line_with_the_real_number():
+    watch = BusyWatch()
+    assert busy(watch, [1, 9]) == ["Getting busier: 9 players on"]
+    assert busy(watch, [10, 11]) == []
+
+
+def test_players_leaving_say_nothing():
+    watch = BusyWatch()
+    assert busy(watch, [13, 12, 9, 8, 7, 4, 3, 0]) == []
+
+
+def test_a_lost_link_says_nothing_and_changes_nothing():
+    watch = BusyWatch()
+    assert busy(watch, [0, 0], connected=False) == []
+    assert busy(watch, [6]) == []                      # the baseline waited for the link
+    assert busy(watch, [0, 0, 0], connected=False) == []       # the 0 is not read
+    assert busy(watch, [7]) == []
+    assert busy(watch, [8]) == ["Getting busier: 8 players on"]
+
+
+def test_another_step_size_and_a_change_of_it():
+    watch = BusyWatch()
+    assert busy(watch, range(0, 25), step=10) == [
+        "Getting busier: 10 players on", "Getting busier: 20 players on"]
+    assert busy(watch, [24, 24], step=4) == []         # a new setting is a new baseline
+    assert busy(watch, [28], step=4) == ["Getting busier: 28 players on"]
+    for bad in (0, 1, 51, "4", None, True, 2.5):       # an unusable setting counts as 4
+        watch = BusyWatch()
+        assert busy(watch, [0, 4], step=bad) == ["Getting busier: 4 players on"], bad
+
+
+def test_the_step_setting_is_a_whole_number_from_2_to_50():
+    assert [web_events.clean_busy_step(value) for value in (2, 4, 50)] == [2, 4, 50]
+    for bad in (1, 0, 51, -4, "4", None, True, 4.5):
+        assert web_events.clean_busy_step(bad) == 4, bad
+        assert web_events.clean_busy_step(bad, None) is None, bad
+
+
+def test_a_map_load_does_not_move_the_number_of_players_on():
+    """The count the busy watch reads is the player watch's own: a player
+    missing from the list still counts until gone for 2 minutes."""
+    watch = PlayerWatch()
+    clock = Clock(watch)
+    clock.read([])
+    assert watch.players_on == 0
+    clock.run(10, ["Ham", "Kestrel", "Ali", "Bob"])
+    assert watch.players_on == 4
+    clock.run(60, [])                                  # the list empties while the map loads
+    assert watch.players_on == 4
+    clock.run(10, ["Ham", "Kestrel", "Ali", "Bob"])
+    assert watch.players_on == 4
+    clock.run(125, ["Ham", "Kestrel", "Ali"])          # Bob really went
+    assert watch.players_on == 3
+    clock.run(60, [], connected=False)                 # link down: nobody counted out
+    assert watch.players_on == 3
+
+
 def test_every_kind_is_in_the_contract():
     assert set(web_events.KINDS) == {
         "join", "leave", "map", "vote", "kick", "ban", "warn", "server",
-        "zone", "flag"}
+        "zone", "flag", "busy"}

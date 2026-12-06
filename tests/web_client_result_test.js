@@ -1347,6 +1347,69 @@ test('Notifications: blocked, another key, a refused subscription, no Push API',
     assert.strictEqual(iphone.el('nt-install-text').textContent, 'On iPhone: tap Share, then Add to Home Screen.');
 });
 
+test('getting busier: its own row, and a stepper for every how many players (2-50)', async () => {
+    const prefs = {
+        groups: [...GROUPS, 'busy'],
+        bell: {...DEFAULT_PREFS.bell, busy: true},
+        phone: {...DEFAULT_PREFS.phone, busy: true},
+    };
+    const page = await signedInPage(stateWith({features: PUSH_FEATURES}));
+    const posted = [];
+    let refuse = false;
+    page.serve = withPrefs(prefs, request => {
+        if (request.path === '/api/push') return respond(200, {public_key: PUBLIC_KEY, subscribed: false, first_joins: 2, busy_step: 4});
+        posted.push([request.path, request.body]);
+        if (refuse) return respond(200, {ok: false, error: 'Not saved'});
+        return respond(200, {ok: true, busy_step: request.body.busy_step});
+    });
+    page.run(`go('notify')`);
+    await settle();
+
+    // The row sits under Players joining and names the steps.
+    const rows = page.el('nt-rows').innerHTML;
+    assert.strictEqual(rows.split('class="nrow"').length - 1, 8);
+    assert(rows.includes('<b>Getting busier</b><small>At 4, 8, 12 players on</small>'), rows);
+    assert(rows.indexOf('Players joining') < rows.indexOf('Getting busier'));
+    assert(rows.indexOf('Getting busier') < rows.indexOf('Players leaving'));
+    assert(rows.includes('data-pref="bell" data-group="busy"'));
+
+    // The stepper.
+    assert(page.shown('nt-busy-head') && page.shown('nt-busy-card'));
+    assert.strictEqual(page.el('nt-busy-count').textContent, '4');
+    assert.strictEqual(page.el('nt-busy-text').textContent, 'At 4, 8, 12 players on, and so on.');
+    assert.strictEqual(page.el('nt-count').textContent, '2', 'the first-joins number is its own');
+    page.el('nt-busy-plus').click();
+    await settle();
+    assert.deepStrictEqual(posted, [['/api/push/settings', {busy_step: 5}]]);
+    assert.strictEqual(page.el('nt-busy-count').textContent, '5');
+    assert(page.el('nt-rows').innerHTML.includes('<small>At 5, 10, 15 players on</small>'));
+    assert.strictEqual(page.el('nt-count').textContent, '2');
+    await page.run('setBusyStep(2)');
+    assert(page.el('nt-busy-minus').disabled, 'two at least');
+    assert(!page.el('nt-busy-plus').disabled);
+    await page.run('setBusyStep(1)');
+    assert.strictEqual(posted.length, 2, 'already at the bottom: nothing sent');
+    await page.run('setBusyStep(80)');
+    assert.deepStrictEqual(posted[posted.length - 1], ['/api/push/settings', {busy_step: 50}]);
+    assert(page.el('nt-busy-plus').disabled, 'fifty at most');
+    refuse = true;
+    page.el('nt-busy-minus').click();
+    await settle();
+    assert.strictEqual(page.el('nt-busy-count').textContent, '50', 'a refusal puts the number back');
+    assert.match(page.el('operation-result').textContent, /Not saved/);
+
+    // An older WolfRAT (no busy_step, no busy group): no stepper, no row.
+    const old = await signedInPage(stateWith({features: PUSH_FEATURES}));
+    old.serve = withPrefs(DEFAULT_PREFS, request => (request.path === '/api/push'
+        ? respond(200, {public_key: PUBLIC_KEY, subscribed: false, first_joins: 2}) : respond(200, {ok: true})));
+    old.run(`go('notify')`);
+    await settle();
+    assert(!old.shown('nt-busy-head') && !old.shown('nt-busy-card'));
+    assert(!old.el('nt-rows').innerHTML.includes('Getting busier'));
+    await old.run('setBusyStep(6)');
+    assert(!old.requests.some(r => r.path === '/api/push/settings'), 'nothing to set there');
+});
+
 test('the first-joins stepper posts /api/push/settings and stays within 0-5', async () => {
     const page = await signedInPage(stateWith({features: PUSH_FEATURES}));
     const posted = [];

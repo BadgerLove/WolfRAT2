@@ -20,7 +20,7 @@ from wolfrat.web_server import WolfWebServer
 
 HOST = PlayerEntry(server_id=0, name="Host", team=0)
 TITLE = "Test Server"
-PHONE_GROUPS = ("join", "leave", "map", "vote", "admin", "server", "objective")
+PHONE_GROUPS = ("join", "leave", "map", "vote", "admin", "server", "objective", "busy")
 
 
 class Manager:
@@ -326,6 +326,62 @@ async def test_no_join_notifications_when_every_phone_switched_joins_off(rig, pu
     service._watch_tick(now=1605)
     await settle()
     assert push.sent == [] and push.generated == 0
+
+
+# --- getting busier: 4, 8, 12 players on -------------------------------------------------
+
+NAMES = ("Ham", "Kestrel", "Ali", "Bob", "Cy", "Dee", "Eve", "Fox", "Gus")
+
+
+async def test_getting_busier_goes_to_the_phones_with_it_on_at_every_4_players(rig, push):
+    service, manager, client = rig
+    await phone(client, "defaults")                    # on until a phone turns it off
+    await phone(client, "notbusy", busy=False)
+    await phone(client, "nopush", subscribe=False)
+    service._watch_tick(now=1000)                      # baseline: nobody on
+    now = 1000
+    for count in range(1, 9):                          # they join one by one
+        now += 5
+        manager.put(*NAMES[:count])
+        service._watch_tick(now=now)
+        await settle()
+    # The server had not been empty for 10 minutes: no join notifications.
+    assert push.took() == [
+        ("defaults", "Getting busier: 4 players on", "busy"),
+        ("defaults", "Getting busier: 8 players on", "busy"),
+    ]
+    assert [event["text"] for event in service._events.recent()
+            if event["kind"] == "busy"] == [
+        "Getting busier: 4 players on", "Getting busier: 8 players on"]
+
+    # A map load empties the list for a minute: not a drop, so not a second line.
+    manager.put()
+    for _ in range(12):
+        now += 5
+        service._watch_tick(now=now)
+    manager.put(*NAMES[:8])
+    now += 5
+    service._watch_tick(now=now)
+    await settle()
+    assert push.took() == []
+
+
+async def test_the_getting_busier_step_is_the_servers_setting(rig, push):
+    service, manager, client = rig
+    auth, _device = await phone(client, "pixel")
+    answer = await client.post("/api/push/settings", headers=auth, json={"busy_step": 3})
+    assert (await answer.json())["busy_step"] == 3
+    service._watch_tick(now=1000)
+    now = 1000
+    for count in range(1, 8):
+        now += 5
+        manager.put(*NAMES[:count])
+        service._watch_tick(now=now)
+        await settle()
+    assert push.took() == [
+        ("pixel", "Getting busier: 3 players on", "busy"),
+        ("pixel", "Getting busier: 6 players on", "busy"),
+    ]
 
 
 # --- "game server down" -----------------------------------------------------------------

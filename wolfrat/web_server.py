@@ -479,6 +479,8 @@ class WolfWebServer:
         self._vapid_private = None
         self._vapid = None
         self._notify_first_joins = NOTIFY_FIRST_JOINS
+        # "Getting busier" at every this many players on (4, 8, 12, ...).
+        self._notify_busy_step = web_events.BUSY_STEP
         self._push_ok = None             # web_push could be imported (None = not tried)
         self._push_session = None        # one aiohttp.ClientSession on the web thread's loop
         self._push_session_loop = None
@@ -633,10 +635,16 @@ class WolfWebServer:
         with self._auth_lock:
             return self._notify_first_joins
 
+    @property
+    def notify_busy_step(self):
+        with self._auth_lock:
+            return self._notify_busy_step
+
     def push_config(self):
         """What wolfrat_web.json keeps for notifications."""
         with self._auth_lock:
-            config = {'notify_first_joins': self._notify_first_joins}
+            config = {'notify_first_joins': self._notify_first_joins,
+                      'notify_busy_step': self._notify_busy_step}
             if self._vapid_private:
                 config['web_push_vapid'] = self._vapid_private
         return config
@@ -649,7 +657,9 @@ class WolfWebServer:
         if isinstance(first, bool) or not isinstance(first, int) or not (
                 0 <= first <= NOTIFY_FIRST_JOINS_MAX):
             first = NOTIFY_FIRST_JOINS
+        step = web_events.clean_busy_step(config.get('notify_busy_step'))
         with self._auth_lock:
+            self._notify_busy_step = step
             if isinstance(private, str) and re.fullmatch(r'[A-Za-z0-9_\-]{40,60}', private):
                 if private != self._vapid_private:
                     self._vapid = None
@@ -1481,6 +1491,7 @@ class WolfWebServer:
     def _reset_watch(self):
         """A fresh baseline for the alerts (the web server starts)."""
         self._players_watch = web_events.PlayerWatch()
+        self._busy_watch = web_events.BusyWatch()
         self._link_watch = web_events.LinkWatch()
         self._map_watch = web_events.MapWatch()
         self._vote_watch = web_events.VoteWatch()
@@ -1553,6 +1564,11 @@ class WolfWebServer:
             connected, names, now, self.notify_first_joins
         )
         events.extend(player_events)
+        # Getting busier: counted by the player watch, so a map load (the list
+        # empties for a moment) is not a drop and a climb.
+        events.extend(self._busy_watch.update(
+            connected, self._players_watch.players_on, now, self.notify_busy_step
+        ))
         top = (self.desktop_state or {}).get('top') or {}
         if connected:
             server = top.get('server') or web_state.server_block(self.sm, self._map_titles())
@@ -1766,6 +1782,7 @@ class WolfWebServer:
             'public_key': keys.public_b64,
             'subscribed': self._device_push(request.get(_DEVICE_ID)) is not None,
             'first_joins': self.notify_first_joins,
+            'busy_step': self.notify_busy_step,
         })
 
     async def _handle_push_subscribe(self, request):
@@ -1842,25 +1859,46 @@ class WolfWebServer:
         return web.json_response({'ok': False, 'error': error or 'Not sent'})
 
     async def _handle_push_settings(self, request):
-        """POST /api/push/settings {first_joins: 0-10} - how many joins after an
-        empty spell notify (for every phone; 0 = none)."""
+        """POST /api/push/settings {first_joins: 0-10} and / or {busy_step: 2-50},
+        for every phone: how many joins after an empty spell notify (0 = none),
+        and every how many players on "Getting busier" is said.  A value that
+        is not one of ours changes nothing (400)."""
         try:
             body = await self._json_object(request)
         except BadRequestBody as error:
             return web.json_response({'ok': False, 'error': str(error)}, status=400)
-        first = body.get('first_joins')
-        if isinstance(first, bool) or not isinstance(first, int) or not (
-                0 <= first <= NOTIFY_FIRST_JOINS_MAX):
+        has_first, has_step = 'first_joins' in body, 'busy_step' in body
+        first, step = body.get('first_joins'), body.get('busy_step')
+        # Without busy_step it is the first-joins call, as it always was.
+        if (has_first or not has_step) and (
+                isinstance(first, bool) or not isinstance(first, int) or not (
+                    0 <= first <= NOTIFY_FIRST_JOINS_MAX)):
             return web.json_response({'ok': False, 'error': (
                 f'first_joins must be a whole number from 0 to {NOTIFY_FIRST_JOINS_MAX}')},
                 status=400)
+        if has_step and web_events.clean_busy_step(step, None) is None:
+            return web.json_response({'ok': False, 'error': (
+                f'busy_step must be a whole number from {web_events.BUSY_STEP_MIN} '
+                f'to {web_events.BUSY_STEP_MAX}')}, status=400)
+        reply = {'ok': True}
         with self._auth_lock:
-            changed = first != self._notify_first_joins
-            self._notify_first_joins = first
-        if changed:
+            first_changed = has_first and first != self._notify_first_joins
+            step_changed = has_step and step != self._notify_busy_step
+            if has_first:
+                self._notify_first_joins = first
+            if has_step:
+                self._notify_busy_step = step
+            if has_first or not has_step:
+                reply['first_joins'] = self._notify_first_joins
+            if has_step:
+                reply['busy_step'] = self._notify_busy_step
+        if first_changed:
             wire_log(f"WEB PUSH: notify the first {first} players who join an empty server")
+        if step_changed:
+            wire_log(f"WEB PUSH: say the server is getting busier at every {step} players on")
+        if first_changed or step_changed:
             self._devices_changed()
-        return web.json_response({'ok': True, 'first_joins': first})
+        return web.json_response(reply)
 
     async def _handle_alert_prefs(self, request):
         """GET /api/alerts/prefs - what this phone hears about: for its bell and

@@ -18,6 +18,8 @@ const QUICK_STORE_KEY = 'wolfquick';
 const SEEN_STORE_KEY = 'wolfseen';    // the newest alert id this phone has seen
 const EVENTS_KEEP = 100;
 const FIRST_JOINS_MAX = 5;
+const BUSY_STEP_MIN = 2;              // "Getting busier" at every N players on
+const BUSY_STEP_MAX = 50;
 const PAIR_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const PAIR_LENGTH = 6;
 const DEFAULT_CHAT_MAX = 51;          // stock 59-character line less "[ADMIN] "
@@ -87,18 +89,19 @@ const SUBPAGES = {weather: 'more', sky: 'more', lagcomp: 'more', notify: 'more',
 const EVENT_ICON = {
     join: 'join', leave: 'leave', map: 'map', vote: 'vote',
     kick: 'kick', ban: 'ban', warn: 'alert', server: 'server',
-    zone: 'flag', flag: 'flag',
+    zone: 'flag', flag: 'flag', busy: 'users',
 };
 // Alert kind -> the group its Bell and Phone switches belong to. A kind that
 // is not here belongs to no group and is always listed.
 const EVENT_GROUP = {
     join: 'join', leave: 'leave', map: 'map', vote: 'vote',
     kick: 'admin', ban: 'admin', warn: 'admin', server: 'server',
-    zone: 'objective', flag: 'objective',
+    zone: 'objective', flag: 'objective', busy: 'busy',
 };
 // [group, title, small line]: the rows of "What this phone hears about".
 const ALERT_GROUPS = [
     ['join', 'Players joining', 'Phone: the first on an empty server'],
+    ['busy', 'Getting busier', 'Each time more players are on'],
     ['leave', 'Players leaving', 'Gone for 2 minutes'],
     ['map', 'New map', 'Every map change'],
     ['vote', 'Map votes', 'A vote started or ended'],
@@ -108,8 +111,8 @@ const ALERT_GROUPS = [
 ];
 // What a phone gets until it chooses (the same defaults as WolfRAT's).
 const ALERT_DEFAULTS = {
-    bell: {join: true, leave: false, map: false, vote: false, admin: true, server: true, objective: false},
-    phone: {join: true, leave: false, map: false, vote: false, admin: false, server: true, objective: false},
+    bell: {join: true, leave: false, map: false, vote: false, admin: true, server: true, objective: false, busy: true},
+    phone: {join: true, leave: false, map: false, vote: false, admin: false, server: true, objective: false, busy: true},
 };
 // A sky colour the scene leaves to the map: a neutral grey-blue sky over grey ground.
 const SKY_NEUTRAL = [120, 150, 190];
@@ -3310,6 +3313,17 @@ function firstJoins() {
     return n === null ? null : Math.max(0, Math.round(n));
 }
 
+/** Every how many players on "Getting busier" is said; null on a WolfRAT that has no such alert. */
+function busyStep() {
+    const n = num(pushInfo && pushInfo.busy_step);
+    return n === null ? null : Math.max(BUSY_STEP_MIN, Math.min(BUSY_STEP_MAX, Math.round(n)));
+}
+
+/** "At 4, 8, 12 players on" for a step of 4. */
+function busyStepsText(step) {
+    return `At ${step}, ${step * 2}, ${step * 3} players on`;
+}
+
 function phoneStatus(support) {
     if (!features.push) return ["This WolfRAT can't send notifications to phones.", 'OFF', ''];
     if (support === 'unsupported') {
@@ -3403,9 +3417,10 @@ function alertSwitchHtml(kind, group, isOn, greyed, text, title) {
 function alertRowsHtml(phoneWorks) {
     const offered = alertPrefs && Array.isArray(alertPrefs.groups) ? alertPrefs.groups : null;
     const joins = firstJoins();
+    const step = busyStep();
     return ALERT_GROUPS
         .filter(([group]) => !offered || offered.indexOf(group) >= 0)
-        .map(([group, title, text]) => `<div class="nrow"><div class="main"><b>${esc(title)}</b><small>${esc(text)}</small></div>`
+        .map(([group, title, text]) => `<div class="nrow"><div class="main"><b>${esc(title)}</b><small>${esc(group === 'busy' && step ? busyStepsText(step) : text)}</small></div>`
             + alertSwitchHtml('bell', group, alertPref('bell', group), false, 'Bell', title)
             + alertSwitchHtml('phone', group, phoneWorks && alertPref('phone', group), !phoneWorks,
                 group === 'join' && joins ? `First ${joins}` : 'Phone', title)
@@ -3517,6 +3532,17 @@ function renderNotify() {
     const plus = $('nt-plus');
     if (plus) plus.disabled = count === null || count >= FIRST_JOINS_MAX || stepBusy;
 
+    // The "getting busier" step: only on a WolfRAT that has the alert.
+    const step = busyStep();
+    show('nt-busy-head', !!features.push && step !== null);
+    show('nt-busy-card', !!features.push && step !== null);
+    setText('nt-busy-count', step === null ? DASH : String(step));
+    setText('nt-busy-text', step === null ? '' : `${busyStepsText(step)}, and so on.`);
+    const fewer = $('nt-busy-minus');
+    if (fewer) fewer.disabled = step === null || step <= BUSY_STEP_MIN || stepBusy;
+    const more = $('nt-busy-plus');
+    if (more) more.disabled = step === null || step >= BUSY_STEP_MAX || stepBusy;
+
     const install = installText(support);
     show('nt-install-head', !!install);
     show('nt-install-card', !!install);
@@ -3611,6 +3637,28 @@ async function setFirstJoins(value) {
         stepBusy = false;
         const saved = num(result && result.first_joins);
         if (pushInfo) pushInfo = {...pushInfo, first_joins: isDone(result) ? (saved === null ? n : saved) : before};
+        renderNotify();
+    }
+    return result;
+}
+
+/** "Getting busier" at every N players on (for every phone): 2-50. */
+async function setBusyStep(value) {
+    const before = busyStep();
+    if (before === null || stepBusy) return null;
+    const n = Math.max(BUSY_STEP_MIN, Math.min(BUSY_STEP_MAX, Math.round(Number(value))));
+    if (!Number.isFinite(n) || n === before) return null;
+    stepBusy = true;
+    pushInfo = {...pushInfo, busy_step: n};
+    renderNotify();
+    let result = null;
+    try {
+        result = await submitHttpOperation('/api/push/settings', {busy_step: n},
+            {label: `Getting busier: every ${n} players`});
+    } finally {
+        stepBusy = false;
+        const saved = num(result && result.busy_step);
+        if (pushInfo) pushInfo = {...pushInfo, busy_step: isDone(result) ? (saved === null ? n : saved) : before};
         renderNotify();
     }
     return result;
@@ -4085,6 +4133,8 @@ function bindEvents() {
     on($('nt-off'), 'click', () => turnOffNotifications());
     on($('nt-minus'), 'click', () => setFirstJoins((firstJoins() || 0) - 1));
     on($('nt-plus'), 'click', () => setFirstJoins((firstJoins() || 0) + 1));
+    on($('nt-busy-minus'), 'click', () => setBusyStep((busyStep() || BUSY_STEP_MIN) - 1));
+    on($('nt-busy-plus'), 'click', () => setBusyStep((busyStep() || BUSY_STEP_MIN) + 1));
     on($('nt-install'), 'click', () => installApp());
 
     on($('pair-code'), 'input', onPairInput);
