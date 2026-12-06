@@ -792,7 +792,8 @@ class WeatherTab(QWidget):
             self._script_answer = True if can_flash else controller._addon
             for button in (self.flash_btn, self.far_flash_btn):
                 button.setEnabled(can_flash)
-            text, offer_install = self._lightning_state(can_flash, controller._addon is not None)
+            text, offer_install = self._lightning_state(
+                can_flash, controller._addon is not None, players)
             self.flash_lbl.setText(text)
             self.install_btn.setVisible(offer_install)
             self.dynamic_page.set_lightning_text(text if config.lightning else "")
@@ -956,8 +957,10 @@ class WeatherTab(QWidget):
         path = self.server_exe()
         return os.path.dirname(path) if path else ""
 
-    def _lightning_state(self, can_flash: bool, answered: bool = True) -> tuple[str, bool]:
-        """(what to tell the admin, whether to offer the Install button)."""
+    def _lightning_state(self, can_flash: bool, answered: bool = True,
+                         players: Optional[int] = None) -> tuple[str, bool]:
+        """(what to tell the admin, whether to offer the Install button).
+        ``players``: how many are on the server, None when not known."""
         if can_flash:
             return "Lightning is ready on this map.", False
         folder = self._server_dir()
@@ -966,6 +969,11 @@ class WeatherTab(QWidget):
         if not weather.addon_installed(folder):
             return ("Lightning needs a tiny add-on in your server folder. Press "
                     "'Install lightning add-on' - WolfRAT does it for you."), True
+        if players is not None and players <= 0:
+            # The game does not run its scripts with nobody on: the add-on
+            # cannot answer, and that is not a fault.
+            return ("Lightning add-on is installed. It works once a player is on the server: "
+                    "the game pauses its scripts while the server is empty."), False
         if not self._writable:
             return ("Lightning add-on is installed. WolfRAT checks it the first time you use "
                     "the weather."), False
@@ -973,6 +981,22 @@ class WeatherTab(QWidget):
             return "Lightning add-on is installed - checking that it is running...", False
         return ("Lightning add-on is installed, but this map loaded before it was - it switches "
                 "on at the next map change. Nothing else to do."), False
+
+    def lightning_problem(self) -> str:
+        """Why a strike did not fire, in one short line (a mod's chat reply,
+        the phone, the mod log).  Asked right after ``_flash`` said no."""
+        if self._controller is None:
+            return "No lightning: WolfRAT must run on the server PC."
+        folder = self._server_dir()
+        if not folder or not weather.addon_installed(folder):
+            return "Lightning is not set up on this server."
+        _map_name, players, _settled = self._server_context()
+        if players <= 0:
+            # An empty server does not run its scripts, so the add-on is silent.
+            return "Lightning needs at least one player on the server."
+        # Players on and no answer: WolfRAT has not asked yet (it asks on its
+        # next two polls), or this map loaded before the add-on was installed.
+        return "Lightning is not ready on this map yet: try again in a moment."
 
     def _install_addon(self):
         folder = self._server_dir()
@@ -1155,14 +1179,14 @@ class WeatherTab(QWidget):
             if strike.colour is None:
                 if self._flash(sender, strike.far):
                     return None, False
-                return "Lightning is not set up on this server.", True
+                return self.lightning_problem(), True
             controller = self._ensure(writable=True)
             try:
                 can_flash = controller is not None and controller.lightning_available()
             except weather.WeatherError:
                 can_flash = False
             if not can_flash:
-                return "Lightning is not set up on this server.", True
+                return self.lightning_problem(), True
             problem = self.sky_page.coloured_strike(sender, strike.colour, strike.far)
             return problem, problem is not None
         if request.kind == "quake":

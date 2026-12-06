@@ -128,8 +128,8 @@ def test_no_game_server_on_this_pc(rigs):
     rig = rigs(local_server=False)
     refused(rig, "!storm 10", "No weather: WolfRAT must run on the server PC.")
     refused(rig, "!quake 5", "No weather: WolfRAT must run on the server PC.")
-    refused(rig, "!lightning", "Lightning is not set up on this server.")
-    refused(rig, "!lightning red", "Lightning is not set up on this server.")
+    refused(rig, "!lightning", "No lightning: WolfRAT must run on the server PC.")
+    refused(rig, "!lightning red", "No lightning: WolfRAT must run on the server PC.")
     refused(rig, "!sky toxic", "Sky: WolfRAT is not running on the server PC.")
     rig.start_outcome = weather.ServerNotRunning("No jointops.exe is running on this PC.")
     refused(rig, "!startgame",

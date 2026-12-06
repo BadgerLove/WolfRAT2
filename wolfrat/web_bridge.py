@@ -405,8 +405,7 @@ class PhoneBridge(QObject):
             replies.append(text)
         if lightning:
             if not tab._flash(who, far=lightning == "far"):
-                return _fail("Lightning is not set up on this server (Weather tab: link "
-                             "WolfRAT to the server)", 409, replies=replies)
+                return _fail(tab.lightning_problem(), 409, replies=replies)
             replies.append("Lightning " + ("in the distance." if lightning == "far" else "overhead."))
         return _done(*replies)
 

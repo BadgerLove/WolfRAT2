@@ -106,6 +106,56 @@ def test_without_the_addon_the_tab_says_so_and_mods_are_told(qtbot, tmp_path):
     assert tab.on_mod_command("Dale", "!lightning", []) == "Lightning is not set up on this server."
 
 
+def test_an_empty_server_is_not_a_fault_lightning_needs_a_player(qtbot, tmp_path, monkeypatch):
+    """Dale, 2026-12-06: Strike on the phone with nobody on the server said
+    "not set up".  The add-on was installed; the game runs no scripts while
+    the server is empty, so it cannot answer."""
+    clock = [0.0]
+    monkeypatch.setattr("wolfrat.weather_tab.time.monotonic", lambda: clock[0])
+    info = {"connected": True, "map": "TD-Adale.bms", "players": 0}
+    server = FakeServer(addon=False)                         # the script is not running
+    tab, _, _ = make(qtbot, tmp_path, server, context=lambda: dict(info))
+    assert w.install_addon(tmp_path / "server") == "installed"
+    tab.mods_cb.setChecked(True)
+
+    def polls(count):
+        for _ in range(count):
+            clock[0] += 5
+            server.tick(5)
+            tab._poll()
+
+    needs_a_player = "Lightning needs at least one player on the server."
+    assert tab.on_mod_command("Dale", "!lightning", []) == needs_a_player
+    assert tab.mod_command("Dale", "!lightning", ["red"]) == (needs_a_player, True)
+    assert tab.lightning_problem() == needs_a_player
+    polls(12)
+    assert tab.on_mod_command("Dale", "!lightning", []) == needs_a_player     # asked, no answer
+    assert not tab.flash_btn.isEnabled() and server.flashes == []
+    assert "once a player is on the server" in tab.flash_lbl.text()
+    assert "next map change" not in tab.flash_lbl.text()
+    assert not tab.install_btn.isVisibleTo(tab)
+
+    # Somebody joins: for a moment the script has still not answered.
+    info["players"] = 3
+    assert tab.on_mod_command("Dale", "!lightning", []) == \
+        "Lightning is not ready on this map yet: try again in a moment."
+    server.addon = True                                      # the game runs its scripts again
+    server.poke(w.ADDON_REQUEST, 0)
+    polls(12)
+    assert tab.flash_btn.isEnabled() and "ready" in tab.flash_lbl.text()
+    assert tab.on_mod_command("Dale", "!lightning", []) is None
+    server.run_script()
+    assert server.flashes == ["flash"]
+
+
+def test_no_game_server_on_this_pc_is_said_as_that(qtbot, tmp_path):
+    from tests.test_weather_tab import make as make_plain
+
+    tab, _said, _attaches = make_plain(qtbot, tmp_path, None,
+                                       fail="No jointops.exe is running on this PC.")
+    assert tab.lightning_problem() == "No lightning: WolfRAT must run on the server PC."
+
+
 # ---- the Install button: nobody should have to copy a file by hand ---------
 
 def test_install_writes_a_script_the_2004_compiler_can_read(tmp_path):

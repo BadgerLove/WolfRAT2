@@ -298,7 +298,25 @@ def test_weather_without_the_server_on_this_pc(qtbot, tmp_path):
 def test_lightning_needs_the_server_add_on(qtbot, tmp_path):
     bridge, _tab, _said = _weather(qtbot, tmp_path)
     result = run(bridge, "weather", {"lightning": "near"})
-    assert result["status"] == 409 and "Lightning is not set up" in result["error"]
+    assert result["status"] == 409
+    assert result["error"] == "Lightning is not set up on this server."
+
+
+def test_lightning_on_an_empty_server_says_it_needs_a_player(qtbot, tmp_path):
+    """The add-on is in the server folder; with nobody on, the game runs no
+    scripts.  The phone must not send the admin off to set anything up."""
+    from wolfrat import weather
+
+    bridge, tab, _said = _weather(qtbot, tmp_path)
+    folder = tmp_path / "server"
+    folder.mkdir()
+    tab._server_dir = lambda: str(folder)                 # where the game server's exe is
+    assert weather.install_addon(folder) == "installed"
+    tab._context = lambda: {"connected": True, "map": "TD-Adale.bms", "players": 0}
+    result = run(bridge, "weather", {"lightning": "near"})
+    assert result["ok"] is False and result["status"] == 409
+    assert result["error"] == "Lightning needs at least one player on the server."
+    assert "link" not in result["error"].lower() and "set up" not in result["error"]
 
 
 # --- lag comp --------------------------------------------------------------------
