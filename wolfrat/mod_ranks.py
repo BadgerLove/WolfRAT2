@@ -65,8 +65,9 @@ PERMISSION_GROUPS = (
     )),
     # Also needs its switch on the Mods tab (mod_grant.py): off until the
     # owner turns it on, for every rank, Admin included.
-    ("Moderators", (
-        ("mod", "!mod / !unmod - give a player a rank, or take it away", ("!mod", "!unmod")),
+    ("Making moderators", (
+        ("mod", "!mod / !unmod - this rank may give a player a rank, or take one away",
+         ("!mod", "!unmod")),
     )),
 )
 

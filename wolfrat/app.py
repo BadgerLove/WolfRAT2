@@ -7651,9 +7651,7 @@ class ModsTab(QWidget):
             self.roster.remove_member(match.name)
             self._grant_saved()
             note(f"{who} took {held} away from {match.name} (!unmod)")
-            name = chat_markup.safe_name(match.name)
-            self._send_mod_chat(one_chat_line(f"{name} is no longer {held}.",
-                                              "A moderator was removed."), "Announce !unmod")
+            self._send_mod_chat(mod_grant.gone_line(match.name, held), "Announce !unmod")
             return
 
         request = mod_grant.read_request(words, self.roster.rank_names())
@@ -7696,8 +7694,7 @@ class ModsTab(QWidget):
         note(f"{who} gave {match.name} the rank {rank_name} (!mod)"
              + (f", was {held.name}" if held is not None else ""))
         if not self.grant_panel.perform(match.name, rank_name):
-            self._send_mod_chat(one_chat_line(f"{name} is now {rank_name}.",
-                                              "A moderator was added."), "Announce !mod")
+            self._send_mod_chat(mod_grant.now_line(match.name, rank_name), "Announce !mod")
 
     def _grant_saved(self):
         """The roster changed from the chat: save it and show it on the People page."""

@@ -34,20 +34,36 @@ from dataclasses import dataclass, field
 from typing import Iterable, Optional, Sequence
 
 from wolfrat import chat_markup
-from wolfrat.admin_commands import MAX_CHAT_TOKENS, chat_limit
+from wolfrat.admin_commands import MAX_CHAT_TOKENS, chat_limit, extended_chat
 from wolfrat.mod_ranks import ADMIN, MODERATOR, ModRoster
 
-DEFAULT_LINE = "{player} has been granted {rank} powers!"
-# One is said after the announcement, picked at random.  Film lines, short
-# enough for one chat line on a stock server (59 characters).
+# In colour, every word of it and never white (Dale, 2026-12-06: "these
+# messages need colour ... never white").  Colour codes only show on a server
+# with the long chat patch; on a stock server the plain words are sent, and
+# those fit its 59 characters.
+DEFAULT_LINE = "<cFFFF00>{player} <c00FFFF>has been granted <cFF8000>{rank} <c00FFFF>powers!"
+SHORT_LINE = "<cFFFF00>{player} <c00FFFF>is now <cFF8000>{rank}."
+GONE_LINE = "<cFFFF00>{player} <c00FFFF>is no longer <cFF8000>{rank}."
+# One is said after the announcement, picked at random.  Film lines.
 DEFAULT_SAYINGS = (
-    "Unlimited power!",                                  # Revenge of the Sith
-    "With great power comes great responsibility.",      # Spider-Man
-    "The Force is strong with this one.",                # Star Wars
-    "By the power of Grayskull!",                        # Masters of the Universe
-    "I am the law!",                                     # Judge Dredd
-    "There's a new sheriff in town.",                    # 48 Hrs.
-    "You shall not pass!",                               # The Fellowship of the Ring
+    "<c8080FF>UNLIMITED <cFFFF00>POWER!",                                   # Revenge of the Sith
+    "<cFF3030>With great power <cFFFF00>comes great responsibility.",       # Spider-Man
+    "<c00FF00>The Force is strong <c00FFFF>with this one.",                 # Star Wars
+    "<cFF8000>By the power of <cFFFF00>Grayskull!",                         # Masters of the Universe
+    "<c40C0FF>I am <cFF3030>the law!",                                      # Judge Dredd
+    "<cFFFF00>There's a new sheriff <cFF8000>in town.",                     # 48 Hrs.
+    "<cFF3030>You shall not <cFFFF00>pass!",                                # The Fellowship of the Ring
+    "<c00FFFF>Welcome to the party, <cFF8000>pal!",                         # Die Hard
+    "<c8080FF>I'm the king <cFFFF00>of the world!",                         # Titanic
+    "<c40C0FF>May the Force <cFFFF00>be with you.",                         # Star Wars
+)
+# The first test build's plain ones: a settings file that still holds exactly
+# these was never edited, so it gets the coloured ones.
+PLAIN_LINE = "{player} has been granted {rank} powers!"
+PLAIN_SAYINGS = (
+    "Unlimited power!", "With great power comes great responsibility.",
+    "The Force is strong with this one.", "By the power of Grayskull!", "I am the law!",
+    "There's a new sheriff in town.", "You shall not pass!",
 )
 MAX_SAYINGS = 60
 NEAR_MISS = 0.72          # how alike a typed name must be to count as a near miss
@@ -73,11 +89,15 @@ class GrantConfig:
         line = data.get("line")
         if isinstance(line, str) and line.strip():
             cfg.line = " ".join(line.split())
+            if cfg.line == PLAIN_LINE:
+                cfg.line = DEFAULT_LINE
         sayings = data.get("sayings")
         if isinstance(sayings, list):
             # An empty list is a choice: the announcement with no saying after it.
             cfg.sayings = [" ".join(str(row).split()) for row in sayings
                            if str(row).strip()][:MAX_SAYINGS]
+            if cfg.sayings == list(PLAIN_SAYINGS):
+                cfg.sayings = list(DEFAULT_SAYINGS)
         return cfg
 
     def to_dict(self) -> dict:
@@ -249,21 +269,57 @@ def _above_problem(roster: ModRoster, mine: frozenset, target: str) -> Optional[
 
 # ---------------------------------------------------------------- what to say
 
-def render_line(template: str, player: str, rank: str, limit: Optional[int] = None) -> str:
+def shown(text: str, colour: Optional[bool] = None) -> str:
+    """What goes to the game: as written on a server with the long chat patch
+    (colour codes show there), the plain words on a stock one."""
+    colour = extended_chat() if colour is None else colour
+    return text if colour else chat_markup.visible(text)
+
+
+def _filled(template: str, player: str, rank: str, colour: Optional[bool]) -> str:
+    text = template.replace("{player}", chat_markup.safe_name(player)).replace("{rank}", rank)
+    return " ".join(shown(text, colour).split())
+
+
+def _fits(text: str, limit: int) -> bool:
+    return len(text) <= limit and len(text.split()) <= MAX_CHAT_TOKENS
+
+
+def render_line(template: str, player: str, rank: str, limit: Optional[int] = None,
+                colour: Optional[bool] = None) -> str:
     """The announcement with the name and the rank filled in, fit for one chat
     line.  The name is never cut; a line too long for this name becomes the
     short one."""
     limit = chat_limit() if limit is None else limit
-    player = chat_markup.safe_name(player)
-    text = (template or DEFAULT_LINE).replace("{player}", player).replace("{rank}", rank).strip()
-    if len(text) <= limit and len(text.split()) <= MAX_CHAT_TOKENS:
-        return text
-    short = f"{player} is now {rank}."
-    return short if len(short) <= limit else player[:limit]
+    text = _filled(template or DEFAULT_LINE, player, rank, colour)
+    return text if _fits(text, limit) else now_line(player, rank, limit, colour)
+
+
+def now_line(player: str, rank: str, limit: Optional[int] = None,
+             colour: Optional[bool] = None) -> str:
+    """"Badger is now Moderator": the short line (and the whole of it when the
+    announcement is switched off)."""
+    return _short(SHORT_LINE, player, rank, limit, colour)
+
+
+def gone_line(player: str, rank: str, limit: Optional[int] = None,
+              colour: Optional[bool] = None) -> str:
+    """"Badger is no longer Moderator", after !unmod."""
+    return _short(GONE_LINE, player, rank, limit, colour)
+
+
+def _short(template: str, player: str, rank: str, limit: Optional[int],
+           colour: Optional[bool]) -> str:
+    limit = chat_limit() if limit is None else limit
+    for in_colour in ((colour, False) if colour is not False else (False,)):
+        text = _filled(template, player, rank, in_colour)
+        if _fits(text, limit):
+            return text
+    return chat_markup.safe_name(player)[:limit]
 
 
 def line_problem(template: str, longest_name: int = 16, longest_rank: int = 9,
-                 limit: Optional[int] = None) -> Optional[str]:
+                 limit: Optional[int] = None, colour: Optional[bool] = None) -> Optional[str]:
     """Plain-words warning for the settings box, or None when the line is fine."""
     limit = chat_limit() if limit is None else limit
     template = (template or "").strip()
@@ -274,7 +330,7 @@ def line_problem(template: str, longest_name: int = 16, longest_rank: int = 9,
     bad_tag = chat_markup.tag_problem(template.replace("{player}", "").replace("{rank}", ""))
     if bad_tag:
         return bad_tag
-    worst = len(template.replace("{player}", "x" * longest_name).replace("{rank}", "x" * longest_rank))
+    worst = len(_filled(template, "x" * longest_name, "x" * longest_rank, colour))
     if worst > limit:
         return (f"Too long for one chat line with a {longest_name}-letter name "
                 f"({worst} of {limit}); a short line will be sent instead.")
@@ -283,7 +339,8 @@ def line_problem(template: str, longest_name: int = 16, longest_rank: int = 9,
     return None
 
 
-def saying_problem(text: str, limit: Optional[int] = None) -> Optional[str]:
+def saying_problem(text: str, limit: Optional[int] = None,
+                   colour: Optional[bool] = None) -> Optional[str]:
     limit = chat_limit() if limit is None else limit
     text = (text or "").strip()
     if not text:
@@ -291,6 +348,7 @@ def saying_problem(text: str, limit: Optional[int] = None) -> Optional[str]:
     bad_tag = chat_markup.tag_problem(text)
     if bad_tag:
         return bad_tag
+    text = " ".join(shown(text, colour).split())      # codes count only where they are sent
     if len(text) > limit:
         return f"Too long for one chat line ({len(text)} of {limit}): it will not be said."
     if len(text.split()) > MAX_CHAT_TOKENS:
@@ -299,11 +357,14 @@ def saying_problem(text: str, limit: Optional[int] = None) -> Optional[str]:
 
 
 def pick_saying(sayings: Iterable[str], rng: Optional[random.Random] = None,
-                last: Optional[str] = None, limit: Optional[int] = None) -> Optional[str]:
-    """One saying that fits a chat line, not the one said last time when there
-    is another; None when there is none."""
+                last: Optional[str] = None, limit: Optional[int] = None,
+                colour: Optional[bool] = None) -> Optional[str]:
+    """One saying that fits a chat line, as it is sent (``shown``); not the
+    one said last time when there is another; None when there is none."""
     usable = [" ".join(str(row).split()) for row in sayings]
-    usable = [row for row in usable if row and saying_problem(row, limit) is None]
+    usable = [" ".join(shown(row, colour).split()) for row in usable
+              if row and saying_problem(row, limit, colour) is None]
+    usable = [row for row in usable if row]
     if not usable:
         return None
     choices = [row for row in usable if row != last] or usable
@@ -323,6 +384,7 @@ def choices_line(names: Sequence[str], limit: Optional[int] = None) -> str:
 
 __all__ = [
     "DEFAULT_LINE", "DEFAULT_SAYINGS", "GrantConfig", "MODERATOR", "NameMatch", "Request",
-    "choices_line", "give_problem", "line_problem", "match_name", "pick_saying",
-    "read_rank", "read_request", "render_line", "saying_problem", "take_problem",
+    "choices_line", "give_problem", "gone_line", "line_problem", "match_name", "now_line",
+    "pick_saying", "read_rank", "read_request", "render_line", "saying_problem", "shown",
+    "take_problem",
 ]

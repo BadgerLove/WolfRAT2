@@ -4,6 +4,7 @@ import random
 
 import pytest
 
+from wolfrat import admin_commands, chat_markup
 from wolfrat import mod_grant as g
 from wolfrat.mod_ranks import ADMIN, MODERATOR, ModRoster
 
@@ -160,6 +161,85 @@ def test_every_standard_saying_fits_a_stock_chat_line():
     for saying in g.DEFAULT_SAYINGS:
         assert g.saying_problem(saying, limit=59) is None, saying
     assert g.line_problem(g.DEFAULT_LINE, limit=59) is None
+
+
+# ---- colour (Dale, 2026-12-06: "these messages need colour ... never white") --------------
+
+def never_white(text):
+    """Every word has a colour of its own, none of it white, and nothing goes
+    back to the normal (white) chat colour."""
+    parts = [(colour, chunk) for colour, chunk in chat_markup.segments(text) if chunk.strip()]
+    return (bool(parts) and "<co>" not in text.lower()
+            and all(colour is not None and colour.lower() != "ffffff" for colour, _chunk in parts))
+
+
+def test_the_standard_line_and_sayings_are_in_colour_never_white():
+    assert never_white(g.DEFAULT_LINE) and never_white(g.SHORT_LINE) and never_white(g.GONE_LINE)
+    assert len(g.DEFAULT_SAYINGS) == 10
+    for saying in g.DEFAULT_SAYINGS:
+        assert never_white(saying), saying
+        assert chat_markup.tag_problem(saying) is None, saying
+    assert chat_markup.visible(g.DEFAULT_LINE) == g.PLAIN_LINE
+    assert [chat_markup.visible(row) for row in g.DEFAULT_SAYINGS[:7]] == [
+        "UNLIMITED POWER!", *g.PLAIN_SAYINGS[1:]]
+
+
+def test_with_the_long_chat_patch_they_go_out_in_colour_within_118():
+    line = g.render_line(g.DEFAULT_LINE, "FMJ-BadgerLove", MODERATOR, limit=118, colour=True)
+    assert line == ("<cFFFF00>FMJ-BadgerLove <c00FFFF>has been granted "
+                    "<cFF8000>Moderator <c00FFFF>powers!")
+    assert never_white(line) and len(line) <= 118
+    worst = g.render_line(g.DEFAULT_LINE, "x" * 24, "Super Moderator", limit=118, colour=True)
+    assert never_white(worst) and len(worst) <= 118 and "has been granted" in worst
+    assert g.line_problem(g.DEFAULT_LINE, longest_name=24, longest_rank=15, limit=118,
+                          colour=True) is None
+    for saying in g.DEFAULT_SAYINGS:
+        assert g.saying_problem(saying, limit=118, colour=True) is None, saying
+    rng = random.Random(5)
+    for _ in range(30):
+        picked = g.pick_saying(g.DEFAULT_SAYINGS, rng, limit=118, colour=True)
+        assert picked in g.DEFAULT_SAYINGS and never_white(picked)
+    # The short lines too: a name too long for the full line, the plain result, !unmod.
+    short = g.render_line("<cFFFF00>{player} " + "x" * 110, "Badger", MODERATOR, limit=118, colour=True)
+    assert short == "<cFFFF00>Badger <c00FFFF>is now <cFF8000>Moderator." and never_white(short)
+    assert g.now_line("Badger", MODERATOR, limit=118, colour=True) == short
+    gone = g.gone_line("Badger", MODERATOR, limit=118, colour=True)
+    assert gone == "<cFFFF00>Badger <c00FFFF>is no longer <cFF8000>Moderator." and never_white(gone)
+
+
+def test_a_stock_server_gets_the_plain_words_and_they_fit_59():
+    """Colour codes only show with the long chat patch, and they would count
+    towards the 59 characters: there the words are sent without them."""
+    line = g.render_line(g.DEFAULT_LINE, "FMJ-BadgerLove", MODERATOR, limit=59, colour=False)
+    assert line == "FMJ-BadgerLove has been granted Moderator powers!" and len(line) <= 59
+    assert g.line_problem(g.DEFAULT_LINE, limit=59, colour=False) is None
+    rng = random.Random(5)
+    seen = {g.pick_saying(g.DEFAULT_SAYINGS, rng, limit=59, colour=False) for _ in range(200)}
+    assert seen == {chat_markup.visible(row) for row in g.DEFAULT_SAYINGS}      # every one fits
+    assert all("<" not in row and len(row) <= 59 for row in seen)
+    assert g.now_line("Badger", MODERATOR, limit=59, colour=False) == "Badger is now Moderator."
+    assert g.gone_line("Badger", MODERATOR, limit=59, colour=False) == "Badger is no longer Moderator."
+
+
+def test_colour_follows_the_chat_tabs_long_chat_tick(monkeypatch):
+    monkeypatch.setattr(admin_commands, "_extended_chat", False)
+    assert "<c" not in g.render_line(g.DEFAULT_LINE, "Badger", MODERATOR)
+    assert g.shown("<cFF8000>hi") == "hi"
+    monkeypatch.setattr(admin_commands, "_extended_chat", True)
+    assert g.render_line(g.DEFAULT_LINE, "Badger", MODERATOR).startswith("<cFFFF00>Badger ")
+    assert g.shown("<cFF8000>hi") == "<cFF8000>hi"
+    assert g.now_line("Badger", MODERATOR).startswith("<cFFFF00>")
+
+
+def test_a_settings_file_with_the_first_plain_ones_gets_the_coloured_ones():
+    old = {"enabled": True, "line": g.PLAIN_LINE, "sayings": list(g.PLAIN_SAYINGS)}
+    loaded = g.GrantConfig.from_dict(old)
+    assert loaded.enabled is True
+    assert loaded.line == g.DEFAULT_LINE and loaded.sayings == list(g.DEFAULT_SAYINGS)
+    # Anything the owner wrote himself is kept as it is.
+    own = {"line": "{player} is {rank} now", "sayings": ["Unlimited power!", "My own line"]}
+    kept = g.GrantConfig.from_dict(own)
+    assert kept.line == own["line"] and kept.sayings == own["sayings"]
 
 
 def test_problems_with_a_line_are_said_in_plain_words():

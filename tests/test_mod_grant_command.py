@@ -9,6 +9,7 @@ import json
 import random
 
 from tests.command_rig import rig, rigs  # noqa: F401  (fixtures)
+from wolfrat import admin_commands, chat_markup
 from wolfrat import mod_grant
 from wolfrat.mod_ranks import ADMIN, MODERATOR
 
@@ -34,8 +35,12 @@ def saved(rig):
         return json.load(handle)["mod_ranks"]
 
 
+# The rig is a stock server (no long chat patch): the plain words are sent.
+PLAIN_SAYINGS = [chat_markup.visible(row) for row in mod_grant.DEFAULT_SAYINGS]
+
+
 def said_a_saying(lines):
-    return len(lines) == 2 and lines[1] in mod_grant.DEFAULT_SAYINGS
+    return len(lines) == 2 and lines[1] in PLAIN_SAYINGS
 
 
 # ---- off until the owner switches it on ------------------------------------------------
@@ -169,7 +174,30 @@ def test_the_lightning_comes_before_the_words(rig):
     panel._flash = lambda: order.append("lightning") or True
     panel._announce = lambda text: order.append(text)
     rig.game("Dale", "!mod Griefer")
-    assert order[0] == "lightning" and order[1] == LINE and order[2] in mod_grant.DEFAULT_SAYINGS
+    assert order[0] == "lightning" and order[1] == LINE and order[2] in PLAIN_SAYINGS
+
+
+def test_with_the_long_chat_patch_everything_said_is_in_colour(rig, monkeypatch):
+    """Dale, 2026-12-06: "these messages need colour ... never white"."""
+    monkeypatch.setattr(admin_commands, "_extended_chat", True)       # the Chat tab's tick
+    panel = switch_on(rig)
+
+    def coloured(text):
+        parts = [(colour, chunk) for colour, chunk in chat_markup.segments(text) if chunk.strip()]
+        return parts and "<co>" not in text.lower() and all(
+            colour is not None and colour.lower() != "ffffff" for colour, _chunk in parts)
+
+    rig.game("Dale", "!mod Griefer")
+    assert rig.server.chat[0] == ("<cFFFF00>Griefer <c00FFFF>has been granted "
+                                  "<cFF8000>Moderator <c00FFFF>powers!")
+    assert len(rig.server.chat) == 2 and rig.server.chat[1] in mod_grant.DEFAULT_SAYINGS
+    assert all(coloured(line) and len(line) <= 118 for line in rig.server.chat)
+    rig.game("Dale", "!unmod Griefer")
+    assert rig.server.chat == ["<cFFFF00>Griefer <c00FFFF>is no longer <cFF8000>Moderator."]
+    panel.announce_cb.setChecked(False)
+    rig.game("Dale", "!mod Griefer")
+    assert rig.server.chat == ["<cFFFF00>Griefer <c00FFFF>is now <cFF8000>Moderator."]
+    assert all(coloured(line) for line in rig.server.chat)
 
 
 def test_no_lightning_on_this_map_and_the_words_still_go_out(rigs):
@@ -241,7 +269,8 @@ def test_the_settings_are_kept_in_their_own_file(rig, qtbot):
         kept = json.load(handle)
     assert kept["enabled"] is True and kept["lightning"] is False and kept["announce"] is True
     assert kept["line"] == "{player} is {rank} now" and kept["sayings"] == list(mod_grant.DEFAULT_SAYINGS)
-    assert "On - announced without lightning, then one of 7 sayings." in panel.status_lbl.text()
+    assert "On - announced without lightning, then one of 10 sayings." in panel.status_lbl.text()
+    assert "main switch" in panel.who_lbl.text() and "Ranks page" in panel.who_lbl.text()
     panel.line_edit.setText("A new moderator!")
     assert "No {player}" in panel.line_lbl.text()
 

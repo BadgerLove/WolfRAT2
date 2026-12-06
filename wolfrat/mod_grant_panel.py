@@ -17,6 +17,7 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QGroupBox, QHBoxLayout,
                              QLabel, QLineEdit, QPlainTextEdit, QPushButton, QVBoxLayout)
 
+from wolfrat.colour_codes import show_colour_codes
 from wolfrat.mod_grant import (DEFAULT_LINE, DEFAULT_SAYINGS, MAX_SAYINGS, GrantConfig,
                                line_problem, pick_saying, render_line, saying_problem)
 from wolfrat.mod_ranks import MODERATOR
@@ -34,7 +35,9 @@ class SayingsDialog(QDialog):
         self.resize(640, 420)
         layout = QVBoxLayout(self)
         intro = QLabel("One saying per row. WolfRAT says one, picked at random, right after "
-                       "the announcement. Leave it empty for no saying.")
+                       "the announcement. Leave it empty for no saying. "
+                       "Colours: <cFF8000>text (they show on a server with the long chat patch; "
+                       "a stock server gets the plain words).")
         intro.setTextFormat(Qt.TextFormat.PlainText)
         intro.setWordWrap(True)
         layout.addWidget(intro)
@@ -50,6 +53,10 @@ class SayingsDialog(QDialog):
         defaults = QPushButton("Put the standard sayings back")
         defaults.clicked.connect(lambda: self.edit.setPlainText("\n".join(DEFAULT_SAYINGS)))
         row.addWidget(defaults)
+        colours = QPushButton("Colours...")
+        colours.setToolTip("The colour codes, ready to copy into a saying.")
+        colours.clicked.connect(lambda: show_colour_codes(self))
+        row.addWidget(colours)
         row.addStretch()
         layout.addLayout(row)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
@@ -129,6 +136,13 @@ class ModGrantPanel(QGroupBox):
             "commands they don't have themselves.")
         self.enabled_cb.toggled.connect(self._changed)
         layout.addWidget(self.enabled_cb)
+        # Two tick-boxes had Dale asking why (2026-12-06): say what each is for.
+        self.who_lbl = QLabel("This is the main switch. Which ranks may use them is the tick-box "
+                              "'!mod / !unmod' on the Ranks page above (Admin always can).")
+        self.who_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.who_lbl.setWordWrap(True)
+        self.who_lbl.setStyleSheet("font-size: 9pt; color: #a89830;")
+        layout.addWidget(self.who_lbl)
 
         self.announce_cb = QCheckBox("Announce a new moderator in chat")
         self.announce_cb.setChecked(cfg.announce)
@@ -145,7 +159,8 @@ class ModGrantPanel(QGroupBox):
         row = QHBoxLayout()
         row.addWidget(QLabel("Line"))
         self.line_edit = QLineEdit(cfg.line)
-        self.line_edit.setToolTip("{player} becomes the name, {rank} the rank they were given.")
+        self.line_edit.setToolTip("{player} becomes the name, {rank} the rank they were given. "
+                                  "Colour codes work here (the list is under Edit the sayings).")
         self.line_edit.setPlaceholderText(DEFAULT_LINE)
         self.line_edit.editingFinished.connect(self._changed)
         self.line_edit.textChanged.connect(lambda _text: self._show_line_problem())
