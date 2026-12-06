@@ -42,8 +42,10 @@ from wolfrat import mycmd
 from wolfrat import single_instance
 from wolfrat import window_size
 from wolfrat.weather_tab import WeatherTab, scroll_column
+from wolfrat import mod_grant
 from wolfrat.mod_entrance_panel import ModEntrancePanel
-from wolfrat.mod_ranks import ModRoster
+from wolfrat.mod_grant_panel import ModGrantPanel
+from wolfrat.mod_ranks import MODERATOR, ModRoster
 from wolfrat.mod_ranks_panel import ModRanksPanel
 from wolfrat.private_welcome_panel import PrivateWelcomePanel
 from wolfrat.protocol import (
@@ -7111,7 +7113,7 @@ class ModsTab(QWidget):
             '!warn', '!kick', '!ban', '!unban', '!swap', '!kill', '!next', '!map',
             '!setnext', '!add', '!remove', '!1', '!2', '!3', '!4', '!5',
             '!startvote', '!startgame', '!mixteams', '!balanceteams', '!time',
-            '!gametime', *weather.CHAT_COMMANDS,
+            '!gametime', '!mod', '!unmod', *weather.CHAT_COMMANDS,
         }
 
     @staticmethod
@@ -7342,6 +7344,14 @@ class ModsTab(QWidget):
             log=self._entrance_log,
         )
         left_col.addWidget(self.entrance_panel)
+        # !mod / !unmod: off until the owner switches it on here
+        self.grant_panel = ModGrantPanel(
+            os.path.dirname(self._config_path()),
+            announce=lambda text: self._send_mod_chat(text, "New moderator"),
+            flash=self._grant_flash,
+            log=self._entrance_log,
+        )
+        left_col.addWidget(self.grant_panel)
         # the ranks panel takes whatever height is left over
         self.ranks_panel.setMinimumHeight(400)
         # wide enough that the scroll bar never covers the buttons
@@ -7470,6 +7480,12 @@ class ModsTab(QWidget):
             ("!add <name>", "Add a map to the rotation", False),
             ("!remove <name>", "Remove a map from the rotation", False),
         )),
+        ("Moderators (mods - switch on in the '!mod / !unmod' box on this tab)", (
+            ("!mod <player> [rank]", "Give a player on the server a rank: !mod Badger Moderator. "
+             "Part of the name is enough; no rank typed = Moderator. Nobody can give a rank "
+             "that has commands they don't have themselves", False),
+            ("!unmod <player>", "Take a moderator's rank away", False),
+        )),
         ("Everyone", (
             ("!1  !2  !3", "Vote in the end-of-map vote", False),
             ("!vote <name>", "Start a vote for a map", False),
@@ -7582,6 +7598,114 @@ class ModsTab(QWidget):
         if weather_tab is None:
             return False
         return weather_tab._flash("A moderator's entrance")
+
+    def _grant_flash(self) -> bool:
+        weather_tab = getattr(self.server, '_weather_tab', None)
+        if weather_tab is None:
+            return False
+        return weather_tab._flash("A new moderator")
+
+    def _grant_command(self, cmd, words, sender, refuse):
+        """!mod <player> [rank] and !unmod <player> (the rules: mod_grant.py).
+
+        ``sender``: the lowercase name of the moderator typing, or WEB_ADMIN
+        for the phone page (the owner: no rank limits).  ``refuse(line,
+        context, phone=None)`` says why nothing was done.
+        """
+        now = time.strftime('%H:%M:%S')
+        who = 'Web Admin' if sender == WEB_ADMIN else self.mods.get(sender, sender)
+        giver = None if sender == WEB_ADMIN else sender
+
+        def note(text):
+            wire_log(f"[MODS] {text}")
+            self.mod_log.addItem(f"[{now}] {text}")
+
+        if not self.grant_panel.config.enabled:
+            note(f"{who} tried {cmd} - switched off")
+            refuse(f"{cmd} is switched off in WolfRAT.", f"Refuse {cmd} (off)",
+                   phone=f"{cmd} is switched off: tick 'Allow !mod and !unmod in the game "
+                         "chat' on WolfRAT's Mods tab.")
+            return
+
+        if cmd == '!unmod':
+            typed = ' '.join(words)
+            if not typed:
+                refuse("Usage: !unmod <player>", "Send !unmod usage")
+                return
+            match = mod_grant.match_name(typed, self.mods.values())
+            if match.name is None:
+                if match.choices:
+                    refuse(mod_grant.choices_line(match.choices), "Send !unmod choices")
+                else:
+                    refuse(one_chat_line(f"{typed} is not a moderator.",
+                                         "That player is not a moderator."),
+                           "Send !unmod not found")
+                return
+            problem = mod_grant.take_problem(self.roster, giver, match.name)
+            if problem:
+                note(f"{who} tried to unmod {match.name} - {problem}")
+                refuse(one_chat_line(problem, "That moderator is above your rank."),
+                       "Refuse !unmod")
+                return
+            held = self.roster.rank_of(match.name).name
+            self.roster.remove_member(match.name)
+            self._grant_saved()
+            note(f"{who} took {held} away from {match.name} (!unmod)")
+            name = chat_markup.safe_name(match.name)
+            self._send_mod_chat(one_chat_line(f"{name} is no longer {held}.",
+                                              "A moderator was removed."), "Announce !unmod")
+            return
+
+        request = mod_grant.read_request(words, self.roster.rank_names())
+        if request is None:
+            refuse("Usage: !mod <player> [rank]", "Send !mod usage")
+            return
+        online = [p.get('name', '') for p in self.server.players]
+        match = mod_grant.match_name(request.player, online)
+        if match.name is None and not match.choices and request.rank is not None:
+            # The last word was part of the name after all ("!mod Big Mod").
+            whole = mod_grant.match_name(' '.join(words), online)
+            if whole.name is not None:
+                match, request = whole, mod_grant.Request(' '.join(words), None)
+        if match.name is None:
+            if match.choices:
+                refuse(mod_grant.choices_line(match.choices), "Send !mod choices")
+            else:
+                note(f"{who} tried !mod but nobody on the server fits '{request.player}'")
+                refuse(one_chat_line(f"Player not found: {request.player}", "Player not found."),
+                       "Send !mod not found",
+                       phone=f"Player not found: {request.player} (they must be on the server)")
+            return
+        rank_name = request.rank or MODERATOR
+        problem = mod_grant.give_problem(self.roster, giver, match.name, rank_name)
+        if problem:
+            note(f"{who} tried to give {match.name} {rank_name} - {problem}")
+            refuse(one_chat_line(problem, "You can't give that rank."), "Refuse !mod")
+            return
+        name = chat_markup.safe_name(match.name)
+        held = self.roster.rank_of(match.name)
+        if held is not None and held.name == rank_name:
+            refuse(one_chat_line(f"{name} is already {rank_name}.", "Already that rank."),
+                   "Send !mod already")
+            return
+        if held is None:
+            self.roster.add_member(match.name, rank_name)
+        else:
+            self.roster.set_member_rank(match.name, rank_name)
+        self._grant_saved()
+        note(f"{who} gave {match.name} the rank {rank_name} (!mod)"
+             + (f", was {held.name}" if held is not None else ""))
+        if not self.grant_panel.perform(match.name, rank_name):
+            self._send_mod_chat(one_chat_line(f"{name} is now {rank_name}.",
+                                              "A moderator was added."), "Announce !mod")
+
+    def _grant_saved(self):
+        """The roster changed from the chat: save it and show it on the People page."""
+        self._roster_changed()
+        try:
+            self.ranks_panel.refresh()
+        except Exception as exc:                      # the list on screen is never worth a crash
+            wire_log(f"[MODS] ranks page not refreshed: {exc}")
 
     def update_players(self, players):
         """Update the quick-add player dropdown."""
@@ -8120,6 +8244,10 @@ class ModsTab(QWidget):
 
         # Resolve to the mod's original-case name for display
         display_name = self.mods.get(sender, sender) if sender != 'web_admin' else 'Web Admin'
+
+        if cmd in ('!mod', '!unmod'):
+            self._grant_command(cmd, words, sender, refuse)
+            return
 
         if cmd == '!startvote':
             map_tab = getattr(self.server, '_map_voting_tab', None)

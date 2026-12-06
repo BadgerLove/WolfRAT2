@@ -63,6 +63,11 @@ PERMISSION_GROUPS = (
         ("add", "!add - add a map to the rotation", ("!add",)),
         ("remove", "!remove - remove a map from the rotation", ("!remove",)),
     )),
+    # Also needs its switch on the Mods tab (mod_grant.py): off until the
+    # owner turns it on, for every rank, Admin included.
+    ("Moderators", (
+        ("mod", "!mod / !unmod - give a player a rank, or take it away", ("!mod", "!unmod")),
+    )),
 )
 
 ALL_PERMISSIONS = tuple(

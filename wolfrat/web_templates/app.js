@@ -71,6 +71,8 @@ const COMMANDS = [
     ['!swap', '<player>', 'Move a player to the other team'],
     ['!ban', '<player> [reason]', "Ban on WolfRAT's own list"],
     ['!unban', '<player>', "Take a player off WolfRAT's ban list"],
+    ['!mod', '<player> [rank]', 'Give a player on the server a rank'],
+    ['!unmod', '<player>', "Take a moderator's rank away"],
     ['!stats', '<player>', 'Career line for a player'],
     ['!storm', '[minutes]', 'Storm now'],
     ['!rain', '[minutes]', 'Rain now'],

@@ -85,6 +85,22 @@ def unbanned(rig):
     assert rig.server.chat == ["Griefer unbanned."] and rig.server.calls == []
 
 
+def allow_mod_first(rig):
+    """!mod and !unmod are off until the owner ticks them on the Mods tab."""
+    rig.tab.grant_panel.enabled_cb.setChecked(True)
+    rig.tab.grant_panel.announce_cb.setChecked(False)      # one plain line, no dice
+
+
+def made_a_mod(rig):
+    assert dict(rig.tab.roster.members())["Griefer"] == "Moderator"
+    assert rig.server.chat == ["Griefer is now Moderator."] and rig.server.calls == []
+
+
+def no_longer_a_mod(rig):
+    assert "Ham" not in dict(rig.tab.roster.members())
+    assert rig.server.chat == ["Ham is no longer Moderator."] and rig.server.calls == []
+
+
 def stats_first(rig):
     rig.asked = []
     rig.tab.career_panel = SimpleNamespace(
@@ -147,6 +163,8 @@ PHONE = {
         player_call("punt_player", "Griefer", "bad language"), says("Griefer was kicked by a mod"))),
     "!ban": ("!ban Griefer cheating", banned),
     "!unban": ("!unban Griefer", unbanned, ban_first),
+    "!mod": ("!mod Griefer Moderator", made_a_mod, allow_mod_first),
+    "!unmod": ("!unmod Ham", no_longer_a_mod, allow_mod_first),
     "!swap": ("!swap Griefer", both(
         player_call("swap_and_kill", "Griefer", "Griefer"), says("Griefer was swapped by a mod"))),
     "!kill": ("!kill Griefer", both(
@@ -265,6 +283,7 @@ def test_every_command_in_the_command_reference_runs():
               for word in command.split() if word.startswith("!")}
     assert listed <= known, listed - known
     assert "!unban" in listed and "!time" in listed
+    assert "!mod" in listed and "!unmod" in listed
 
 
 def test_every_command_mycmd_lists_runs():
