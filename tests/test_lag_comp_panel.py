@@ -980,7 +980,8 @@ def test_the_own_extra_column(qtbot, tmp_path, monkeypatch):
     row = next(r for r in range(4) if p.players_table.item(r, 0).text() == "ez")
     tip = p.players_table.item(row, panel_mod.OWN_COLUMN).toolTip()
     assert tip.startswith("ez: learned +50 (-20 on the server's +70).")
-    assert "Since the last move: -40 disagreed with the current answer 0 times" in tip
+    assert "Of the last 0 shots where -40 and the current answer disagreed, -40 hit 0" in tip
+    assert "A move needs 200 or more such shots with 60 % or more." in tip
     # On: a value the helper has not taken on yet says so.
     _mode(p, lc.TUNE_APPLY)
     p._refresh_stats(force=True)
@@ -1126,10 +1127,10 @@ def test_a_move_goes_to_the_console_and_the_event_log_with_its_evidence(
     p, now, calls, logs = _switchable(qtbot, tmp_path, monkeypatch, {"on": True, "reapply": True},
                                       state)
     p.server_tick(_Writes(), writable=True)                             # ez arrives
-    ez.up_losses, ez.down_wins = 132, 18
+    ez.down_wins = 200                    # a move needs 200 recent shots, 60 % of them wins
     p.server_tick(_Writes(), writable=True)
-    line = ("Auto-tune (watch): ez Extra +70 -> +50 - of 18 shots where -40 and the current "
-            "answer disagreed, -40 hit 18")
+    line = ("Auto-tune (watch): ez Extra +70 -> +50 - of the last 200 shots where -40 and the "
+            "current answer disagreed, -40 hit 200")
     assert "Lag compensation: " + line in logs
     assert line in p.event_log_edit.toPlainText()
     rows = [json.loads(x) for x in (tmp_path / "wolfrat_lag_comp_events.jsonl").read_text(
@@ -1137,7 +1138,7 @@ def test_a_move_goes_to_the_console_and_the_event_log_with_its_evidence(
     move = next(r for r in rows if r["kind"] == "player_tune")
     assert (move["message"], move["name"], move["why"], move["from"], move["to"]) == (
         line, "ez", "down", 70, 50)
-    assert (move["shots"], move["wins"], move["ping"], move["pid"]) == (18, 18, 45, 5460)
+    assert (move["shots"], move["wins"], move["ping"], move["pid"]) == (200, 200, 45, 5460)
     assert p._tuner.entry("ez").offset == -20 and ez.want_extra_ms == 50       # written too
     # The history row keeps the tuner's state.
     p._last_record = 0

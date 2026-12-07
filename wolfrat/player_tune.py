@@ -15,15 +15,25 @@ own Extra, learned from their own bullets:
   one-sided CUSUM): a disagreeing shot the other side won adds 0.262, one the
   centre won takes 0.357 off, and a score never goes below 0.  A score that
   reaches 4.7 (lower) or 6.0 (higher: stricter, because more rewind affects
-  the targets) moves the player's Extra 20 ms that way.  At most one move per
-  150 disagreeing shots, and only inside the limits: down to no rewind at all
-  (only the shooter is affected), up at most 40 ms over the server Extra and
-  never past 250 ms of ping + Extra.  Research: a false move about once per
-  3,000 (down) / 10,000 (up) disagreeing shots; a real 65:35 edge is found
-  after about 90 / 115 of them (tmp/autotune-research/REPORT.md).
+  the targets) asks for a move of the player's Extra, 20 ms that way.  The
+  scores alone (research, tmp/autotune-research/REPORT.md): a false alarm
+  about once per 3,000 (down) / 10,000 (up) disagreeing shots, a real 65:35
+  edge seen after about 90 / 115 of them.  On real shots, which come in
+  bursts, that was not safe enough, so:
+- The safety rule (2026-12-07): the player's RECENT shots must say the same.
+  For each player and each direction WolfRAT keeps the last 400 disagreeing
+  shots (a fading window: every shot counts 1, and when a direction holds
+  more than 400 its wins and losses are both scaled back to 400, so old shots
+  fade out).  A move needs 200 or more shots in that window and the other
+  side winning 60 % or more of them.  A score over its line without that is
+  held at the line, not run up.  (Why these numbers: at PT_WINDOW below.)
+- At most one move per 150 disagreeing shots, and only inside the limits:
+  down to no rewind at all (only the shooter is affected), up at most 40 ms
+  over the server Extra and never past 250 ms of ping + Extra.
 - Watch learns and shows it, On also uses it (the helper takes a new value on
   when the player dies, or after 120 s), Off learns nothing.
-- Players are remembered by name across nights (wolfrat_player_tune.json); a
+- Players are remembered by name across nights (wolfrat_player_tune.json),
+  one entry per player whatever colour tags the name carries (player_key); a
   player back after 14+ days away, or whose ping is 50+ ms from the one their
   value was learned at, keeps half of it (to a 20 ms step).  The admin can lock
   a player to the server value, let them learn again, or forget them.
@@ -36,6 +46,8 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
+import shutil
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Optional
@@ -43,7 +55,7 @@ from typing import Callable, Iterable, Optional
 from wolfrat import lag_comp as lc
 
 FILE_NAME = "wolfrat_player_tune.json"
-FILE_VERSION = 2
+FILE_VERSION = 3                      # 3 = the recent-shots window, one entry per player
 
 OFF, WATCH, ON = lc.TUNE_OFF, lc.TUNE_WATCH, lc.TUNE_APPLY
 MODE_WORDS = {OFF: "off", WATCH: "watch", ON: "on"}
@@ -59,7 +71,27 @@ CUSUM_LOSS = -0.357                   # ln(0.35 / 0.5): the centre hit, the othe
 CUSUM_DOWN_H = 4.7                    # move down (-20) at this score
 CUSUM_UP_H = 6.0                      # move up (+20) at this score
 PT_MIN_BETWEEN = 150                  # disagreeing shots (down + up, wins + losses) between moves
-PT_MIN_WIN_PCT = 55                   # candidate must also win >= 55% of disagreements overall
+# The safety rule: besides its score a move needs the player's recent shots of
+# that direction to agree (one fading window per player and per direction).
+PT_WINDOW = 400                       # the last 400 disagreeing shots count; older ones fade out
+PT_MIN_SHOTS = 200                    # a move needs this many shots in the window...
+PT_MIN_WIN_PCT = 60                   # ...and the other side winning this % of them, or more
+# Why these three (2026-12-07).  Until 2.10.39 the rule was "55 % of ALL the
+# disagreeing shots of that direction since the player's last move".  Two
+# defects: those totals never faded, so a regular with thousands of even shots
+# could practically never be moved again, whatever changed for him; and there
+# was no minimum, so right after a move, a clean-up or a first visit one burst
+# passed it (45 of 75 = 60 %).  The evidence (tmp/lagcomp-v9/tune_replay.py
+# and tune_montecarlo.py):
+# - Two weeks of logged tune rows, 38,922 disagreeing shots: with no safety
+#   rule 13 moves, with "55 % of all" 6, and at most one of those kept winning
+#   afterwards (that one was an artefact, fixed since).  This rule made that
+#   one move only.
+# - Made-up players: one with no edge at all is moved in about 6 % of
+#   5,000-shot runs ("55 % of all": 42 %); a regular with 3,000 even shots who
+#   then gets a real 65:35 edge is moved after a median of about 400 shots
+#   ("55 % of all": about 1,600).
+_V2_MIN_WIN_PCT = 55                  # the version 1 -> 2 clean-up's own number (as it ran)
 PT_FADE_DAYS = 14                     # back after this long away: half the learned difference
 PT_FADE_PING_MS = 50                  # the same when the ping moved more than this
 
@@ -106,6 +138,62 @@ def signed(ms: int) -> str:
     return "%+d" % ms
 
 
+# ------------------------------------------------------------ who is who
+_TAG = re.compile(r"<[^<>]{0,10}>")     # a colour tag and the like: "<c33CCFF>", "</>", "<cfa00>"
+
+
+def player_key(name: str) -> str:
+    """One player, one entry, whatever colour tags the name carries: the name
+    without its tag-like pieces, runs of spaces as one space, none at the ends.
+    "<c33CCFF>Vex</>", "<cfa00> Vex" and "Vex" are all "Vex".  A name with
+    nothing else in it stays as it is.
+
+    Only WolfRAT's own book-keeping uses it.  The helper knows a player by the
+    hash of the name as the game holds it (lag_comp.name_hash of the raw name)."""
+    name = str(name)
+    return " ".join(_TAG.sub("", name).split()) or name
+
+
+# ------------------------------------------------------------ the recent shots
+def _faded(wins: float, losses: float) -> tuple:
+    """One direction's window kept at PT_WINDOW shots: with more in it, wins and
+    losses are scaled back by the same factor (the share stays, old shots fade)."""
+    wins, losses = max(0.0, float(wins)), max(0.0, float(losses))
+    total = wins + losses
+    if total > PT_WINDOW:
+        factor = PT_WINDOW / total
+        wins, losses = wins * factor, losses * factor
+    return wins, losses
+
+
+def window_allows(wins: float, losses: float) -> bool:
+    """The safety rule on one direction's window: enough recent shots, and a
+    clear majority of them won by the other side."""
+    shots = wins + losses
+    return shots >= PT_MIN_SHOTS and wins * 100 >= PT_MIN_WIN_PCT * shots
+
+
+def _whole(wins: float, losses: float) -> tuple:
+    """(shots, wins) of a window as whole numbers, for a message."""
+    return int(round(wins + losses)), int(round(wins))
+
+
+def _hit_text(wins: float, losses: float) -> str:
+    """The wins of a window and their share, as "170 (65 %)".  The share is
+    rounded down, so "60 %" is only shown when the 60 % a move needs is there."""
+    shots = wins + losses
+    if shots <= 0:
+        return "0"
+    return f"{int(round(wins))} ({int(wins * 100 / shots + 1e-9)} %)"
+
+
+def _count(value) -> int:
+    """A count out of a saved move record; anything that is not one reads as 0."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return 0
+    return max(0, int(value))
+
+
 def _interleave(kinds: Iterable[tuple]) -> list:
     """The disagreeing shots of one look, in an even mix.  Their real order
     inside a look is not known and a score floored at 0 depends on it, so each
@@ -122,16 +210,21 @@ def _interleave(kinds: Iterable[tuple]) -> list:
 # ------------------------------------------------------------ one player
 @dataclass
 class PlayerEntry:
-    """What WolfRAT knows of one player (by name), kept across nights."""
+    """What WolfRAT knows of one player, kept across nights.  ``name`` is the
+    player's key (player_key: the name without colour tags); messages show it."""
     name: str
     offset: int = 0                 # ms vs the server Extra, a multiple of 20
     down: float = 0.0               # the two scores (CUSUM), never below 0
     up: float = 0.0
     since_move: int = 0             # disagreeing shots (down + up) since the last move
-    down_wins: int = 0              # since the last move: the evidence for a message
+    down_wins: int = 0              # since the last move, never fading: information only
     down_losses: int = 0
     up_wins: int = 0
     up_losses: int = 0
+    window_down_wins: float = 0.0   # the recent shots the safety rule looks at: per
+    window_down_losses: float = 0.0  # direction a fading count, wins + losses <= PT_WINDOW
+    window_up_wins: float = 0.0
+    window_up_losses: float = 0.0
     ping: Optional[int] = None      # the ping the value was learned at (the last move)
     first_seen: float = 0.0
     last_seen: float = 0.0
@@ -140,12 +233,24 @@ class PlayerEntry:
     moves: list = field(default_factory=list)   # the last 10: time, from, to, why, evidence
 
     _INTS = ("offset", "since_move", "down_wins", "down_losses", "up_wins", "up_losses")
-    _FLOATS = ("down", "up", "first_seen", "last_seen", "top_seconds")
+    _WINDOW = ("window_down_wins", "window_down_losses", "window_up_wins", "window_up_losses")
+    _FLOATS = ("down", "up", "first_seen", "last_seen", "top_seconds") + _WINDOW
+
+    def start_again(self) -> None:
+        """Scores, counts and the recent shots back to nothing: after a move, a
+        lock or an unlock the evidence starts from the beginning."""
+        self.down = self.up = 0.0
+        self.since_move = 0
+        self.down_wins = self.down_losses = self.up_wins = self.up_losses = 0
+        self.window_down_wins = self.window_down_losses = 0.0
+        self.window_up_wins = self.window_up_losses = 0.0
 
     def to_json(self) -> dict:
         out = {k: getattr(self, k) for k in self._INTS + self._FLOATS}
         for k in ("down", "up", "top_seconds"):
             out[k] = round(out[k], 4)
+        for k in self._WINDOW:
+            out[k] = round(out[k], 3)
         out.update(ping=self.ping, locked=self.locked, moves=list(self.moves))
         return out
 
@@ -183,6 +288,8 @@ class PlayerEntry:
             raise ValueError(f"{name!r}: moves is not a list")
         e.moves = moves[-MOVES_KEPT:]
         e.down, e.up = max(0.0, e.down), max(0.0, e.up)
+        for k in cls._WINDOW:
+            setattr(e, k, max(0.0, getattr(e, k)))
         return e
 
 
@@ -254,14 +361,15 @@ class PlayerTuner:
         delta = tuple(c - p for c, p in zip(counters, seat.counters))
         centre_before, elapsed = seat.center, now - seat.last_look
         seat.counters, seat.center, seat.last_look = counters, row.center_ms, now
-        entry = self.players.get(row.name)
+        key = player_key(row.name)
+        entry = self.players.get(key)
         if mode == OFF:
             if entry is not None:
                 entry.last_seen = now       # here, not away (the 14-day fade)
                 self._dirty = True
             return []
         if entry is None:
-            entry = self._new_entry(row.name, now)
+            entry = self._new_entry(key, now)
         entry.last_seen = now
         self._dirty = True
         if entry.locked:
@@ -281,21 +389,23 @@ class PlayerTuner:
             return []
         return self._feed(entry, delta, row, g, mode, now)
 
-    def _new_entry(self, name: str, now: float) -> PlayerEntry:
-        entry = PlayerEntry(name, first_seen=now, last_seen=now)
-        self.players[name] = entry
+    def _new_entry(self, key: str, now: float) -> PlayerEntry:
+        """``key`` = player_key(the name): the entries are kept by it."""
+        entry = PlayerEntry(key, first_seen=now, last_seen=now)
+        self.players[key] = entry
         self._dirty = True
         return entry
 
     def _arrive(self, row, g: int, mode: int, now: float) -> list:
-        entry = self.players.get(row.name)
+        key = player_key(row.name)
+        entry = self.players.get(key)
         if mode == OFF:
             if entry is not None:
                 entry.last_seen = now
                 self._dirty = True
             return []
         if entry is None:
-            self._new_entry(row.name, now)
+            self._new_entry(key, now)
             return []
         away = now - entry.last_seen if entry.last_seen else 0.0
         entry.last_seen = now
@@ -326,16 +436,27 @@ class PlayerTuner:
             entry.since_move += 1
             if kind == "dw":
                 entry.down_wins += 1
+                entry.window_down_wins += 1.0
                 entry.down = max(0.0, entry.down + CUSUM_WIN)
             elif kind == "dl":
                 entry.down_losses += 1
+                entry.window_down_losses += 1.0
                 entry.down = max(0.0, entry.down + CUSUM_LOSS)
             elif kind == "uw":
                 entry.up_wins += 1
+                entry.window_up_wins += 1.0
                 entry.up = max(0.0, entry.up + CUSUM_WIN)
             else:
                 entry.up_losses += 1
+                entry.window_up_losses += 1.0
                 entry.up = max(0.0, entry.up + CUSUM_LOSS)
+            # The window of that direction holds PT_WINDOW shots at most: older ones fade.
+            if kind[0] == "d":
+                entry.window_down_wins, entry.window_down_losses = _faded(
+                    entry.window_down_wins, entry.window_down_losses)
+            else:
+                entry.window_up_wins, entry.window_up_losses = _faded(
+                    entry.window_up_wins, entry.window_up_losses)
             move = self._decide(entry, row, g, mode, now)
             if move is not None:
                 return [move]               # the rest of this look was at the old centre
@@ -345,25 +466,31 @@ class PlayerTuner:
         if entry.since_move < PT_MIN_BETWEEN:
             return None                     # a score may stand above its line meanwhile
         # Down first: less rewind only ever affects the shooter.
-        # Require a real cumulative majority (>= PT_MIN_WIN_PCT%) as well as the
-        # CUSUM threshold so one correlated burst at the end of a long losing
-        # run (e.g. 228/475 = 48.0% or 457/919 = 49.7%) can never trigger a move.
+        # The safety rule (window_allows): a score at its line is not enough, the
+        # recent shots of that direction must agree - PT_MIN_SHOTS or more in the
+        # window, PT_MIN_WIN_PCT % or more of them won by the other side.  So one
+        # burst right after a move cannot pass (45 of 75), nor can a burst at the
+        # end of a long even run (228 of 475 = 48.0 %, 457 of 919 = 49.7 %), and a
+        # regular's old shots fade out instead of holding him for good.
         if entry.down >= CUSUM_DOWN_H:
-            shots, wins = entry.down_wins + entry.down_losses, entry.down_wins
-            if can_go_down(entry.offset, g, row.ping) and shots > 0 and wins * 100 >= PT_MIN_WIN_PCT * shots:
+            wins, losses = entry.window_down_wins, entry.window_down_losses
+            if can_go_down(entry.offset, g, row.ping) and window_allows(wins, losses):
+                shots_n, wins_n = _whole(wins, losses)
                 return self._move(entry, row, g, mode, now, entry.offset - PT_STEP_MS, "down",
-                                  f"of {shots} shots where -{PT_SPREAD_MS} and the current "
-                                  f"answer disagreed, -{PT_SPREAD_MS} hit {wins}",
-                                  shots, wins, entry.down)
-            entry.down = CUSUM_DOWN_H       # at the limit or below 55% overall: held, not run up
+                                  f"of the last {shots_n} shots where -{PT_SPREAD_MS} and the "
+                                  f"current answer disagreed, -{PT_SPREAD_MS} hit {wins_n}",
+                                  shots_n, wins_n, entry.down)
+            entry.down = CUSUM_DOWN_H       # at the limit, or the recent shots do not agree:
+                                            # held at the line, not run up
         if entry.up >= CUSUM_UP_H:
-            shots, wins = entry.up_wins + entry.up_losses, entry.up_wins
-            if can_go_up(entry.offset, g, row.ping) and shots > 0 and wins * 100 >= PT_MIN_WIN_PCT * shots:
+            wins, losses = entry.window_up_wins, entry.window_up_losses
+            if can_go_up(entry.offset, g, row.ping) and window_allows(wins, losses):
+                shots_n, wins_n = _whole(wins, losses)
                 return self._move(entry, row, g, mode, now, entry.offset + PT_STEP_MS, "up",
-                                  f"of {shots} shots where +{PT_SPREAD_MS} and the current "
-                                  f"answer disagreed, +{PT_SPREAD_MS} hit {wins}",
-                                  shots, wins, entry.up)
-            entry.up = CUSUM_UP_H           # at the top limit or below 55% overall: held
+                                  f"of the last {shots_n} shots where +{PT_SPREAD_MS} and the "
+                                  f"current answer disagreed, +{PT_SPREAD_MS} hit {wins_n}",
+                                  shots_n, wins_n, entry.up)
+            entry.up = CUSUM_UP_H           # at the top limit, or they do not agree: held
         return None
 
     def _move(self, entry: PlayerEntry, row, g: int, mode: int, now: float, new_offset: int,
@@ -379,9 +506,7 @@ class PlayerTuner:
                 "score": None if score is None else round(score, 3),
                 "evidence": evidence, "message": message}
         entry.offset = new_offset
-        entry.down = entry.up = 0.0          # the old value must win again through the same gate
-        entry.since_move = 0
-        entry.down_wins = entry.down_losses = entry.up_wins = entry.up_losses = 0
+        entry.start_again()                  # the old value must win again through the same gate
         entry.top_seconds = 0.0
         if row.ping > 0:
             entry.ping = row.ping
@@ -400,51 +525,58 @@ class PlayerTuner:
         for row in rows:
             if not row.present or not row.name:
                 continue
-            entry = self.players.get(row.name)
+            entry = self.players.get(player_key(row.name))
             if entry is not None and entry.locked:
                 continue
+            # The hash is of the name as the game holds it, colour tags and all:
+            # that is what the helper compares with.
             out[row.slot] = (lc.name_hash(row.name), g + (entry.offset if entry else 0))
         return out
 
     # ------------------------------------------------------------ the admin
+    # ``name`` is the name as the game shows it (colour tags and all) or the
+    # plain one: the entry is found by player_key either way, and the answer
+    # names the player without the tags.
     def lock(self, name: str, now: Optional[float] = None) -> str:
         """The server value for this player, and no learning, until 'learn'."""
         now = time.time() if now is None else now
-        entry = self.players.get(name) or self._new_entry(name, now)
+        key = player_key(name)
+        entry = self.players.get(key) or self._new_entry(key, now)
         entry.locked = True
-        entry.down = entry.up = 0.0
-        entry.since_move = entry.down_wins = entry.down_losses = entry.up_wins = entry.up_losses = 0
+        entry.start_again()
         self._dirty = True
         kept = f" (learned {signed(entry.offset)} ms is kept)" if entry.offset else ""
-        return f"Auto-tune: {name} uses the server value now, set by the admin{kept}"
+        return f"Auto-tune: {key} uses the server value now, set by the admin{kept}"
 
     def unlock(self, name: str) -> str:
-        entry = self.players.get(name)
+        key = player_key(name)
+        entry = self.players.get(key)
         if entry is None or not entry.locked:
-            return f"Auto-tune: {name} is learning already"
+            return f"Auto-tune: {key} is learning already"
         entry.locked = False
-        entry.down = entry.up = 0.0
-        entry.since_move = entry.down_wins = entry.down_losses = entry.up_wins = entry.up_losses = 0
+        entry.start_again()
         self._dirty = True
         start = f"from {signed(entry.offset)} ms" if entry.offset else "from the server value"
-        return f"Auto-tune: {name} learns again, {start}, set by the admin"
+        return f"Auto-tune: {key} learns again, {start}, set by the admin"
 
     def forget(self, name: str) -> str:
-        entry = self.players.pop(name, None)
+        key = player_key(name)
+        entry = self.players.pop(key, None)
         self._dirty = True
         if entry is None:
-            return f"Auto-tune: nothing learned for {name}"
+            return f"Auto-tune: nothing learned for {key}"
         what = f"{signed(entry.offset)} ms" if entry.offset else "the server value"
-        return f"Auto-tune: forgot {name}'s learned Extra ({what}), set by the admin"
+        return f"Auto-tune: forgot {key}'s learned Extra ({what}), set by the admin"
 
     # ---------------------------------------------------------- the page
     def entry(self, name: str) -> Optional[PlayerEntry]:
-        return self.players.get(name)
+        """The player's entry, by the name with or without its colour tags."""
+        return self.players.get(player_key(name))
 
     def own_text(self, row, server_extra_ms: int, mode: int) -> str:
         """The players table's "Own Extra" cell: "server", "+50", "+50 (watch)",
         "+50 (waiting)" (On, not taken on yet) or "locked"."""
-        entry = self.players.get(row.name)
+        entry = self.entry(row.name)
         if entry is not None and entry.locked:
             return "locked"
         if mode == OFF:
@@ -460,8 +592,9 @@ class PlayerTuner:
         return text
 
     def taken_on(self, row, server_extra_ms: int) -> bool:
-        """On: the helper uses the value WolfRAT wants for this player now."""
-        entry = self.players.get(row.name)
+        """On: the helper uses the value WolfRAT wants for this player now.
+        (The hash is of the name as the game holds it, as in ``wants``.)"""
+        entry = self.entry(row.name)
         want = int(server_extra_ms) + (entry.offset if entry else 0)
         return bool(row.use_on and row.want_hash == lc.name_hash(row.name)
                     and row.want_extra_ms == want and row.adopted)
@@ -469,13 +602,14 @@ class PlayerTuner:
     def tooltip(self, row, server_extra_ms: int, mode: int) -> str:
         """The evidence behind a player's Own Extra, in plain words."""
         g = int(server_extra_ms)
-        entry = self.players.get(row.name)
+        entry = self.entry(row.name)
+        shown = player_key(row.name)        # without the colour tags, as in the messages
         lines = []
         if entry is None:
-            lines.append(f"{row.name}: nothing learned yet - the server value ({signed(g)}).")
+            lines.append(f"{shown}: nothing learned yet - the server value ({signed(g)}).")
         else:
             value = lc.personal_extra(g + entry.offset, g, row.ping)
-            head = f"{row.name}: learned {signed(g + entry.offset)}"
+            head = f"{shown}: learned {signed(g + entry.offset)}"
             head += " (the server value)." if not entry.offset else \
                 f" ({signed(entry.offset)} on the server's {signed(g)})."
             lines.append(head)
@@ -492,11 +626,14 @@ class PlayerTuner:
                              f"{PT_ADOPT_WAIT_S} s.")
             if entry.ping is not None:
                 lines.append(f"Learned at ping {entry.ping}; ping now {row.ping}.")
+            down = entry.window_down_wins, entry.window_down_losses
+            up = entry.window_up_wins, entry.window_up_losses
             lines.append(
-                f"Since the last move: -{PT_SPREAD_MS} disagreed with the current answer "
-                f"{entry.down_wins + entry.down_losses} times (-{PT_SPREAD_MS} hit "
-                f"{entry.down_wins}); +{PT_SPREAD_MS} {entry.up_wins + entry.up_losses} times "
-                f"(+{PT_SPREAD_MS} hit {entry.up_wins}).")
+                f"Of the last {_whole(*down)[0]} shots where -{PT_SPREAD_MS} and the current "
+                f"answer disagreed, -{PT_SPREAD_MS} hit {_hit_text(*down)}; of the last "
+                f"{_whole(*up)[0]} for +{PT_SPREAD_MS}, +{PT_SPREAD_MS} hit {_hit_text(*up)}.")
+            lines.append(f"A move needs {PT_MIN_SHOTS} or more such shots with "
+                         f"{PT_MIN_WIN_PCT} % or more.")
             lines.append(
                 f"Scores: lower {entry.down:.1f} of {CUSUM_DOWN_H}, higher {entry.up:.1f} of "
                 f"{CUSUM_UP_H}; {entry.since_move} of {PT_MIN_BETWEEN} disagreeing shots "
@@ -538,7 +675,7 @@ class PlayerTuner:
             return [f"Auto-tune per player ({word}): needs lag compensation helper version 6 - "
                     f"this server runs an older one, so every player uses the Extra above. "
                     f"Tick the box again to load the new one."]
-        here = set(on_now)
+        here = {player_key(n) for n in on_now}
         differ = sorted(self.differing(), key=lambda x: (x[0] not in here, -abs(x[1]),
                                                          x[0].lower()))
         if not differ:
@@ -593,14 +730,115 @@ class PlayerTuner:
                     if e.offset and not e.locked and e.moves:
                         last = e.moves[-1]
                         sh, wi = last.get("shots", 0), last.get("wins", 0)
-                        if isinstance(sh, int) and isinstance(wi, int) and sh > 0 and wi * 100 < PT_MIN_WIN_PCT * sh:
+                        if isinstance(sh, int) and isinstance(wi, int) and sh > 0 and wi * 100 < _V2_MIN_WIN_PCT * sh:
                             e.offset = 0
                             e.down = e.up = 0.0
                             e.since_move = e.down_wins = e.down_losses = e.up_wins = e.up_losses = 0
                             self._dirty = True
                 self._dirty = True
+            if isinstance(file_ver, int) and file_ver < 3:
+                self._to_version_3()
         except Exception as exc:
             self._broken(exc)
+
+    # ---- a file from before version 3, once
+    def _to_version_3(self, now: Optional[float] = None) -> None:
+        """A file from before version 3 (2.10.39 and older), once, in this order:
+
+        a. the file as it is is copied to ``<file>.v2`` (unless that copy is
+           there already), so the owner can go back;
+        b. entries that are one player (the same player_key: the name with
+           other colour tags) become one entry;
+        c. every entry's recent-shots window starts from its totals since the
+           last move, scaled down to PT_WINDOW shots where there are more;
+        d. a value learned under the old rules on less than the safety rule
+           asks for now goes back to the server value, with a record and a line
+           in the log;
+        e. the file is saved as version 3 at the next save.
+
+        A version 3 file never comes here again.  2.10.39 still reads one (it
+        skips what it does not know), but writes it back as version 2 without
+        the windows; the next start of this build then does this again."""
+        now = time.time() if now is None else now
+        self._keep_copy_of_old_file()
+        self.players = self._one_entry_per_player(self.players)
+        for e in self.players.values():
+            e.window_down_wins, e.window_down_losses = _faded(e.down_wins, e.down_losses)
+            e.window_up_wins, e.window_up_losses = _faded(e.up_wins, e.up_losses)
+        for e in self.players.values():
+            self._back_to_server_value_if_old_rule(e, now)
+        self._dirty = True
+
+    def _keep_copy_of_old_file(self) -> None:
+        """``<file>.v2`` = the file as the older WolfRAT left it.  Never written
+        over: the first copy is the one from before anything was changed.  A
+        copy that cannot be made is said in the log and does not stop anything."""
+        copy = self.path + ".v2"
+        if os.path.exists(copy):
+            return
+        part = copy + ".tmp"
+        try:
+            shutil.copyfile(self.path, part)
+            os.replace(part, copy)
+        except OSError as exc:
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+            self._log(f"Auto-tune per player: could not keep a copy of {FILE_NAME} as it was "
+                      f"before this version ({exc}) - carrying on without one.")
+
+    @staticmethod
+    def _one_entry_per_player(players: dict) -> dict:
+        """Entries with the same player_key made one.  The one seen last is the
+        base (its Extra, ping, moves and scores); locked if any of them was;
+        first seen = the earliest; the counts since the last move added up."""
+        groups: dict = {}
+        for name, entry in players.items():
+            groups.setdefault(player_key(name), []).append(entry)
+        out = {}
+        for key, entries in groups.items():
+            base = max(entries, key=lambda e: e.last_seen)
+            if len(entries) > 1:
+                base.locked = any(e.locked for e in entries)
+                base.first_seen = min((e.first_seen for e in entries if e.first_seen), default=0.0)
+                for k in ("since_move", "down_wins", "down_losses", "up_wins", "up_losses"):
+                    setattr(base, k, sum(getattr(e, k) for e in entries))
+            base.name = key
+            out[key] = base
+        return out
+
+    def _back_to_server_value_if_old_rule(self, entry: PlayerEntry, now: float) -> None:
+        """A learned value whose last move (down or up) had fewer shots behind it
+        than PT_MIN_SHOTS, or a smaller share than PT_MIN_WIN_PCT: back to the
+        server value.  A locked player, a player on the server value and a value
+        with no such move on record are left alone."""
+        if entry.locked or not entry.offset:
+            return
+        last = next((m for m in reversed(entry.moves) if m.get("why") in ("down", "up")), None)
+        if last is None:
+            return
+        shots, wins = _count(last.get("shots")), _count(last.get("wins"))
+        if shots >= PT_MIN_SHOTS and wins * 100 >= PT_MIN_WIN_PCT * shots:
+            return
+        # The server Extra then: every record of a move carries it.
+        g = next((m["server_extra"] for m in reversed(entry.moves)
+                  if isinstance(m.get("server_extra"), int)
+                  and not isinstance(m.get("server_extra"), bool)), lc.DEFAULT_EXTRA_MS)
+        old = entry.offset
+        evidence = (f"learned from {wins} of {shots} shots under the old rule: back to the "
+                    f"server value")
+        entry.offset = 0
+        entry.start_again()
+        entry.top_seconds = 0.0
+        entry.moves = (entry.moves + [{
+            "time": round(now, 1), "name": entry.name, "mode": None, "why": "cleanup_v3",
+            "from": g + old, "to": g, "offset_from": old, "offset_to": 0, "server_extra": g,
+            "ping": entry.ping, "shots": shots, "wins": wins, "score": None,
+            "evidence": evidence}])[-MOVES_KEPT:]
+        self._log(f"Auto-tune per player: {entry.name} back to the server value "
+                  f"(was {signed(g + old)}): it was learned from {wins} of {shots} shots "
+                  f"under the old rule")
 
     def _broken(self, exc: Exception) -> None:
         """Start empty, and keep the file that could not be read as .bad."""
