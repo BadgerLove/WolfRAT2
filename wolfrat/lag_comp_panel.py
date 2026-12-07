@@ -295,6 +295,8 @@ class LagCompPanel(QWidget):
                                      log=lambda text, out=log: out("Lag compensation: " + text))
         if self._tuner.problem:
             self._events.note("Auto-tune per player: " + self._tuner.problem, kind="player_tune")
+        for text in self._tuner.notes:  # what loading an older file changed (once per install)
+            self._events.note(text, kind="player_tune")
         self._tune_pending = False      # the server's per-player values wait for a write
         self._tune_error = ""           # a failed write, logged once
         self._helper_name = lc.loaded_name(self._data_dir)

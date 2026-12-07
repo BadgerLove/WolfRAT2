@@ -322,6 +322,7 @@ class PlayerTuner:
         self._last_save = 0.0
         self._save_error = ""
         self.problem = ""               # said once when the file could not be read
+        self.notes: list = []           # what loading changed (the version 3 step): for the event log
         self.load()
 
     # -------------------------------------------------------------- learning
@@ -785,8 +786,14 @@ class PlayerTuner:
                 os.remove(part)
             except OSError:
                 pass
-            self._log(f"Auto-tune per player: could not keep a copy of {FILE_NAME} as it was "
+            self._say(f"Auto-tune per player: could not keep a copy of {FILE_NAME} as it was "
                       f"before this version ({exc}) - carrying on without one.")
+
+    def _say(self, text: str) -> None:
+        """A line about what loading changed: to WolfRAT's log now, and kept in
+        ``notes`` so the page can put it in the lag comp event log as well."""
+        self.notes.append(text)
+        self._log(text)
 
     @staticmethod
     def _one_entry_per_player(players: dict) -> dict:
@@ -836,7 +843,7 @@ class PlayerTuner:
             "from": g + old, "to": g, "offset_from": old, "offset_to": 0, "server_extra": g,
             "ping": entry.ping, "shots": shots, "wins": wins, "score": None,
             "evidence": evidence}])[-MOVES_KEPT:]
-        self._log(f"Auto-tune per player: {entry.name} back to the server value "
+        self._say(f"Auto-tune per player: {entry.name} back to the server value "
                   f"(was {signed(g + old)}): it was learned from {wins} of {shots} shots "
                   f"under the old rule")
 

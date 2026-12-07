@@ -1689,3 +1689,32 @@ def test_page_with_the_knife_still_fits_1024x768(qtbot, tmp_path, monkeypatch):
         QApplication.processEvents()
     assert settings_box.minimumSizeHint().width() == hidden    # they add no width to it
     tabs.hide()
+
+
+def test_what_loading_an_older_tune_file_changed_is_in_the_event_log(qtbot, tmp_path, monkeypatch):
+    """A value learned under the old rule goes back to the server value when the
+    file is first loaded by this version: the page puts that line in the lag
+    comp event log, where a later review can find it."""
+    import json
+    import time
+    from wolfrat import player_tune as tune
+    old = {"version": 2, "saved": "2026-12-06 00:00:00", "players": {"Burst": {
+        "offset": -20, "last_seen": time.time(), "moves": [
+            {"time": 1.0, "why": "down", "from": 70, "to": 50, "offset_from": 0,
+             "offset_to": -20, "server_extra": 70, "ping": 60, "shots": 75, "wins": 53}]}}}
+    (tmp_path / tune.FILE_NAME).write_text(json.dumps(old), encoding="utf-8")
+    p = _panel(qtbot, tmp_path, monkeypatch, lc.State(lc.STOCK))
+    assert p._tuner.entry("Burst").offset == 0
+    rows = [json.loads(x) for x in (tmp_path / "wolfrat_lag_comp_events.jsonl").read_text(
+        encoding="utf-8").splitlines()]
+    notes = [r for r in rows if r.get("kind") == "player_tune"]
+    assert len(notes) == 1
+    assert "Burst back to the server value (was +50)" in notes[0]["message"]
+    assert "learned from 53 of 75 shots" in notes[0]["message"]
+    # The next start has a version 3 file: nothing more is written.
+    assert p._tuner.save()
+    q = _panel(qtbot, tmp_path, monkeypatch, lc.State(lc.STOCK))
+    assert q._tuner.notes == []
+    rows = [json.loads(x) for x in (tmp_path / "wolfrat_lag_comp_events.jsonl").read_text(
+        encoding="utf-8").splitlines()]
+    assert len([r for r in rows if r.get("kind") == "player_tune"]) == 1

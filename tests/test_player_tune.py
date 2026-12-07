@@ -1234,3 +1234,17 @@ def test_replay_up_moves_stop_at_the_limits(tmp_path, ping, top):
 def test_replay_down_stops_at_no_rewind(tmp_path):
     first, moves, final = _replay(tmp_path, -300, ping=30, shots=6000, edge=0.25, seed=5)
     assert final == -30                                 # rewind 0: plain JO for this shooter
+
+
+def test_what_loading_changed_is_kept_for_the_event_log(tmp_path):
+    """The clean-up lines go to WolfRAT's log and stay in ``notes`` (the page
+    writes them into the lag comp event log); a version 3 file leaves none."""
+    path = tmp_path / pt.FILE_NAME
+    _old_file(path, OLD_PLAYERS)
+    logs = []
+    t = pt.PlayerTuner(path, log=logs.append)
+    assert t.notes == logs and len(t.notes) == 3
+    assert all("back to the server value" in note for note in t.notes)
+    assert t.save(now=T0)
+    again = pt.PlayerTuner(path, log=logs.append)
+    assert again.notes == [] and len(logs) == 3
