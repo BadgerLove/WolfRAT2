@@ -1067,6 +1067,44 @@ def test_the_right_click_menu_locks_learns_and_forgets(qtbot, tmp_path, monkeypa
         ("player_tune", "lock"), ("player_tune", "learn"), ("player_tune", "forget")]
 
 
+def test_a_name_with_colour_tags_is_one_player_on_the_page(qtbot, tmp_path, monkeypatch):
+    """The table shows the name as the game holds it.  What was learned is kept
+    under the name without its colour tags, whichever spelling it was learned
+    under, and the menu finds it from the name in the table."""
+    import json
+    tagged = "<c33CCFF>Vex</>"
+    state = _v6_state([_tune_row(3, tagged, 45), _tune_row(5, "Newbie", 80)])
+    monkeypatch.setattr(lc, "loaded_name", lambda data_dir: "wolfrat_lagcomp_test.dll")
+    monkeypatch.setattr(lc, "server_state", lambda pid, name=None: state)
+    logs = []
+    p = panel_mod.LagCompPanel(tmp_path / "lc.json", tmp_path / "lc_history.json", tmp_path,
+                               log=logs.append, poll_now=lambda: None)
+    qtbot.addWidget(p)
+    p._pid = 1234
+    p._tuner.players["Vex"] = pt.PlayerEntry("Vex", offset=-20)     # learned as "<cfa00> Vex", say
+    p._refresh_stats(force=True)
+    assert _own(p) == {tagged: "+50 (watch)", "Newbie": "server"}
+    t = p.players_table
+    row = next(r for r in range(t.rowCount()) if t.item(r, 0).text() == tagged)
+    assert t.item(row, panel_mod.OWN_COLUMN).toolTip().startswith(
+        "Vex: learned +50 (-20 on the server's +70).")
+    assert p.autotune_lbl.text() == ("Auto-tune per player (watch): 1 player differs from the "
+                                     "server value: Vex +50.")
+    # The server is given the value under the hash of the name as the game holds it.
+    assert p._tuner.wants(state.stats.player_tune, 70, lc.TUNE_WATCH)[3] == (
+        lc.name_hash(tagged), 50)
+    assert [a.isEnabled() for a in p.player_menu(tagged).actions()] == [True, False, True]
+    p.player_menu(tagged).actions()[0].trigger()
+    assert p._tuner.entry(tagged).locked and _own(p)[tagged] == "locked"
+    saved = json.loads((tmp_path / pt.FILE_NAME).read_text(encoding="utf-8"))
+    assert saved["players"]["Vex"]["locked"] is True and tagged not in saved["players"]
+    assert ("Lag compensation: Auto-tune: Vex uses the server value now, set by the admin "
+            "(learned -20 ms is kept).") in logs
+    p.player_menu(tagged).actions()[2].trigger()
+    assert p._tuner.entry(tagged) is None and _own(p)[tagged] == "server"
+    assert any("forgot Vex's learned Extra (-20 ms)" in line for line in logs)
+
+
 def test_right_click_on_a_row_opens_the_menu_for_that_player(qtbot, tmp_path, monkeypatch):
     p = _panel(qtbot, tmp_path, monkeypatch, _v6_state(_four()))
     p.resize(1004, 700)
