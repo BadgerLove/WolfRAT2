@@ -1561,6 +1561,27 @@ def managed_elsewhere(state: Optional[State], own_pid: Optional[int] = None,
 
 
 # ------------------------------------------------------------- on and off
+def _apply_send_budget_now(proc: ServerProcess, shared: int, s: Settings, enabled: bool) -> None:
+    """The chosen send budget straight into the game (where the helper's block
+    says it is), and into the block's "live" figure.  Only for a version 8
+    block: the caller checks that (an older one ends before these fields).
+    ``s`` = the settings, clamped.  A block that cannot be read raises
+    LagCompError; a write that fails is left for the helper's own tick."""
+    budget = s.send_budget if enabled else SEND_BUDGET_OFF
+    ready, _, _, _, _, _, addr = struct.unpack(
+        "<IiIIII I".replace(" ", ""),
+        proc.read(shared + _OFF["send_budget_ready"], 28))
+    if ready and addr >= 0x400000:
+        # Apply or restore immediately too, so even an empty server
+        # (not ticking yet) reflects the chosen budget right away.
+        want_live = budget if (enabled and not s.observe and budget >= SEND_BUDGET_STOCK) else SEND_BUDGET_STOCK
+        try:
+            proc.write(addr, struct.pack("<i", want_live))
+            proc.write(shared + _OFF["send_budget_live"], struct.pack("<i", want_live))
+        except LagCompError:
+            pass
+
+
 def _write_settings(proc: ServerProcess, shared: int, settings: Settings, enabled: bool) -> None:
     s = settings.clamp()
     proc.write(shared + _OFF["observe"], struct.pack("<iiii", int(s.observe), s.extra_ms,
@@ -1582,18 +1603,7 @@ def _write_settings(proc: ServerProcess, shared: int, settings: Settings, enable
             hit_fix = HIT_FIX_ON if (enabled and not s.observe) else HIT_FIX_OFF
             proc.write(shared + _OFF["send_budget_bytes"], struct.pack("<i", budget))
             proc.write(shared + _OFF["hit_fix_mode"], struct.pack("<i", hit_fix))
-            ready, _, _, _, _, _, addr = struct.unpack(
-                "<IiIIII I".replace(" ", ""),
-                proc.read(shared + _OFF["send_budget_ready"], 28))
-            if ready and addr >= 0x400000:
-                # Apply or restore immediately too, so even an empty server
-                # (not ticking yet) reflects the chosen budget right away.
-                want_live = budget if (enabled and not s.observe and budget >= SEND_BUDGET_STOCK) else SEND_BUDGET_STOCK
-                try:
-                    proc.write(addr, struct.pack("<i", want_live))
-                    proc.write(shared + _OFF["send_budget_live"], struct.pack("<i", want_live))
-                except LagCompError:
-                    pass
+            _apply_send_budget_now(proc, shared, s, enabled)
     except LagCompError:
         pass
     proc.write(shared + _OFF["enabled"], struct.pack("<i", 1 if enabled else 0))
@@ -1653,6 +1663,16 @@ def turn_on(pid: int, memory, data_dir: str, settings: Settings) -> State:
             # Another helper's calls go straight over to this one, and a half
             # done switch is completed: all three calls or none.
             _switch_calls(proc, memory, [(site, wrap) for site, _, wrap in _sites(mine.block)])
+            # The send budget once more, now that the calls are this helper's.
+            # The settings went in before the switch; an older build's helper
+            # that still had the calls then can have put ITS budget back in the
+            # game in those few milliseconds, and this helper only restores
+            # what it applied itself, so it would leave that value there.
+            if mine.block.version >= 8 and mine.block.size >= _V8_SIZE:
+                try:
+                    _apply_send_budget_now(proc, mine.shared, settings.clamp(), True)
+                except LagCompError:
+                    pass
         after = read_state(proc, name)
         if not after.on:
             raise LagCompError("Lag compensation did not stick in the server.")

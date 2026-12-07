@@ -8,6 +8,7 @@ not be treated as loaded (P3).
 Everything here runs against a fake server process: a few bytes of "game
 code" with the three calls, and one block per loaded helper."""
 
+import dataclasses
 import struct
 
 import pytest
@@ -33,7 +34,7 @@ def helper_block(base, version=4, status=1, **fields):
     b = lc._Shared()
     b.magic, b.version, b.status = lc.MAGIC, version, status
     b.size = {1: lc._OFF["targets"], 2: lc._V2_SIZE, 3: lc._V3_SIZE, 4: lc._V4_SIZE,
-              5: lc._V5_SIZE, 6: lc._V6_SIZE, 7: lc._V7_SIZE}[version]
+              5: lc._V5_SIZE, 6: lc._V6_SIZE, 7: lc._V7_SIZE, 8: lc._V8_SIZE}[version]
     (b.bone_call, b.bone_func), (b.leg_call, b.leg_func), (b.tick_call, b.tick_func) = SITES
     b.bone_wrap, b.leg_wrap, b.tick_wrap = wraps(base)
     b.extra_ms, b.max_ms, b.min_ping_ms = 70, 400, 80
@@ -755,3 +756,143 @@ def test_switching_off_leaves_a_version_7_helper_disabled(server):
     after = lc.turn_off(PID, server)
     assert after.kind == lc.STOCK and server.targets() == STOCK_TARGETS
     assert server.block(MINE).enabled == 0
+
+
+# ------------------------------------------- the send budget (helper version 8)
+# The chosen send budget goes into the helper's block and, straight away, into
+# the game itself (the block says where: send_budget_addr), so an empty server
+# shows it at once.  Switching on writes the settings BEFORE the calls change.
+# When another build's helper still has the calls at that moment it can put ITS
+# value back in the game until they are switched, and this helper only restores
+# what it applied itself - so the game is written once more after the switch
+# (2026-12-07 review, finding 1).
+BUDGET = 0x00C8FC50                              # where this fake game keeps its send budget
+WANTED = lc.Settings(False, 70, 450, 0, send_budget=lc.SEND_BUDGET_HIGH)
+
+
+def _game_budget(server):
+    return struct.unpack("<i", bytes(server.regions[BUDGET]))[0]
+
+
+def _with_budget(server):
+    """The game's own budget (600) in the fake server, and a list of what is
+    written in what order: ("budget", value) for a write into the game there,
+    "calls" for the switch of the three calls."""
+    server.regions[BUDGET] = bytearray(struct.pack("<i", lc.SEND_BUDGET_STOCK))
+    order = []
+    plain_write, plain_code = server.write, server.write_code
+
+    def write(address, data):
+        if address == BUDGET:
+            order.append(("budget", struct.unpack("<i", data)[0]))
+        plain_write(address, data)
+
+    def write_code(writes, restore=None):
+        order.append("calls")
+        plain_code(writes, restore=restore)
+
+    server.write, server.write_code = write, write_code
+    return order
+
+
+def _v8(base, **fields):
+    fields.setdefault("send_budget_ready", 1)
+    fields.setdefault("send_budget_addr", BUDGET)
+    return helper_block(base, version=8, **fields)
+
+
+def test_the_send_budget_is_written_again_after_taking_the_calls_from_another_helper(server):
+    order = _with_budget(server)
+    server.add_helper(OTHER, OTHER_BASE, _v8(OTHER_BASE, enabled=1,
+                                             send_budget_bytes=lc.SEND_BUDGET_STOCK))
+    server.point_calls_at(wraps(OTHER_BASE))
+    server.loadable[MINE] = _v8(MINE_BASE)
+    switch = server.write_code
+
+    def the_other_helper_ticks_then_the_switch(writes, restore=None):
+        # Its calls are still in: one more tick of it puts ITS budget back in the game.
+        server.regions[BUDGET][:] = struct.pack("<i", lc.SEND_BUDGET_STOCK)
+        switch(writes, restore=restore)
+
+    server.write_code = the_other_helper_ticks_then_the_switch
+    after = lc.turn_on(PID, server, "unused", WANTED)
+    assert after.on and server.targets() == wraps(MINE_BASE)
+    # Into the game with the settings, then the calls, then into the game again.
+    assert order == [("budget", 1150), "calls", ("budget", 1150)]
+    assert _game_budget(server) == 1150                       # not the other helper's 600
+    mine = server.block(MINE)
+    assert (mine.send_budget_bytes, mine.send_budget_live, mine.enabled) == (1150, 1150, 1)
+    assert after.stats.send_budget_live == 1150
+
+
+def test_a_helper_that_has_the_calls_already_gets_the_send_budget_once_as_before(server):
+    order = _with_budget(server)
+    server.add_helper(MINE, MINE_BASE, _v8(MINE_BASE, enabled=1))
+    server.point_calls_at(wraps(MINE_BASE))
+    assert lc.turn_on(PID, server, "unused", WANTED).on
+    assert order == [("budget", 1150)] and _game_budget(server) == 1150
+    # New settings for a running helper: once too, and "Normal JO (600 B)" is 600.
+    del order[:]
+    lc.apply_settings(PID, dataclasses.replace(WANTED, send_budget=lc.SEND_BUDGET_STOCK), MINE)
+    assert order == [("budget", 600)] and server.block(MINE).send_budget_live == 600
+
+
+def test_switching_on_from_the_games_own_calls_writes_the_send_budget_on_both_sides(server):
+    """Nobody else to put a value back here: the second write is the same value."""
+    order = _with_budget(server)
+    server.loadable[MINE] = _v8(MINE_BASE)
+    assert lc.turn_on(PID, server, "unused", WANTED).on
+    assert order == [("budget", 1150), "calls", ("budget", 1150)]
+    # A half done switch is finished the same way.
+    del order[:]
+    _half(server, MINE_BASE, {1})
+    assert lc.turn_on(PID, server, "unused", WANTED).on
+    assert order == [("budget", 1150), "calls", ("budget", 1150)]
+
+
+def test_watch_only_and_off_leave_the_game_on_its_own_send_budget_after_a_takeover(server):
+    order = _with_budget(server)
+    server.add_helper(OTHER, OTHER_BASE, _v8(OTHER_BASE, enabled=1))
+    server.point_calls_at(wraps(OTHER_BASE))
+    server.regions[BUDGET][:] = struct.pack("<i", 1150)            # the other helper's value
+    server.loadable[MINE] = _v8(MINE_BASE)
+    watch = dataclasses.replace(WANTED, observe=True)
+    assert lc.turn_on(PID, server, "unused", watch).on
+    assert order == [("budget", 600), "calls", ("budget", 600)] and _game_budget(server) == 600
+    del order[:]
+    assert lc.turn_off(PID, server).kind == lc.STOCK
+    assert order[0] == "calls" and set(order[1:]) == {("budget", 600)}
+    assert _game_budget(server) == 600
+
+
+@pytest.mark.parametrize("fields", [{"send_budget_ready": 0}, {"send_budget_addr": 0},
+                                    {"send_budget_addr": 0x1000}])
+def test_a_helper_that_has_not_found_the_games_send_budget_writes_none(server, fields):
+    order = _with_budget(server)
+    server.regions[0x1000] = bytearray(4)                         # not the game's memory
+    server.loadable[MINE] = _v8(MINE_BASE, **fields)
+    assert lc.turn_on(PID, server, "unused", WANTED).on
+    assert order == ["calls"] and _game_budget(server) == 600
+    assert bytes(server.regions[0x1000]) == b"\0\0\0\0"
+    assert server.block(MINE).send_budget_bytes == 1150            # the helper applies it itself
+
+
+@pytest.mark.parametrize("version", [6, 7])
+def test_an_older_helper_has_no_send_budget_and_nothing_is_read_past_its_end(server, version):
+    order = _with_budget(server)
+    block = helper_block(MINE_BASE, version=version)
+    server.loadable[MINE] = block
+    reads = []
+    plain_read = server.read
+
+    def read(address, size):
+        reads.append((address, size))
+        return plain_read(address, size)
+
+    server.read = read
+    assert lc.turn_on(PID, server, "unused", WANTED).on
+    assert order == ["calls"] and _game_budget(server) == 600
+    start = MINE_BASE + BLOCK_OFFSET
+    past = [(a, n) for a, n in reads if start <= a < start + lc.SHARED_SIZE
+            and a + n > start + block.size and (a, n) != (start, lc.SHARED_SIZE)]
+    assert past == []                                           # only the whole-block read tries
