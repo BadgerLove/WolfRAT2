@@ -79,6 +79,7 @@ from wolfrat.now_playing_tab import NowPlayingTab
 from wolfrat import web_state
 from wolfrat.auto_balance_panel import AutoBalancePanel
 from wolfrat.keep_stats_panel import KeepStatsPanel
+from wolfrat.scoreboard_time_panel import ScoreboardTimePanel
 from wolfrat.career_panel import CareerPanel
 from wolfrat.server_link_panel import ServerLinkPanel
 from wolfrat.server_patches_panel import ServerPatchesPanel
@@ -3937,6 +3938,7 @@ class SettingsTab(QWidget):
         slider_layout.addWidget(self.game_time_remaining_lbl, row, 0, 1, 3)
         slider_group.setLayout(slider_layout)
         left_col.addWidget(slider_group)
+        self.left_col = left_col              # MainWindow adds the End of map scoreboard box here
         left_col.addStretch()
 
         # ============================================================
@@ -11196,7 +11198,7 @@ class MainWindow(QMainWindow):
         self._sync_led_timer = QTimer(self)
         self._sync_led_timer.setSingleShot(True)
         self._sync_led_timer.timeout.connect(self._clear_sync_led)
-        self.setWindowTitle("WolfRAT 2.10.39 memread TEST - Joint Operations Server Admin")
+        self.setWindowTitle("WolfRAT 2.10.39 memread+scoreboard TEST - Joint Operations Server Admin")
 
         # Set Window Icon
         icon_path = os.path.join(os.path.dirname(__file__), 'icon.ico')
@@ -11311,7 +11313,7 @@ class MainWindow(QMainWindow):
         self.signals.connected_signal.connect(self.phone_bridge.schedule_publish)
         self.signals.connected_signal.connect(lambda: sounds.play("connect"))
         self.signals.disconnected_signal.connect(lambda: self.set_connected(False, 'Disconnected'))
-        self.signals.disconnected_signal.connect(lambda: self.setWindowTitle("WolfRAT 2.10.39 memread TEST - Joint Operations Server Admin"))
+        self.signals.disconnected_signal.connect(lambda: self.setWindowTitle("WolfRAT 2.10.39 memread+scoreboard TEST - Joint Operations Server Admin"))
         self.signals.disconnected_signal.connect(self.phone_bridge.schedule_publish)
         self.signals.disconnected_signal.connect(lambda: self.server_tab.handle_disconnect_ui())
         self.signals.disconnected_signal.connect(lambda: self.mods_tab.entrance_panel.on_disconnected())
@@ -11346,9 +11348,9 @@ class MainWindow(QMainWindow):
     def _update_title(self, server_name=""):
         """Update window title with server name when connected."""
         if server_name:
-            self.setWindowTitle(f"WolfRAT 2.10.39 memread TEST \u2014 {server_name}")
+            self.setWindowTitle(f"WolfRAT 2.10.39 memread+scoreboard TEST \u2014 {server_name}")
         else:
-            self.setWindowTitle("WolfRAT 2.10.39 memread TEST - Joint Operations Server Admin")
+            self.setWindowTitle("WolfRAT 2.10.39 memread+scoreboard TEST - Joint Operations Server Admin")
 
     def _build_ui(self):
         central = QWidget()
@@ -11356,7 +11358,7 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(central)
 
         # Header
-        header = QLabel("WolfRAT 2.10.39 - memread TEST")
+        header = QLabel("WolfRAT 2.10.39 - memread+scoreboard TEST")
         header.setStyleSheet("font-size: 22pt; font-weight: bold; color: #e8c840; padding: 12px; letter-spacing: 4px;")
         header.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(header)
@@ -11591,6 +11593,21 @@ class MainWindow(QMainWindow):
         self.players_tab.stats_layout.addWidget(self.keep_stats_panel)
         self.weather_tab.add_server_ticker(self.keep_stats_panel)
 
+        # Shorter end-of-map scoreboard (scoreboard_time.py), Settings tab under Limits & Timers.
+        def _scoreboard_time_log(text):
+            wire_log(f"[SCOREBOARD TIME] {text}")
+            self.server._log(f"End of map scoreboard: {text}")
+
+        self.scoreboard_time_panel = ScoreboardTimePanel(
+            os.path.dirname(str(self.runtime.path("wolfrat_scoreboard_time.json"))),
+            log=_scoreboard_time_log,
+        )
+        # left_col ends with its stretch: go just above it
+        self.settings_tab.left_col.insertWidget(
+            max(0, self.settings_tab.left_col.count() - 1), self.scoreboard_time_panel
+        )
+        self.weather_tab.add_server_ticker(self.scoreboard_time_panel)
+
         # Lifetime stats, XP and ranks (career.py), fed by the same once-a-second read.
         def _career_log(text):
             wire_log(f"[CAREER] {text}")
@@ -11783,7 +11800,7 @@ class MainWindow(QMainWindow):
 
         status_bar.addSpacing(10)
 
-        ver_label = QLabel("v2.10.39 memread TEST · Built by BadgerLove · FMJ Squad")
+        ver_label = QLabel("v2.10.39 memread+scoreboard TEST · Built by BadgerLove · FMJ Squad")
         ver_label.setStyleSheet("font-size: 9pt; color: #444;")
         status_bar.addWidget(ver_label)
 
@@ -12387,7 +12404,7 @@ def main(argv=None, runtime: DesktopRuntime | None = None):
         print(f"WolfRAT startup error: {error}")
         return 2
     runtime = runtime or launch.runtime
-    wire_log("=== WolfRAT 2.10.39 memread TEST STARTED ===")
+    wire_log("=== WolfRAT 2.10.39 memread+scoreboard TEST STARTED ===")
 
     # Catch-all exception handler for debugging
     import traceback
