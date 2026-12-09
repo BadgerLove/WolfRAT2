@@ -165,6 +165,30 @@ class FirstBloodMemory:
             if seen.name.strip() == name:
                 self._seen[slot] = _Seen(seen.name, seen.entity, kills, seen.died_at)
 
+    @property
+    def pid(self):
+        """The server process being read, or None."""
+        return getattr(self._reader, "pid", None)
+
+    def current_kills(self) -> Optional[dict]:
+        """{name: enemy kills (raw[5])} for every player in the server now, read
+        while the round runs; None when the memory can't be read or the round is
+        over (the counters may still be the last map's).  For the first blood
+        check after a WolfRAT restart (first_blood_state.decide)."""
+        mem = self._reader.handle()
+        if mem is None:
+            self.status = self._reader.status
+            return None
+        try:
+            if _u32(mem, ROUND_OVER_FLAG):
+                return None
+            rows = self._read_slots(mem)
+        except Exception as exc:
+            self.status = f"Could not read the server's memory ({exc})."
+            return None
+        return {row.name.strip(): row.kills for slot, row in rows.items()
+                if slot != 0 and row.name.strip()}
+
     def poll(self, skip: Callable[[str], bool] = lambda _name: False) -> Optional[list]:
         """``skip(name)`` True: that player's score just came back (Keep Stats),
         a jump in it is not a kill."""

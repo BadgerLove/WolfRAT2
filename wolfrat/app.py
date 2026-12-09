@@ -23,6 +23,8 @@ from PyQt6.QtGui import QColor, QIcon, QTextCursor
 from wolfrat import vote_rules
 from wolfrat import map_match
 from wolfrat import first_blood_memory
+from wolfrat import first_blood_state
+from wolfrat import memory_feed
 from wolfrat import kill_feed_memory
 from wolfrat import vote_end_guard
 from wolfrat import weather
@@ -5750,6 +5752,16 @@ class SpreeTab(QWidget):
         ]
         self._first_blood_ready = True
         self._first_blood_pending = False
+        # First blood remembers each map across WolfRAT restarts (Dale
+        # 2026-12-09, first_blood_state.py).  After a start, first blood waits
+        # until the running map and its GameTime are known, then the saved
+        # record (or the server's memory) says whether it is still due.
+        self._fb_store = first_blood_state.FirstBloodStore(
+            self.runtime.path(first_blood_state.FILE_NAME))
+        self._fb_restart_pending = True
+        self._fb_restart_since = None
+        self._fb_gametime = (None, None)
+        self._fb_map_changed_at = None
         # A new map: the next player list that shows its scores reset is
         # read against 0 kills, not the last map's totals (2026-11-08: the
         # first kill of a map was swallowed and the second killer got first
@@ -6265,6 +6277,16 @@ class SpreeTab(QWidget):
             self._last_map = current
             self._first_blood_ready = True
             self._first_blood_pending = False
+            if previous is None:
+                # WolfRAT just started (or first connected): is first blood
+                # still due on this map?  Decided once its GameTime is known.
+                self._fb_restart_pending = True
+                self._fb_restart_since = time.monotonic()
+            else:
+                # A real map change re-arms first blood as always; a new record.
+                self._fb_restart_pending = False
+                self._fb_map_changed_at = time.monotonic()
+                self._fb_store.new_map(current, time.time(), self._fb_memory.pid)
             for stat in self._player_stats.values():
                 stat['streak'] = 0
             if not self._feed_live:
@@ -6281,6 +6303,70 @@ class SpreeTab(QWidget):
                 self._start_end_watch(new_map=True)
             self._lead_watch.reset()
             wire_log(f"[SPREE] Map changed to {current} - first blood + streaks reset")
+            if previous is None:
+                self._try_restart_decision()
+
+    # ---- first blood after a WolfRAT restart (first_blood_state.py) -------------
+
+    FIRST_BLOOD_RESTART_WAIT = 20.0   # seconds to wait for GameTime before deciding without it
+    FIRST_BLOOD_START_SETTLE = 15.0   # GameTime right after a map change may still be the old map's
+
+    def on_settings_updated(self, settings):
+        """Every GET GAMESETTINGS: GameTime keeps the record's start estimate
+        current, and lets a pending restart decision go ahead."""
+        try:
+            self._fb_gametime = web_state.parse_gametime((settings or {}).get('gametime'))
+        except Exception:
+            self._fb_gametime = (None, None)
+        if self._fb_restart_pending:
+            self._try_restart_decision()
+            return
+        changed = self._fb_map_changed_at
+        if changed is not None and time.monotonic() - changed < self.FIRST_BLOOD_START_SETTLE:
+            return
+        current = getattr(self, '_last_map', None)
+        if current:
+            left, limit = self._fb_gametime
+            self._fb_store.note_start(
+                current, first_blood_state.start_estimate(left, limit, time.time()))
+
+    def _restart_wait_over(self):
+        since = self._fb_restart_since
+        if since is not None and time.monotonic() - since > self.FIRST_BLOOD_RESTART_WAIT:
+            self._try_restart_decision(force=True)
+
+    def _try_restart_decision(self, force=False):
+        """After a WolfRAT start: is first blood still due on the running map?
+        Needs the map (MISSION LIST) and GameTime (GET GAMESETTINGS); after
+        FIRST_BLOOD_RESTART_WAIT seconds it goes ahead without GameTime."""
+        if not self._fb_restart_pending:
+            return
+        current = getattr(self, '_last_map', None)
+        if not current:
+            return
+        left, limit = self._fb_gametime
+        now = time.time()
+        start = first_blood_state.start_estimate(left, limit, now)
+        kills = self._fb_memory.current_kills()
+        pid = self._fb_memory.pid
+        if start is None and not force and first_blood_state.could_be_same(
+                self._fb_store.record, current, pid):
+            return                     # a record of this map: wait for GameTime to compare
+        decision = first_blood_state.decide(self._fb_store.record, current, start, pid, kills)
+        self._fb_restart_pending = False
+        self._fb_store.adopt(current, start, pid, announced=not decision.due)
+        wire_log(f"[SPREE] first blood after WolfRAT started, on {current}: "
+                 + ("due" if decision.due else "not due") + f" - {decision.reason}")
+        if not decision.due:
+            self._first_blood_ready = False
+            self._stop_memory_watch()
+            return
+        self._first_blood_ready = True
+        if self._first_blood_enabled:
+            # Nobody had a kill when memory was read: count from 0, so a kill in
+            # the next half second is not taken as the starting score.
+            all_zero = kills is not None and not any(kills.values())
+            self._start_memory_watch(new_map=all_zero)
 
     def _toggle_zone_capture(self, state):
         self._zone_capture_enabled = bool(state)
@@ -6493,9 +6579,14 @@ class SpreeTab(QWidget):
         if not self._first_blood_enabled or not self._first_blood_ready:
             self._stop_memory_watch()
             return
+        if self._fb_restart_pending:
+            self._restart_wait_over()
+            return
         if self._first_blood_pending:
             return
         kills = self._fb_memory.poll(skip=self._restoring)
+        if kills is not None:
+            self._fb_store.note_pid(self._fb_memory.pid)
         live = kills is not None
         if live != self._fb_memory_live:
             wire_log("[SPREE] first blood: " + (
@@ -6537,6 +6628,9 @@ class SpreeTab(QWidget):
         one player list either side of the write is ignored (it may be stale)."""
         name = name.strip()
         self._stats_restored_until[name] = time.time() + STATS_RESTORE_SETTLE_SECONDS
+        current = getattr(self, '_last_map', None)
+        if current:
+            self._fb_store.restored(current, name)
         memory = getattr(self, '_fb_memory', None)
         if memory is not None:                    # the memory read counts from the score put back
             memory.restored(name, kills)
@@ -6608,6 +6702,7 @@ class SpreeTab(QWidget):
                 and self._first_blood_ready
                 and not self._first_blood_pending
                 and not getattr(self, '_fb_memory_live', False)
+                and not self._fb_restart_pending
             ):
                 self._announce_first_blood(name)
 
@@ -6802,14 +6897,15 @@ class SpreeTab(QWidget):
         if manual_mode.skip("First blood"):
             # Said by the other WolfRAT: it is no longer to come here.
             self._first_blood_ready = False
+            self._remember_first_blood("")
             return
         fb_msg = self._first_blood_line(name)
         self._first_blood_pending = True
         submit_admin(
             self,
             lambda message=fb_msg: self.server.send_chat(message),
-            lambda _result, message=fb_msg: self._first_blood_sent(
-                message
+            lambda _result, message=fb_msg, who=name: self._first_blood_sent(
+                message, who
             ),
             "Announce first blood",
             lambda _message: self._first_blood_failed(),
@@ -6822,9 +6918,16 @@ class SpreeTab(QWidget):
             line = f"FIRST BLOOD: {name}"
         return line
 
-    def _first_blood_sent(self, message):
+    def _remember_first_blood(self, name):
+        """Saved for this map, so a WolfRAT restart does not say it again."""
+        current = getattr(self, '_last_map', None)
+        if current:
+            self._fb_store.announced(current, name)
+
+    def _first_blood_sent(self, message, name=""):
         self._first_blood_pending = False
         self._first_blood_ready = False
+        self._remember_first_blood(name)
         self.log_text.append(
             f"[{time.strftime('%H:%M:%S')}] FIRST BLOOD: {message}"
         )
@@ -11093,7 +11196,7 @@ class MainWindow(QMainWindow):
         self._sync_led_timer = QTimer(self)
         self._sync_led_timer.setSingleShot(True)
         self._sync_led_timer.timeout.connect(self._clear_sync_led)
-        self.setWindowTitle("WolfRAT 2.10.39 - Joint Operations Server Admin")
+        self.setWindowTitle("WolfRAT 2.10.39 memread TEST - Joint Operations Server Admin")
 
         # Set Window Icon
         icon_path = os.path.join(os.path.dirname(__file__), 'icon.ico')
@@ -11112,6 +11215,9 @@ class MainWindow(QMainWindow):
 
         # Server manager
         self.server = ServerManager()
+        # Chat, joins/leaves and map changes from the server's memory when it
+        # runs on this PC (memory_feed.py); the 5 s poll otherwise.
+        self.memory_feed = memory_feed.MemoryFeed(self.server, log=wire_log)
         self.signals = LogSignals()
         self.missions_store = MissionsStore(self.runtime)
         self.stats_store = StatsStore(self.runtime)
@@ -11205,7 +11311,7 @@ class MainWindow(QMainWindow):
         self.signals.connected_signal.connect(self.phone_bridge.schedule_publish)
         self.signals.connected_signal.connect(lambda: sounds.play("connect"))
         self.signals.disconnected_signal.connect(lambda: self.set_connected(False, 'Disconnected'))
-        self.signals.disconnected_signal.connect(lambda: self.setWindowTitle("WolfRAT 2.10.39 - Joint Operations Server Admin"))
+        self.signals.disconnected_signal.connect(lambda: self.setWindowTitle("WolfRAT 2.10.39 memread TEST - Joint Operations Server Admin"))
         self.signals.disconnected_signal.connect(self.phone_bridge.schedule_publish)
         self.signals.disconnected_signal.connect(lambda: self.server_tab.handle_disconnect_ui())
         self.signals.disconnected_signal.connect(lambda: self.mods_tab.entrance_panel.on_disconnected())
@@ -11240,9 +11346,9 @@ class MainWindow(QMainWindow):
     def _update_title(self, server_name=""):
         """Update window title with server name when connected."""
         if server_name:
-            self.setWindowTitle(f"WolfRAT 2.10.39 \u2014 {server_name}")
+            self.setWindowTitle(f"WolfRAT 2.10.39 memread TEST \u2014 {server_name}")
         else:
-            self.setWindowTitle("WolfRAT 2.10.39 - Joint Operations Server Admin")
+            self.setWindowTitle("WolfRAT 2.10.39 memread TEST - Joint Operations Server Admin")
 
     def _build_ui(self):
         central = QWidget()
@@ -11250,7 +11356,7 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(central)
 
         # Header
-        header = QLabel("WolfRAT 2.10.39")
+        header = QLabel("WolfRAT 2.10.39 - memread TEST")
         header.setStyleSheet("font-size: 22pt; font-weight: bold; color: #e8c840; padding: 12px; letter-spacing: 4px;")
         header.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(header)
@@ -11561,6 +11667,7 @@ class MainWindow(QMainWindow):
         # Connect MapVoting signals
         self.signals.missions_signal.connect(self.map_voting_tab.on_missions_updated)
         self.signals.missions_signal.connect(self.spree_tab.on_missions_updated)
+        self.signals.settings_signal.connect(self.spree_tab.on_settings_updated)
         self.signals.chat_signal.connect(self.map_voting_tab.on_chat)
         self.signals.players_signal.connect(self.bans_tab.on_players)
         self.signals.players_signal.connect(self.now_playing_tab.on_players)
@@ -11676,7 +11783,7 @@ class MainWindow(QMainWindow):
 
         status_bar.addSpacing(10)
 
-        ver_label = QLabel("v2.10.39 · Built by BadgerLove · FMJ Squad")
+        ver_label = QLabel("v2.10.39 memread TEST · Built by BadgerLove · FMJ Squad")
         ver_label.setStyleSheet("font-size: 9pt; color: #444;")
         status_bar.addWidget(ver_label)
 
@@ -11697,6 +11804,7 @@ class MainWindow(QMainWindow):
             return
         self._started = True
         self._web_led_timer.start(100)
+        self.memory_feed.start()
         if self.runtime.web_autostart_enabled:
             self.web_admin_tab.start_configured_server()
         if self.runtime.auto_connect_enabled:
@@ -12095,6 +12203,7 @@ class MainWindow(QMainWindow):
             timer.stop()
 
         cleanups = [
+            ("server memory feed", self.memory_feed.stop),
             ("retail connection", self.server_tab.shutdown),
             ("web server", self.web_server.stop),
             ("stats database", self.stats_store.close),
@@ -12278,7 +12387,7 @@ def main(argv=None, runtime: DesktopRuntime | None = None):
         print(f"WolfRAT startup error: {error}")
         return 2
     runtime = runtime or launch.runtime
-    wire_log("=== WolfRAT 2.10.39 STARTED ===")
+    wire_log("=== WolfRAT 2.10.39 memread TEST STARTED ===")
 
     # Catch-all exception handler for debugging
     import traceback

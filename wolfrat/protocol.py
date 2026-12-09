@@ -270,6 +270,11 @@ class ServerManager:
         # or as a command.
         self._own_chat_lock = threading.Lock()
         self._own_chat: list[tuple[str, float]] = []
+        # Chat read from the server's memory (memory_feed.py, 2026-12-09).
+        # While it is live the poll does not send CHAT GET and a CHAT GET
+        # reply is not used: one source at a time, or lines would double.
+        self._memory_chat_until = 0.0
+        self._memory_chat_applied = 0.0
 
         self._on_players = None
         self._on_chat = None
@@ -2145,32 +2150,19 @@ class ServerManager:
             # The mission list before the player list: a map change has to be
             # seen before that poll's scores are, or the first kill of the new
             # map is read against the old map's totals (first blood, 2026-11-08).
-            futures = (
-                self._execute(
-                    AdminCommands.game_state(),
-                    quiet=True,
-                    expected_session=session,
-                ),
-                self._execute(
-                    AdminCommands.missions(),
-                    quiet=True,
-                    expected_session=session,
-                ),
-                self._execute(
-                    AdminCommands.players(),
-                    quiet=True,
-                    expected_session=session,
-                ),
-                self._execute(
-                    AdminCommands.chat(),
-                    quiet=True,
-                    expected_session=session,
-                ),
-                self._execute(
-                    AdminCommands.game_settings(),
-                    quiet=True,
-                    expected_session=session,
-                ),
+            # CHAT GET only while the chat is not read from the server's
+            # memory (memory_feed.py): never both, or lines would double.
+            specs = [
+                AdminCommands.game_state(),
+                AdminCommands.missions(),
+                AdminCommands.players(),
+            ]
+            if not self.memory_chat_live:
+                specs.append(AdminCommands.chat())
+            specs.append(AdminCommands.game_settings())
+            futures = tuple(
+                self._execute(spec, quiet=True, expected_session=session)
+                for spec in specs
             )
         except ConnectionError:
             # Keep the loop alive. _schedule_poll bails out by itself if the
@@ -2242,7 +2234,8 @@ class ServerManager:
             if self._on_gamestate:
                 self._on_gamestate(self.game_state)
         elif operation is AdminOperation.CHAT_GET:
-            self._apply_chat(tuple(value))
+            if not self.memory_chat_live:
+                self._apply_chat(tuple(value))
         elif operation is AdminOperation.WEAPON_LIST:
             self.weapons = [
                 {
@@ -2345,6 +2338,60 @@ class ServerManager:
                     del self._own_chat[index]
                     return True
         return False
+
+    # ---- the server's memory (memory_feed.py) --------------------------------
+
+    MEMORY_CHAT_GRACE = 2.0         # seconds the memory chat stays live after a good read
+    MEMORY_CHAT_HEARTBEAT = 5.0     # an unchanged chat is still handed on as often as the poll did
+
+    @property
+    def memory_chat_live(self) -> bool:
+        return _time.monotonic() < self._memory_chat_until
+
+    def apply_memory_chat(self, lines: tuple[str, ...]) -> bool:
+        """Chat read from the server's memory, in the CHAT GET reply's exact
+        shape.  Goes through _apply_chat like a CHAT GET reply.  False (and
+        nothing done) while not connected."""
+        lines = tuple(lines)
+        with self._lock:
+            if self._closed or not self.is_connected:
+                self._memory_chat_until = 0.0
+                return False
+            now = _time.monotonic()
+            self._memory_chat_until = now + self.MEMORY_CHAT_GRACE
+            if (lines != self._last_raw_chat_lines
+                    or now - self._memory_chat_applied >= self.MEMORY_CHAT_HEARTBEAT):
+                self._memory_chat_applied = now
+                self._apply_chat(lines)
+            return True
+
+    def memory_chat_lost(self) -> None:
+        """The memory can't be read any more: CHAT GET is back from the next poll."""
+        with self._lock:
+            self._memory_chat_until = 0.0
+
+    def memory_refresh_players(self) -> Optional[Future]:
+        """A slot filled or emptied in memory: the player list now.  The
+        mission list goes first, as in the poll (a map change has to be seen
+        before that map's scores: first blood, 2026-11-08)."""
+        if not self.is_connected:
+            return None
+        try:
+            self.refresh_missions(quiet=True)
+            return self.refresh_players(quiet=True)
+        except ConnectionError:
+            return None
+
+    def memory_refresh_map(self) -> None:
+        """Memory shows another map: the mission list (then state and settings) now."""
+        if not self.is_connected:
+            return
+        try:
+            self.refresh_missions(quiet=True)
+            self.refresh_game_state(quiet=True)
+            self.refresh_settings(quiet=True)
+        except ConnectionError:
+            pass
 
     def _apply_chat(self, lines: tuple[str, ...]) -> None:
         overlap = 0
