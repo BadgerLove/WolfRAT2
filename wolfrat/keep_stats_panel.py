@@ -1,6 +1,7 @@
 """The "Restore disconnected stats" box in the Players tab (was "Player Stats" /
 "Save player stats" until 2.10.19: Dale renamed it so it is not confused with the
-Stats, XP and ranks box beside it).
+Stats, XP and ranks box beside it).  It also holds a second tick box,
+"Keep stats on team change" (Dale 2026-12-10, for tournaments): on by default.
 
 Owns the settings file and the `StatsKeeper`.  It borrows the Weather tab's server
 handle as a server ticker (see ``WeatherTab._server_tickers``); the main window
@@ -29,7 +30,9 @@ class KeepStatsPanel(QGroupBox):
         super().__init__("Restore disconnected stats", parent)
         self._path = os.path.join(folder, SETTINGS_FILE)
         self.keeper = StatsKeeper(log=log, restored=restored)
-        self.keeper.enabled = self._load().get("enabled", True) is not False
+        settings = self._load()
+        self.keeper.enabled = settings.get("enabled", True) is not False
+        self.keeper.keep_on_team_change = settings.get("team_change", True) is not False
         self._log = log
         self._memory = None
         self._reader = None                       # the same handle, writable or not
@@ -50,7 +53,8 @@ class KeepStatsPanel(QGroupBox):
     def _save(self) -> None:
         try:
             with open(self._path, "w") as f:
-                json.dump({"enabled": self.keeper.enabled}, f, indent=2)
+                json.dump({"enabled": self.keeper.enabled,
+                           "team_change": self.keeper.keep_on_team_change}, f, indent=2)
         except OSError:
             pass
 
@@ -65,6 +69,15 @@ class KeepStatsPanel(QGroupBox):
             "the same round. Saved stats end when the round ends.")
         self.save_box.toggled.connect(self._toggled)
         layout.addWidget(self.save_box)
+        self.team_box = QCheckBox("Keep stats on team change")
+        self.team_box.setChecked(self.keeper.keep_on_team_change)
+        self.team_box.setToolTip(
+            "The game wipes a player's kills, deaths and exp points when they change team:\n"
+            "switching sides, auto-balance, Swap or WolfRAT's team balance.\n"
+            "With this ticked they keep them on the new side.\n"
+            "An admin's Zero Score still zeroes them.")
+        self.team_box.toggled.connect(self._team_toggled)
+        layout.addWidget(self.team_box)
         self.status_lbl = QLabel()
         self.status_lbl.setWordWrap(True)
         layout.addWidget(self.status_lbl)
@@ -73,7 +86,12 @@ class KeepStatsPanel(QGroupBox):
     def _toggled(self, checked: bool) -> None:
         self.keeper.enabled = checked
         if not checked:
-            self.keeper.forget()
+            self.keeper.forget_saved()
+        self._save()
+        self.refresh_status()
+
+    def _team_toggled(self, checked: bool) -> None:
+        self.keeper.keep_on_team_change = checked
         self._save()
         self.refresh_status()
 
@@ -82,7 +100,7 @@ class KeepStatsPanel(QGroupBox):
 
     # ---- the Weather tab's server handle --------------------------------------------
     def wants_write(self) -> bool:
-        return self.keeper.enabled
+        return self.keeper.active
 
     def set_watcher(self, watch) -> None:
         """Hand every player's counters on once a second (the Stats, XP and ranks box)."""

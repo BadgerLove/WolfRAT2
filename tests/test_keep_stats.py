@@ -308,6 +308,7 @@ def test_picking_a_team_just_after_the_rejoin_does_not_lose_them(server, keeper,
 
 
 def test_a_team_change_long_after_the_rejoin_is_left_to_the_game(server, keeper, clock):
+    keeper.keep_on_team_change = False            # what it did before Keep stats on team change
     server.join(1, "Later")
     server.play(1, kills=7)
     keeper.tick(server)
@@ -413,6 +414,7 @@ def test_unticking_forgets_and_stops(server, keeper):
     server.leave(1)
     keeper.tick(server)
     keeper.enabled = False
+    keeper.keep_on_team_change = False
     keeper.tick(server)
     assert keeper.saved == {} and keeper.tracking == 0
     server.join(2, "Gone")
@@ -570,11 +572,23 @@ def test_the_box_starts_ticked_and_remembers_being_unticked(panel_class, tmp_pat
     assert panel.save_box.isChecked() and panel.save_box.text() == "Restore disconnected stats"
     assert panel.title() == "Restore disconnected stats"
     assert panel.wants_write()
+    assert panel.team_box.isChecked() and panel.team_box.text() == "Keep stats on team change"
     panel.save_box.setChecked(False)
+    assert panel.wants_write()                    # still needed for team changes
+    panel.team_box.setChecked(False)
     assert not panel.wants_write()
-    assert json.loads((tmp_path / "wolfrat_keep_stats.json").read_text()) == {"enabled": False}
+    assert json.loads((tmp_path / "wolfrat_keep_stats.json").read_text()) == {"enabled": False,
+                                                                               "team_change": False}
     again = panel_class(str(tmp_path))
     assert not again.save_box.isChecked() and not again.keeper.enabled
+    assert not again.team_box.isChecked() and not again.keeper.keep_on_team_change
+
+
+def test_a_settings_file_from_before_gets_team_change_on(panel_class, tmp_path):
+    (tmp_path / "wolfrat_keep_stats.json").write_text('{"enabled": false}')
+    panel = panel_class(str(tmp_path))
+    assert not panel.save_box.isChecked() and panel.team_box.isChecked()
+    assert panel.keeper.keep_on_team_change and panel.wants_write()
 
 
 def test_the_panel_only_writes_on_a_writable_handle(panel_class, tmp_path, server):

@@ -20,10 +20,17 @@ What is written and why (kong.c):
 - Server_CheckPlayerViolations @0x51ABD0 punts over the friendly-kill limit or at
   more than 9 suicides, so stats over either are from a punt: not saved, or the
   player would be punted again straight away.
-- Server_ChangeEntityTeam @0x518D70 zeroes the record.  A rejoining player can pick
-  a team just after the stats go back, so for a while after a restore a wipe that
-  comes with a team change is undone.  A wipe with no team change is an admin's
-  Zero Score and stays.
+- Server_ChangeEntityTeam @0x518D70 (kong.c 268277) zeroes the record
+  (CPlayerStats_ResetAllArrays on slot+72) but not the hill score.  Every way of
+  changing side goes through it: JO's own auto-balance (kong.c 39041 / 39048),
+  WolfRAT's balancing and Swap, a player picking the other team.
+- Keep stats on team change (Dale 2026-12-10, for tournaments): a slot whose team
+  byte changed since the last look and whose counts went down gets the counters
+  it had a second ago put back (the hill score is left alone, the game kept it).
+  A wipe with no team change is an admin's Zero Score and stays.
+- A rejoining player can pick a team just after the stats go back, so for a while
+  after a restore a wipe that comes with a team change is undone even with Keep
+  stats on team change unticked (the guard below).
 
 Addresses and how each was found: WolfRAT vault, Systems/Memory Map.md.
 """
@@ -120,7 +127,8 @@ class StatsKeeper:
         self._clock = clock
         self._log = log
         self._restored = restored
-        self.enabled = True
+        self.enabled = True                      # Restore disconnected stats
+        self.keep_on_team_change = True          # Keep stats on team change
         self.linked = False
         self.watch: Optional[Callable[[list, frozenset], None]] = None   # career.CareerTracker.observe
         self._handle = None
@@ -130,6 +138,10 @@ class StatsKeeper:
         self._rebased: set = set()
 
     # ---- what the panel shows --------------------------------------------------------
+    @property
+    def active(self) -> bool:
+        return self.enabled or self.keep_on_team_change
+
     @property
     def tracking(self) -> int:
         return len(self._tracked)
@@ -141,11 +153,15 @@ class StatsKeeper:
     def forget(self) -> None:
         self._tracked, self._saved, self._guards = {}, {}, {}
 
+    def forget_saved(self) -> None:
+        """Restore disconnected stats unticked: nobody waiting to rejoin is kept."""
+        self._saved, self._guards = {}, {}
+
     # ---- the once-a-second pass ------------------------------------------------------
     def tick(self, mem, reader=None) -> None:
         """``reader`` is a handle that can at least read: all the watcher needs when
         saving is off or the handle isn't writable."""
-        if not self.enabled:
+        if not self.active:
             self.forget()
             self._watch_only(reader if reader is not None else mem)
             return
@@ -216,7 +232,9 @@ class StatsKeeper:
         now = self._clock()
         self._rebased = set()
         by_key = {slot.key: slot for slot in live}
-        if self._everyone_wiped(by_key):
+        switched = {key for key, slot in by_key.items()
+                    if key in self._tracked and self._tracked[key].team != slot.team}
+        if self._everyone_wiped(by_key, switched):
             self._saved.clear()
         for key in list(self._tracked):
             if key not in by_key:
@@ -224,8 +242,10 @@ class StatsKeeper:
                 self._guards.pop(key, None)
         for slot in live:
             try:
+                if slot.key in switched and self.keep_on_team_change:
+                    slot = self._keep_through_team_change(mem, slot, self._tracked[slot.key])
                 slot = self._check_guard(mem, slot, now)
-                saved = self._saved.get(slot.name)
+                saved = self._saved.get(slot.name) if self.enabled else None
                 if saved is not None and slot.state in IN_MATCH:
                     slot = self._put_back(mem, slot, saved)
                     self._rebased.add(slot.key)
@@ -235,14 +255,29 @@ class StatsKeeper:
                     self._restored(slot.name, slot.kills, slot.deaths)
             except Exception as exc:             # try this player again next second
                 self._log(f"could not write {slot.name}'s stats: {exc}")
+                if slot.key in switched:         # keep the copy from before the switch to try again with
+                    continue
             self._tracked[slot.key] = slot
 
-    def _everyone_wiped(self, by_key: dict) -> bool:
-        """A backstop for a new round the latch didn't show: every score still here just went to zero."""
+    def _keep_through_team_change(self, mem, slot: Slot, last: Slot) -> Slot:
+        """The team byte changed since the last look: if the game wiped the counts with
+        it, put back what they had (plus anything scored since the switch)."""
+        if not _wiped(last.counters, slot.counters):
+            return slot
+        slot = self._put_back(mem, slot, Saved(last.counters, 0), hill=False)
+        self._rebased.add(slot.key)
+        self._log(f"{slot.name} changed team: stats kept ({slot.kills} kills, {slot.deaths} deaths)")
+        self._restored(slot.name, slot.kills, slot.deaths)
+        return slot
+
+    def _everyone_wiped(self, by_key: dict, switched: set = frozenset()) -> bool:
+        """A backstop for a new round the latch didn't show: every score still here just went to zero.
+        A player who changed team was wiped by the game for that, not by a new round."""
         wiped = False
         for key, last in self._tracked.items():
             slot = by_key.get(key)
-            if slot is None or key in self._guards or not _has_stats(last.counters, last.hill):
+            if (slot is None or key in self._guards or key in switched
+                    or not _has_stats(last.counters, last.hill)):
                 continue
             if _has_stats(slot.counters, slot.hill):
                 return False
@@ -250,7 +285,7 @@ class StatsKeeper:
         return wiped
 
     def _save(self, last: Slot, limit: int) -> None:
-        if not _has_stats(last.counters, last.hill):
+        if not self.enabled or not _has_stats(last.counters, last.hill):   # Restore disconnected stats unticked
             return
         friendly = last.counters[FRIENDLY_KILLS - 1]
         if (limit >= 0 and friendly > limit) or last.counters[SUICIDES - 1] > SUICIDE_LIMIT:
@@ -273,31 +308,45 @@ class StatsKeeper:
             del self._guards[slot.key]
             return slot
         guard.team = slot.team
-        slot = self._put_back(mem, slot, guard.saved)
+        slot = self._put_back(mem, slot, guard.saved, hill=False)   # a team change leaves the hill score alone
         self._rebased.add(slot.key)
         self._log(f"{slot.name} changed team after rejoining: stats back again ({slot.kills} kills, {slot.deaths} deaths)")
         self._restored(slot.name, slot.kills, slot.deaths)
         return slot
 
     @staticmethod
-    def _put_back(mem, slot: Slot, saved: Saved) -> Slot:
+    def _put_back(mem, slot: Slot, saved: Saved, hill: bool = True) -> Slot:
         counters = tuple(now if i == NOT_A_COUNT - 1 else now + kept
                          for i, (now, kept) in enumerate(zip(slot.counters, saved.counters)))
-        hill = slot.hill + saved.hill
         mem.write(slot.address + COUNTERS_OFFSET, struct.pack(f"<{COUNTER_COUNT}i", *counters))
-        mem.write(slot.address + HILL_OFFSET, struct.pack("<i", hill))
-        return replace(slot, counters=counters, hill=hill)
+        if not hill:
+            return replace(slot, counters=counters)
+        total = slot.hill + saved.hill
+        mem.write(slot.address + HILL_OFFSET, struct.pack("<i", total))
+        return replace(slot, counters=counters, hill=total)
+
+
+def _wiped(before: tuple, after: tuple) -> bool:
+    """The record went back to zero between two looks: a count that only goes up went
+    down, or (nothing but points so far) the points went to nothing."""
+    if _tally(after) < _tally(before):
+        return True
+    return _tally(before) == 0 and _has_stats(before, 0) and not _has_stats(after, 0)
 
 
 def status_text(keeper: StatsKeeper) -> str:
-    if not keeper.enabled:
-        return "Off - a player who leaves and rejoins starts from zero."
+    if not keeper.active:
+        return "Off - a player who leaves and rejoins, or changes team, starts from zero."
     if not keeper.linked:
         return "Waiting - needs the server running on this PC."
     saved = keeper.saved
     count = keeper.tracking
-    text = (f"On - a player who disconnects gets this round's stats back when they rejoin. "
-            f"Watching {count} player{'' if count == 1 else 's'}.")
+    parts = []
+    if keeper.enabled:
+        parts.append("a player who disconnects gets this round's stats back when they rejoin")
+    if keeper.keep_on_team_change:
+        parts.append("a player who changes team or is balanced keeps their stats")
+    text = f"On - {'; '.join(parts)}. Watching {count} player{'' if count == 1 else 's'}."
     if saved:
         names = ", ".join(f"{name} ({s.kills}/{s.deaths})" for name, s in sorted(saved.items()))
         text += f" Waiting to rejoin: {names}."
