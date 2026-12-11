@@ -471,6 +471,23 @@ class MatchCollector:
         ratings = self.ratings
         return ratings.text(name) if ratings is not None else None
 
+    def balance_rating(self, name: str) -> Optional[float]:
+        """The player's rating for the team balance (auto_balance.py), None with no ratings."""
+        ratings = self.ratings
+        return ratings.balance(name) if ratings is not None else None
+
+    def round_now(self) -> Optional[tuple]:
+        """(round id, seconds since it started) for the round being kept now, or None (between
+        rounds, not collecting).  Read from the window's thread: one look at the tracker."""
+        tracker = self._tracker
+        current = tracker.round if tracker is not None else None
+        if current is None:
+            return None
+        try:
+            return current['id'], self._clock() - current['started']
+        except (KeyError, TypeError):
+            return None
+
     def _close(self) -> None:
         tracker = self._tracker
         if tracker is not None and tracker.round is not None and tracker.last_t is not None:

@@ -10,10 +10,42 @@ Joint Ops has its own balance (``AutoBalanceOnRecycle``) but it only runs as a
 new map starts, never mid-round.  The panel offers one or the other.
 
 Every line WolfRAT says fits the 59-character chat limit.
+
+Balance by rating (Dale 2026-12-11: "Sounds like a brilliant plan. Let's build that").
+With ratings to hand (mmr_rating.py, WolfRAT on the server's PC) the balancer also looks at
+how strong each side is.  One number, the *score*:
+
+    score = average rating of Joint Ops - average rating of Rebels
+            + PLAYER_POINTS for each player Joint Ops have more
+
+On our own records (47 team rounds, 2-10 Dec 2026, ratings as they stood before each round;
+WolfRAT vault Systems/Match Records.md, 'Balance study') the side ahead on this score won 6
+of 13 rounds under 15, 13 of 15 from 15 to 30 and all 19 at 30 or more, and one extra player
+counted like about 50 points of average rating.
+
+That study used each round's line-up over the whole round.  The balancer sees the line-up
+of the moment, which is jumpier: tried on the line-ups a minute into those same 47 rounds,
+acting at 30 meant a swap in 32 rounds, and the side ahead went on to win only 22 of them;
+at 50 a swap in 21 rounds, 18 of which that side won; at 60, 14 rounds and 13.  So the
+trigger starts at 50 (the owner can set 15 to 100).  So:
+
+* a head-count balance (the rule above, unchanged) now picks WHO moves so the score ends
+  nearest zero - among the volunteers when there are enough, as before;
+* with the numbers level (or one apart) and the score at ``trigger`` or more, it warns the
+  same way and swaps one player each way, the pair that brings the score nearest zero.  A
+  side one player short therefore gets the stronger players.  Once a round at most;
+* nobody is moved in the first START_HOLD_SECONDS of a round: a player moved while the
+  game counts down spawns at the base they picked, which is now the enemy's (Dale: 30 s is
+  enough; 45 allows for WolfRAT seeing the round start a little late);
+* no rating swap is started with under END_HOLD_MINUTES left.
+
+Without ratings (WolfRAT on another PC, no match records) nothing changes: random picks.
 """
 
 from __future__ import annotations
 
+import itertools
+import math
 import random
 import time
 from dataclasses import dataclass
@@ -36,6 +68,16 @@ COUNTDOWN_SECONDS = 30     # warning -> move, as Dale asked
 COOLDOWN_SECONDS = 120     # after a balance, let the moves settle before looking again
 CHAT_LIMIT = MAX_CHAT_LEN   # 59: JO cuts every line there
 CANCEL_LINE = "Teams are even again - auto-balance cancelled"
+PLAYER_POINTS = 50.0       # one extra player counts like this many points of average rating
+DEFAULT_TRIGGER = 50       # act when the score reaches this (see the docstring: why not 30)
+FAIR_SCORE = 15            # under this a round is a coin toss: never touched
+CANCEL_MARGIN = 10         # during the warning the score must fall this far under the trigger to cancel
+MIN_GAIN = 10              # a swap must bring the score at least this much nearer zero
+MIN_SIDE = 2               # players a side needs before a rating swap
+START_HOLD_SECONDS = 45    # nobody is moved this early in a round (spawn at the wrong base)
+END_HOLD_MINUTES = 5       # no rating swap is started with less than this left
+MAX_SETS = 3000            # more ways to pick the movers than this: pick them one at a time
+SKILL_WARNING = "Auto-balance: teams are uneven on skill"
 TEAM_FAMILIES = (vote_rules.MODE_AS, vote_rules.MODE_TDM, vote_rules.MODE_TKOTH,
                  vote_rules.MODE_CTF, vote_rules.MODE_FB)
 
@@ -81,6 +123,87 @@ def warning_lines(bigger: int, gap: int, seconds: int = COUNTDOWN_SECONDS) -> li
             fit(f"Balancing in {seconds}s - {team} players type {VOLUNTEER} to volunteer")]
 
 
+def skill_warning_lines(seconds: int = COUNTDOWN_SECONDS) -> list:
+    return [fit(SKILL_WARNING),
+            fit(f"Swapping one player each way in {seconds}s - {VOLUNTEER} to volunteer")]
+
+
+def _name(player) -> str:
+    return str(player.get("name", ""))
+
+
+def side_ratings(sides: dict, rating) -> Optional[dict]:
+    """{1: [rating, ...], 2: [...]} in the order of ``sides``, or None when there are no
+    ratings (``rating`` is None, or says None for somebody)."""
+    if rating is None:
+        return None
+    out = {}
+    for team in (1, 2):
+        values = [rating(_name(p)) for p in sides[team]]
+        if any(v is None for v in values):
+            return None
+        out[team] = [float(v) for v in values]
+    return out
+
+
+def score_of(first: list, second: list) -> Optional[float]:
+    """The score for two lists of ratings: above zero = the first side is ahead."""
+    if not first or not second:
+        return None
+    return (sum(first) / len(first) - sum(second) / len(second)
+            + PLAYER_POINTS * (len(first) - len(second)))
+
+
+def best_swap(ratings: dict, keen: Optional[dict] = None) -> Optional[tuple]:
+    """(score after, index on team 1, index on team 2) for the one-each-way swap that brings
+    the score nearest zero.  ``keen`` = {1: set of indexes, 2: ...} of volunteers: a swap that
+    uses them is taken when it gets the score to FAIR_SCORE or under, or as near zero as the
+    best swap there is (two volunteers before one)."""
+    one, two = ratings[1], ratings[2]
+    if not one or not two:
+        return None
+    sum1, sum2, n1, n2 = sum(one), sum(two), len(one), len(two)
+    head = PLAYER_POINTS * (n1 - n2)
+    keen = keen or {1: set(), 2: set()}
+    found = {}                                   # volunteers used -> (abs score, score, i, j)
+    for i, a in enumerate(one):
+        for j, b in enumerate(two):
+            after = (sum1 - a + b) / n1 - (sum2 - b + a) / n2 + head
+            used = (i in keen[1]) + (j in keen[2])
+            if used not in found or abs(after) < found[used][0]:
+                found[used] = (abs(after), after, i, j)
+    best = min(found.values())
+    for used in (2, 1):
+        if used in found and (found[used][0] <= FAIR_SCORE or found[used][0] <= best[0] + 1.0):
+            return found[used][1:]
+    return best[1:]
+
+
+def best_movers(ratings: dict, bigger: int, needed: int, allowed: Optional[list] = None,
+                fixed: tuple = ()) -> list:
+    """The indexes of ``needed`` players of the bigger side whose move to the other side leaves
+    the score nearest zero.  ``allowed`` limits who may be picked; ``fixed`` go in any case."""
+    pool, other = ratings[bigger], ratings[3 - bigger]
+    free = [i for i in (range(len(pool)) if allowed is None else allowed) if i not in fixed]
+    needed = min(needed, len(free))
+
+    def after(chosen) -> float:
+        moving = set(chosen) | set(fixed)
+        stay = [r for i, r in enumerate(pool) if i not in moving]
+        gone = other + [pool[i] for i in moving]
+        value = score_of(stay, gone)
+        return abs(value) if value is not None else float("inf")
+
+    if needed <= 0:
+        return []
+    if math.comb(len(free), needed) <= MAX_SETS:
+        return list(min(itertools.combinations(free, needed), key=after))
+    chosen: list = []
+    for _ in range(needed):                        # a very full server: one at a time
+        chosen.append(min((i for i in free if i not in chosen), key=lambda i: after(chosen + [i])))
+    return chosen
+
+
 def moved_lines(names, to_team: int) -> list:
     """'Moved to Rebels: A, B' split over as many 59-char lines as it takes."""
     prefix = f"Moved to {TEAM_NAMES[to_team]}: "
@@ -103,23 +226,79 @@ def volunteer_line(name: str, to_team: int) -> str:
 
 class Balancer:
     """Feed ``tick`` every player poll and ``volunteer`` for each ``!1``.
-    Both return the Say/Move actions to carry out."""
+    Both return the Say/Move actions to carry out.
+
+    For the balance by rating the owner (auto_balance_panel) sets three sources:
+    ``rating_of(name)`` -> the player's rating for balancing, None = no ratings;
+    ``round_now()`` -> (round id, seconds since it started) or None = not known;
+    ``minutes_left()`` -> minutes left in the round, None = no timer / not known."""
 
     def __init__(self, gap: int = DEFAULT_GAP, clock: Callable[[], float] = time.time,
                  rng: Optional[random.Random] = None) -> None:
         self.gap = gap
+        self.skill_on = True
+        self.trigger = DEFAULT_TRIGGER
+        self.rating_of: Optional[Callable[[str], Optional[float]]] = None
+        self.round_now: Callable[[], Optional[tuple]] = lambda: None
+        self.minutes_left: Callable[[], Optional[float]] = lambda: None
         self._clock = clock
         self._rng = rng or random.Random()
+        self._round_key = None
+        self._skill_done = False             # a rating swap has been made this round
         self.reset()
 
     def reset(self) -> None:
         self.state = "idle"
+        self.why = "count"                  # what the warning is for: "count" or "skill"
         self._since = 0.0
         self.deadline = 0.0
         self._cooldown_until = 0.0
         self.volunteers: dict = {}          # lower name -> display name
         self._players: list = []
         self.bigger: Optional[int] = None
+        self.score: Optional[float] = None  # the last score worked out (None = no ratings)
+        self.held = ""                      # why a wanted rating swap is not being made
+
+    # ---- the rating side ---------------------------------------------------------
+    def _round(self) -> Optional[tuple]:
+        try:
+            info = self.round_now()
+        except Exception:
+            info = None
+        if info is not None and info[0] != self._round_key:
+            self._round_key, self._skill_done = info[0], False
+        return info
+
+    def _skill_case(self, ratings, info, level: float, starting: bool) -> bool:
+        """True when a rating swap is wanted now: the score is at ``level`` or more and one
+        swap would bring it at least MIN_GAIN nearer zero."""
+        self.held = ""
+        if not self.skill_on or ratings is None or self.score is None:
+            return False
+        if abs(self.score) < level:
+            return False
+        if len(ratings[1]) < MIN_SIDE or len(ratings[2]) < MIN_SIDE:
+            self.held = "too few players for a swap"
+            return False
+        if info is None:
+            self.held = "the round is not known yet"
+            return False
+        if self._skill_done:
+            self.held = "one rating swap already made this round"
+            return False
+        if starting:
+            try:
+                left = self.minutes_left()
+            except Exception:
+                left = None
+            if left is not None and left < END_HOLD_MINUTES:
+                self.held = "the round is nearly over"
+                return False
+        swap = best_swap(ratings)
+        if swap is None or abs(swap[0]) > abs(self.score) - MIN_GAIN:
+            self.held = "no swap would make it fairer"
+            return False
+        return True
 
     # ---- polling ---------------------------------------------------------------
     def tick(self, players, allowed: bool) -> list:
@@ -132,60 +311,110 @@ class Balancer:
         sides = teams(self._players)
         gap = abs(len(sides[1]) - len(sides[2]))
         bigger = 1 if len(sides[1]) > len(sides[2]) else 2
+        uneven = gap >= self.gap
+        info = self._round()
+        ratings = side_ratings(sides, self.rating_of)
+        self.score = score_of(ratings[1], ratings[2]) if ratings is not None else None
 
         if self.state == "cooldown":
             if now < self._cooldown_until:
                 return []
             self.state = "idle"
         if self.state == "idle":
-            if gap >= self.gap:
-                self.state, self._since = "settling", now
+            if uneven:
+                self.state, self.why, self._since = "settling", "count", now
+            elif self._skill_case(ratings, info, self.trigger, starting=True):
+                self.state, self.why, self._since = "settling", "skill", now
             return []
         if self.state == "settling":
-            if gap < self.gap:
+            if self.why == "skill" and uneven:          # the numbers went uneven: that rule first
+                self.why, self._since = "count", now
+                return []
+            wanted = uneven if self.why == "count" else self._skill_case(ratings, info, self.trigger, starting=True)
+            if not wanted:
                 self.state = "idle"
                 return []
             if now - self._since < SETTLE_SECONDS:
                 return []
             self.state, self.bigger = "countdown", bigger
             self.deadline, self.volunteers = now + COUNTDOWN_SECONDS, {}
-            return [Say(line) for line in warning_lines(bigger, gap)]
+            lines = warning_lines(bigger, gap) if self.why == "count" else skill_warning_lines()
+            return [Say(line) for line in lines]
         # countdown
-        if gap < self.gap:
+        if self.why == "skill" and uneven:
+            self.why = "count"                          # balanced by the numbers (and by rating) at the deadline
+        if self.why == "count":
+            if not uneven:
+                self.state, self.volunteers = "idle", {}
+                return [Say(CANCEL_LINE)]
+        elif not self._skill_case(ratings, info, max(FAIR_SCORE, self.trigger - CANCEL_MARGIN), starting=False):
             self.state, self.volunteers = "idle", {}
             return [Say(CANCEL_LINE)]
         self.bigger = bigger
         if now < self.deadline:
             return []
-        return self._balance(sides, bigger, gap, now)
+        if info is not None and info[1] < START_HOLD_SECONDS:
+            self.held = "waiting for the round's first seconds to pass"
+            return []                                   # moved too early they spawn at the wrong base
+        if self.why == "count":
+            return self._balance(sides, bigger, gap, now, ratings)
+        return self._swap(sides, ratings, now)
 
-    def _balance(self, sides, bigger, gap, now) -> list:
+    def _balance(self, sides, bigger, gap, now, ratings=None) -> list:
         needed = gap // 2
         pool = sides[bigger]
-        keen = [p for p in pool if str(p.get("name", "")).lower() in self.volunteers]
+        keen = [p for p in pool if _name(p).lower() in self.volunteers]
         rest = [p for p in pool if p not in keen]
-        chosen = self._rng.sample(keen, min(needed, len(keen)))
-        if len(chosen) < needed:
-            chosen += self._rng.sample(rest, min(needed - len(chosen), len(rest)))
+        if ratings is None:                             # no ratings: at random, as it always was
+            chosen = self._rng.sample(keen, min(needed, len(keen)))
+            if len(chosen) < needed:
+                chosen += self._rng.sample(rest, min(needed - len(chosen), len(rest)))
+        else:                                           # volunteers first, then whoever leaves it fairest
+            keen_at = [i for i, p in enumerate(pool) if p in keen]
+            if len(keen_at) >= needed:
+                picked = best_movers(ratings, bigger, needed, allowed=keen_at)
+            else:
+                picked = keen_at + best_movers(ratings, bigger, needed - len(keen_at), fixed=tuple(keen_at))
+            chosen = [pool[i] for i in picked]
         to_team = 3 - bigger
         self.state, self._cooldown_until, self.volunteers = "cooldown", now + COOLDOWN_SECONDS, {}
         actions = [Move(p, to_team) for p in chosen]
-        actions += [Say(line) for line in moved_lines([str(p.get("name", "")) for p in chosen], to_team)]
+        actions += [Say(line) for line in moved_lines([_name(p) for p in chosen], to_team)]
         return actions
+
+    def _swap(self, sides, ratings, now) -> list:
+        keen = {team: {i for i, p in enumerate(sides[team]) if _name(p).lower() in self.volunteers}
+                for team in (1, 2)}
+        swap = best_swap(ratings, keen)
+        self.volunteers = {}
+        if swap is None or abs(swap[0]) > abs(self.score) - MIN_GAIN:
+            self.state = "idle"
+            return [Say(CANCEL_LINE)]
+        _after, i, j = swap
+        first, second = sides[1][i], sides[2][j]
+        self.state, self._cooldown_until, self._skill_done = "cooldown", now + COOLDOWN_SECONDS, True
+        return ([Move(first, 2), Move(second, 1)]
+                + [Say(line) for line in moved_lines([_name(first)], 2)]
+                + [Say(line) for line in moved_lines([_name(second)], 1)])
 
     # ---- chat --------------------------------------------------------------------
     def volunteer(self, name: str) -> list:
-        """A player typed !1.  Counts only during a countdown, only from the
-        bigger team, and only once each."""
+        """A player typed !1.  Counts only during a countdown and only once each: from the
+        bigger team for a head-count balance, from either team for a rating swap."""
         if self.state != "countdown" or self.bigger is None:
             return []
         key = name.strip().lower()
-        player = next((p for p in teams(self._players)[self.bigger]
-                       if str(p.get("name", "")).lower() == key), None)
-        if player is None or key in self.volunteers:
+        sides = teams(self._players)
+        for team in ((self.bigger,) if self.why == "count" else (1, 2)):
+            player = next((p for p in sides[team] if _name(p).lower() == key), None)
+            if player is not None:
+                break
+        else:
             return []
-        self.volunteers[key] = display = str(player.get("name", ""))
-        return [Say(volunteer_line(display, 3 - self.bigger))]
+        if key in self.volunteers:
+            return []
+        self.volunteers[key] = display = _name(player)
+        return [Say(volunteer_line(display, 3 - team))]
 
     def seconds_left(self) -> int:
         return max(0, int(round(self.deadline - self._clock()))) if self.state == "countdown" else 0

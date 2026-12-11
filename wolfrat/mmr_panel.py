@@ -86,6 +86,14 @@ class MatchRecordsPanel(QGroupBox):
         """The number, "NEW", or None when there are no ratings (the web admin shows it)."""
         return self.collector.rating_text(name)
 
+    def balance_rating(self, name: str):
+        """The rating the team balance uses, None with no ratings (auto_balance.py)."""
+        return self.collector.balance_rating(name)
+
+    def round_now(self):
+        """(round id, seconds since it started) or None."""
+        return self.collector.round_now()
+
     # ---- life -------------------------------------------------------------------------
     def start(self) -> None:
         self.collector.start()

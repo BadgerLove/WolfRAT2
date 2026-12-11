@@ -45,6 +45,10 @@ MAX_PASSES = 5000
 CLOSE_ENOUGH = 1e-6     # a pass that moves nobody by more than this (in log strength) ends the fit
 BUDGET_SECONDS = 5.0
 NEW_TEXT = "NEW"
+# For balancing, a player who is not proven yet counts this much below their number, less with
+# every duel, nothing at MIN_DUELS (other games balance on 'skill minus how unsure we are').  On
+# our records (47 team rounds, 2026-12-11) calling winners went from 38 right at 0 to 40 at 50.
+NEW_MARGIN = 50.0
 
 DUELS_SQL = ("SELECT killer_lower, victim_lower, COUNT(*) FROM kills"
              " WHERE how = 'kill' AND killer_lower <> '' AND victim_lower <> ''"
@@ -135,6 +139,12 @@ class Ratings:
         later, never for showing."""
         return self._points.get(self.key(name), int(AVERAGE))
 
+    def balance(self, name: str) -> float:
+        """The rating the team balance uses: ``raw`` less NEW_MARGIN for somebody never seen,
+        less of it with every duel, none of it from MIN_DUELS on."""
+        unsure = max(0.0, 1.0 - self.duels(name) / float(self._min)) if self._min > 0 else 0.0
+        return self.raw(name) - NEW_MARGIN * unsure
+
     def text(self, name: str) -> str:
         value = self.value(name)
         return NEW_TEXT if value is None else str(value)
@@ -149,4 +159,5 @@ class Ratings:
                       key=lambda row: (-row[0], row[1]))
 
 
-__all__ = ["Ratings", "fit", "points", "win_chance", "load_duels", "PRIOR", "MIN_DUELS", "NEW_TEXT"]
+__all__ = ["Ratings", "fit", "points", "win_chance", "load_duels", "PRIOR", "MIN_DUELS", "NEW_TEXT",
+           "NEW_MARGIN"]

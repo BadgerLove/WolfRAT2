@@ -4,6 +4,12 @@ Owns the settings file and the `Balancer`.  The main window gives it
 ``say(text)``, ``move(player, to_team)`` and ``set_jo_balance(bool)``, points
 the three ``*_source`` callables at the Bans tab (game type), Map Voting
 (current map, vote running) and feeds it players, chat and server settings.
+
+Balance by rating (2026-12-11): a second row, "Also balance by player rating (MMR)"
+and the score it acts at.  Three more sources - ``rating_source`` (name -> rating),
+``round_source`` ((round id, seconds in) or None) and ``minutes_left_source`` - come
+from the Match records box and the server's GameTime; with no ratings the balancer
+works as it always did.
 """
 
 from __future__ import annotations
@@ -13,12 +19,15 @@ import os
 import time
 from typing import Callable, Optional
 
-from PyQt6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QSpinBox, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QLabel, QSpinBox, QVBoxLayout, QWidget
 
 from wolfrat import coop_guard
 from wolfrat import manual_mode
-from wolfrat.auto_balance import (DEFAULT_GAP, MODE_JOINTOPS, MODE_LABELS, MODE_OFF, MODE_WOLFRAT,
-                                  TEAM_NAMES, VOLUNTEER, Balancer, Move, Say, is_team_game, teams)
+from wolfrat.auto_balance import (DEFAULT_GAP, DEFAULT_TRIGGER, FAIR_SCORE, MODE_JOINTOPS, MODE_LABELS,
+                                  MODE_OFF, MODE_WOLFRAT, START_HOLD_SECONDS, TEAM_NAMES, VOLUNTEER,
+                                  Balancer, Move, Say, is_team_game, teams)
+
+TRIGGER_RANGE = (FAIR_SCORE, 100)
 
 SETTINGS_FILE = "wolfrat_balance.json"
 
@@ -33,6 +42,19 @@ class AutoBalancePanel(QWidget):
         cfg = self._load()
         self.mode = cfg.get("mode", MODE_OFF) if cfg.get("mode") in MODE_LABELS else MODE_OFF
         self.balancer = Balancer(gap=int(cfg.get("gap", DEFAULT_GAP)), clock=clock, rng=rng)
+        self.balancer.skill_on = cfg.get("skill", True) is not False
+        try:
+            trigger = int(cfg.get("trigger", DEFAULT_TRIGGER))
+        except (TypeError, ValueError):
+            trigger = DEFAULT_TRIGGER
+        self.balancer.trigger = min(max(trigger, TRIGGER_RANGE[0]), TRIGGER_RANGE[1])
+        # Balance by rating: set by the main window (the Match records box, the server's GameTime).
+        self.rating_source: Callable[[str], Optional[float]] = lambda _name: None
+        self.round_source: Callable[[], Optional[tuple]] = lambda: None
+        self.minutes_left_source: Callable[[], Optional[float]] = lambda: None
+        self.balancer.rating_of = lambda name: self.rating_source(name)
+        self.balancer.round_now = lambda: self.round_source()
+        self.balancer.minutes_left = lambda: self.minutes_left_source()
         self.game_type_source: Callable[[], Optional[int]] = lambda: None
         self.current_map_source: Callable[[], Optional[str]] = lambda: None
         self.vote_active_source: Callable[[], bool] = lambda: False
@@ -55,7 +77,8 @@ class AutoBalancePanel(QWidget):
     def _save(self) -> None:
         try:
             with open(self._path, "w") as f:
-                json.dump({"mode": self.mode, "gap": self.balancer.gap}, f, indent=2)
+                json.dump({"mode": self.mode, "gap": self.balancer.gap,
+                           "skill": self.balancer.skill_on, "trigger": self.balancer.trigger}, f, indent=2)
         except OSError:
             pass
 
@@ -83,6 +106,31 @@ class AutoBalancePanel(QWidget):
         row.addWidget(self.gap_spin)
         row.addWidget(QLabel("more players"))
         layout.addLayout(row)
+        skill_row = QHBoxLayout()
+        self.skill_box = QCheckBox("Also balance by player rating (MMR)")
+        self.skill_box.setChecked(self.balancer.skill_on)
+        self.skill_box.setToolTip(
+            "Needs WolfRAT's automatic balance above, and the match records (WolfRAT on the\n"
+            "server's PC). WolfRAT works out one score for the teams: the gap between the two\n"
+            "sides' average rating, plus 50 for each player one side has more.\n"
+            "When the head count is balanced, the players who move are picked by rating\n"
+            "(volunteers still go first). With the numbers level and the score at the figure\n"
+            "on the right or more, WolfRAT warns 30 s ahead and swaps one player each way.\n"
+            "A side one player short gets the stronger players. Once a round at most, never\n"
+            f"in a round's first {START_HOLD_SECONDS} seconds and never in its last 5 minutes.\n"
+            "On our own server's records a side 50 or more ahead a minute into the round went\n"
+            "on to win 18 rounds of 21. A lower figure swaps more often, and more often for nothing.")
+        self.skill_box.toggled.connect(self._skill_toggled)
+        skill_row.addWidget(self.skill_box, 1)
+        skill_row.addWidget(QLabel("act at a score of"))
+        self.trigger_spin = QSpinBox()
+        self.trigger_spin.setRange(*TRIGGER_RANGE)
+        self.trigger_spin.setSingleStep(5)
+        self.trigger_spin.setValue(self.balancer.trigger)
+        self.trigger_spin.valueChanged.connect(self._trigger_changed)
+        skill_row.addWidget(self.trigger_spin)
+        layout.addLayout(skill_row)
+        self._follow_mode()
         self.status_lbl = QLabel()
         self.status_lbl.setWordWrap(True)
         layout.addWidget(self.status_lbl)
@@ -98,6 +146,25 @@ class AutoBalancePanel(QWidget):
             self._set_jo_balance(True)
         elif old == MODE_JOINTOPS:
             self._set_jo_balance(False)
+        self._follow_mode()
+        self.refresh_status()
+
+    def _follow_mode(self) -> None:
+        """The rating row only means something with WolfRAT's own balance chosen."""
+        on = self.mode == MODE_WOLFRAT
+        self.skill_box.setEnabled(on)
+        self.trigger_spin.setEnabled(on and self.balancer.skill_on)
+
+    def _skill_toggled(self, checked: bool) -> None:
+        self.balancer.skill_on = checked
+        self.balancer.reset()
+        self._save()
+        self._follow_mode()
+        self.refresh_status()
+
+    def _trigger_changed(self, value: int) -> None:
+        self.balancer.trigger = value
+        self._save()
         self.refresh_status()
 
     def _gap_changed(self, value: int) -> None:
@@ -174,16 +241,41 @@ class AutoBalancePanel(QWidget):
             return "Paused - map vote running."
         sides = teams(self._players)
         score = f"{TEAM_NAMES[1]} {len(sides[1])} v {TEAM_NAMES[2]} {len(sides[2])}"
+        rating = self._rating_text()
         state = self.balancer.state
+        skill = self.balancer.why == "skill"
         if state == "countdown":
             n = len(self.balancer.volunteers)
-            return (f"Balancing in {self.balancer.seconds_left()}s - "
-                    f"{n} volunteer{'s' if n != 1 else ''} ({score}).")
+            what = "Swapping one player each way" if skill else "Balancing"
+            return (f"{what} in {self.balancer.seconds_left()}s - "
+                    f"{n} volunteer{'s' if n != 1 else ''} ({score}).{rating}")
         if state == "settling":
-            return f"Teams uneven ({score}) - warning the players shortly."
+            what = "Teams uneven on rating" if skill else "Teams uneven"
+            return f"{what} ({score}) - warning the players shortly.{rating}"
         if state == "cooldown":
-            return f"Just balanced ({score}) - watching again in a moment."
-        return f"Watching: {score}."
+            return f"Just balanced ({score}) - watching again in a moment.{rating}"
+        return f"Watching: {score}.{rating}"
+
+    def _rating_text(self) -> str:
+        """The second sentence of the status: where the score stands."""
+        balancer = self.balancer
+        if not balancer.skill_on:
+            return ""
+        if balancer.score is None:
+            sides = teams(self._players)
+            if not sides[1] or not sides[2]:
+                return ""
+            return " Rating: no ratings here (needs the match records, WolfRAT on the server's PC)."
+        value = int(round(abs(balancer.score)))
+        if value == 0:
+            text = " Rating: level"
+        else:
+            ahead = TEAM_NAMES[1 if balancer.score > 0 else 2]
+            text = f" Rating: {ahead} ahead by {value}"
+        text += f" (acts at {balancer.trigger})"
+        if balancer.held and balancer.state in ("idle", "countdown"):
+            text += f" - {balancer.held}"
+        return text + "."
 
     def refresh_status(self) -> None:
         self.status_lbl.setText(self.status_text())
