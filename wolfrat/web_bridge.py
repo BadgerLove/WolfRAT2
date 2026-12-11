@@ -901,11 +901,15 @@ class PhoneBridge(QObject):
         return panel is not None and panel._pid is not None and panel.on_cb.isEnabled()
 
     def _player_extras(self):
-        """{name.casefold(): {rank, xp, country, time_on_min}} for the players on now."""
+        """{name.casefold(): {rank, xp, mmr, country, time_on_min}} for the players on now."""
         entries = tuple(self._server.player_entries or ())
         names = [player.name for player in entries if player.server_id != 0]
         careers = self._career_fields(names)
         minutes = self._time_on(names)
+        # The rating from the match records (mmr_rating.py): the number, "NEW", or None
+        # when this WolfRAT has no records (it is not on the server's PC).
+        records = self._get("match_records_panel")
+        rating = getattr(records, "rating_text", None)
         out = {}
         for name in names:
             key = name.casefold()
@@ -913,6 +917,7 @@ class PhoneBridge(QObject):
             out[key] = {
                 "rank": career.get("rank"),
                 "xp": career.get("xp"),
+                "mmr": rating(name) if rating is not None else None,
                 "country": self._country_of(name),
                 "time_on_min": minutes.get(key),
             }

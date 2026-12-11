@@ -791,6 +791,34 @@ test('hostile names and lines are escaped everywhere', async () => {
     assert(list.includes('data-signout="&quot;&gt;&lt;b&gt;"'));
 });
 
+test('the rating (MMR) shows beside the rank: a number, NEW, or nothing', async () => {
+    const page = await signedInPage(stateWith({
+        features: ALL_FEATURES,
+        players: [
+            {id: 7, name: 'Alice', team: '1', kills: '3', deaths: '1', ping: '40', rank: 'Sergeant', mmr: '1086'},
+            {id: 8, name: 'Fresh', team: '2', kills: '0', deaths: '0', ping: '50', rank: 'Recruit', mmr: 'NEW'},
+            {id: 9, name: 'NoRecords', team: '2', kills: '0', deaths: '0', ping: '60', rank: 'Recruit', mmr: null},
+            {id: 10, name: 'Evil', team: '1', kills: '0', deaths: '0', ping: '70', mmr: '<b>9</b>'},
+        ],
+    }));
+    const players = page.el('plist').innerHTML;
+    assert(players.includes('<span class="rkt">Sergeant</span>'), players);
+    assert(players.includes('<span class="mmt">MMR 1086</span>'), players);
+    assert(players.includes('<span class="mmt">MMR NEW</span>'), players);
+    assert.strictEqual(players.split('class="mmt"').length - 1, 3, 'no rating, no MMR text');
+    assert(players.includes('MMR &lt;b&gt;9&lt;/b&gt;'), 'the rating is escaped like every other field');
+    assert(players.indexOf('Sergeant') < players.indexOf('MMR 1086'), 'the rank comes first');
+
+    page.run(`openPlayerSheet(7, 'Alice')`);
+    let sheet = page.el('sheet-body').innerHTML;
+    assert(sheet.includes('<span class="rk">Sergeant</span> <span class="rk mm">MMR 1086</span>'), sheet);
+    page.run(`openPlayerSheet(8, 'Fresh')`);
+    assert(page.el('sheet-body').innerHTML.includes('<span class="rk mm">MMR NEW</span>'));
+    page.run(`openPlayerSheet(9, 'NoRecords')`);
+    sheet = page.el('sheet-body').innerHTML;
+    assert(sheet.includes('<span class="rk">Recruit</span>') && !sheet.includes('MMR'), sheet);
+});
+
 test('Kill, Swap and Zero ask first; a refusal keeps the player open', async () => {
     const page = await signedInPage(stateWith({features: ALL_FEATURES}));
     assert.strictEqual(page.run(`openPlayerSheet(7, 'Alice')`), true);

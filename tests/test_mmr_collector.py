@@ -412,6 +412,61 @@ def test_closed_and_opened_again_within_the_round_it_carries_on(tmp_path):
     assert db.execute("SELECT kills FROM round_spans").fetchall() == [(3,)]     # 2 found on the board + 1 after
 
 
+def test_the_ratings_are_there_at_once_and_worked_out_again_after_each_round(tmp_path):
+    server = FakeServer()
+    server.join(1, "Alpha", team=1)
+    server.join(2, "Bravo", team=2)
+    quiet = mc.MatchCollector(str(tmp_path))
+    assert quiet.ratings is None and quiet.rating_text("Alpha") is None       # no records open yet
+
+    collector, _lines = collector_for(tmp_path, server)
+    first = collector.ratings
+    assert first is not None and first.known() == 0
+    assert collector.rating_text("Alpha") == "NEW"
+
+    collector.step(1000.0, {'next_full': 0.0, 'game': 0})
+    assert collector.ratings is first                         # nothing closed: not worked out again
+
+    play_a_round(collector, server, start=1001.0)
+
+    assert collector.ratings is not first
+    assert collector.ratings.duels("Alpha") == 1 and collector.ratings.duels("bravo") == 1
+    assert collector.ratings.raw("Alpha") > 1000 > collector.ratings.raw("Bravo")
+    assert collector.rating_text("Alpha") == "NEW"            # one duel is nowhere near 100
+    collector._close()
+
+
+def test_history_already_in_the_folder_is_rated_when_wolfrat_starts(tmp_path):
+    db = mmr_core.open_db(str(tmp_path / mc.DATABASE_FILE))
+    for killer, victim, n in (("vet", "other", 90), ("other", "vet", 30)):
+        db.executemany("INSERT INTO kills (t, how, killer_lower, victim_lower) VALUES (1.0, 'kill', ?, ?)",
+                       [(killer, victim)] * n)
+    db.commit()
+    db.close()
+
+    collector, _lines = collector_for(tmp_path, FakeServer())
+
+    assert collector.ratings.known() == 2
+    assert int(collector.rating_text("Vet")) > 1000 > int(collector.rating_text("Other"))
+    assert collector.rating_text("Stranger") == "NEW"
+    collector._close()
+
+
+def test_a_fit_that_fails_keeps_the_last_ratings(tmp_path, monkeypatch):
+    collector, lines = collector_for(tmp_path, FakeServer())
+    before = collector.ratings
+
+    def broken(db, before=None):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(mc.Ratings, "from_db", staticmethod(broken))
+    collector._rate()
+
+    assert collector.ratings is before
+    assert any("ratings could not be worked out" in line for line in lines)
+    collector._close()
+
+
 def test_closing_on_an_empty_server_leaves_no_round_behind(tmp_path):
     collector, _lines = collector_for(tmp_path, FakeServer())
     state = {'next_full': 0.0, 'game': 0}

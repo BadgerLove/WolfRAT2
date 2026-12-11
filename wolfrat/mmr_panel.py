@@ -73,9 +73,18 @@ class MatchRecordsPanel(QGroupBox):
 
     def refresh_status(self) -> None:
         if not self.collector.enabled:
-            self.status_lbl.setText("Off: no match records are being kept.")
+            text = "Off: no match records are being kept."
         else:
-            self.status_lbl.setText(self.collector.status)
+            text = self.collector.status
+        ratings = getattr(self.collector, "ratings", None)
+        if ratings is not None:
+            known = ratings.known()
+            text += "\nRatings (MMR): %d player%s rated." % (known, "" if known == 1 else "s")
+        self.status_lbl.setText(text)
+
+    def rating_text(self, name: str):
+        """The number, "NEW", or None when there are no ratings (the web admin shows it)."""
+        return self.collector.rating_text(name)
 
     # ---- life -------------------------------------------------------------------------
     def start(self) -> None:

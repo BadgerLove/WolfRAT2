@@ -114,6 +114,7 @@ async def test_state_has_every_new_field_without_the_window(rig):
     alice = next(row for row in state["players"] if row["name"] == "Alice")
     assert alice["ping_band"] == 1
     assert (alice["rank"], alice["xp"], alice["country"], alice["time_on_min"]) == (None,) * 4
+    assert alice["mmr"] is None
     kinds = [(row["kind"], row["name"]) for row in state["chat"]]
     assert kinds == [("player", "Alice"), ("wolfrat", None), ("console", None)]
     assert "pw" not in repr(state)
@@ -138,7 +139,8 @@ async def test_the_windows_snapshot_fills_in_the_rest(rig):
                          "lag_comp": True, "manual_switch": True,
                          "ban_expiry": [{"id": "", "label": "Never"}]},
         },
-        "players": {"alice": {"rank": "Sergeant", "xp": 1200, "country": "GB", "time_on_min": 17}},
+        "players": {"alice": {"rank": "Sergeant", "xp": 1200, "mmr": "1086", "country": "GB",
+                              "time_on_min": 17}},
     }
     state = await (await client.get("/api/status", headers=auth)).json()
     assert state["server"]["game_type"] == "TDM"
@@ -152,8 +154,10 @@ async def test_the_windows_snapshot_fills_in_the_rest(rig):
     alice = next(row for row in state["players"] if row["name"] == "Alice")
     assert (alice["rank"], alice["xp"], alice["country"], alice["time_on_min"]) == (
         "Sergeant", 1200, "GB", 17)
+    assert alice["mmr"] == "1086"
     players = await (await client.get("/api/players", headers=auth)).json()
     assert next(r for r in players["players"] if r["name"] == "Alice")["rank"] == "Sergeant"
+    assert next(r for r in players["players"] if r["name"] == "Alice")["mmr"] == "1086"
 
 
 @pytest.mark.parametrize("action, body", [

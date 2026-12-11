@@ -1988,7 +1988,7 @@ class WolfWebServer:
     def _resolve_players(self, extras=None):
         """Render players with the identity required for safe mutations.
 
-        ``extras`` ({name.casefold(): {rank, xp, country, time_on_min}}) comes
+        ``extras`` ({name.casefold(): {rank, xp, mmr, country, time_on_min}}) comes
         from the desktop snapshot; without it those fields are None.
         """
         if extras is None:
@@ -2035,6 +2035,7 @@ class WolfWebServer:
             rendered.update({
                 'rank': extra.get('rank'),
                 'xp': extra.get('xp'),
+                'mmr': extra.get('mmr'),
                 'country': extra.get('country'),
                 'time_on_min': extra.get('time_on_min'),
                 'ping_band': web_state.ping_band(player.ping),

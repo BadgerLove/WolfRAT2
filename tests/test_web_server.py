@@ -129,6 +129,7 @@ class WebStateTests(unittest.TestCase):
                 # WolfRAT window's snapshot and without a ping.
                 "rank": None,
                 "xp": None,
+                "mmr": None,
                 "country": None,
                 "time_on_min": None,
                 "ping_band": None,

@@ -20,6 +20,9 @@ class FakeCollector:
         self.status = "Collecting: round on AS-Test.npj, 4 playing. 12 rounds kept so far."
         self.started = self.stopped = 0
 
+    def rating_text(self, name):
+        return "1086" if name == "Alice" else None
+
     def start(self):
         self.started += 1
 
@@ -41,6 +44,18 @@ def test_on_by_default_and_shows_what_the_collector_says(tmp_path):
     collector.status = "Not collecting: Not connected to a game server yet."
     panel.refresh_status()
     assert panel.status_lbl.text() == collector.status
+
+
+def test_the_status_says_how_many_players_are_rated(tmp_path):
+    from wolfrat.mmr_rating import Ratings, fit
+    panel, collector = panel_in(tmp_path)
+    assert "Ratings" not in panel.status_lbl.text()           # no fit yet: nothing claimed
+
+    collector.ratings = Ratings(*fit({("a", "b"): 80, ("b", "a"): 40, ("c", "a"): 5}))
+    panel.refresh_status()
+
+    assert panel.status_lbl.text() == collector.status + "\nRatings (MMR): 2 players rated."
+    assert panel.rating_text("Alice") == "1086" and panel.rating_text("Bob") is None
 
 
 def test_unticking_turns_it_off_says_so_and_is_remembered(tmp_path):

@@ -433,8 +433,27 @@ def test_the_snapshot_reaches_the_web_server(qtbot, tmp_path):
         from wolfrat.career import rank_for
         assert alice["rank"] == rank_for(1500, build_ranks()).name
         assert alice["country"] == "GB" and alice["time_on_min"] == 0
+        assert alice["mmr"] is None                 # no match records in this window
     finally:
         store.close()
+
+
+def test_the_snapshot_carries_the_rating_from_the_match_records(qtbot):
+    asked = []
+
+    def rating_text(name):
+        asked.append(name)
+        return {"Alice": "1086"}.get(name, "NEW")
+
+    records = types.SimpleNamespace(rating_text=rating_text)
+    bridge, _window, web = make_bridge(match_records_panel=records)
+    bridge.publish()
+    players = web.desktop_state["players"]
+    assert players["alice"]["mmr"] == "1086"
+    assert asked and all(isinstance(name, str) for name in asked)
+    for key, row in players.items():
+        if key != "alice":
+            assert row["mmr"] == "NEW"
 
 
 def test_career_peek_reads_an_exact_name_without_writing(tmp_path):

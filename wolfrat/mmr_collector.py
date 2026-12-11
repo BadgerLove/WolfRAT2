@@ -39,6 +39,7 @@ import time
 from typing import Callable, Optional
 
 from wolfrat import jo_players, mmr_core, server_process
+from wolfrat.mmr_rating import Ratings
 from wolfrat.memory_feed import chat_code_matches
 from wolfrat.mmr_core import COUNTERS, Frame, Player
 
@@ -398,6 +399,8 @@ class MatchCollector:
         self._db = self._tracker = self._reader = self._lock = None
         self._rounds_kept: Optional[int] = None
         self._counted_at = 0.0
+        self._rated_round = None      # tracker.closed at the last fit
+        self.ratings: Optional[Ratings] = None     # the last fit, None until the records are open
         self.enabled = True
         self.status = "Not started."
 
@@ -450,7 +453,23 @@ class MatchCollector:
         self._tracker = mmr_core.Tracker(self._db, self._log)
         self._reader = Reader(load_salt(self._folder), players=self._players, log=self._log)
         self._rounds_kept, self._counted_at = None, 0.0
+        self._rate()
         return True
+
+    def _rate(self) -> None:
+        """Work the ratings out again from every duel kept (mmr_rating.py).  Done when the
+        records open and after each round that closes; a failure keeps the last ones."""
+        self._rated_round = self._tracker.closed
+        try:
+            self.ratings = Ratings.from_db(self._db, before=self.ratings)
+        except Exception as exc:
+            self._say('match records: the ratings could not be worked out (%r)' % (exc,))
+
+    def rating_text(self, name: str) -> Optional[str]:
+        """What to show beside a player's name: the number, "NEW", or None when there are no
+        ratings at all (no records on this PC)."""
+        ratings = self.ratings
+        return ratings.text(name) if ratings is not None else None
 
     def _close(self) -> None:
         tracker = self._tracker
@@ -514,6 +533,8 @@ class MatchCollector:
                     reader.detach("Match records are off.")
             state['game'] = frame.game if frame else 0
             tracker.step(frame, now)
+            if tracker.closed is not self._rated_round:      # a round has just been kept
+                self._rate()
             self._describe(frame, now)
         if wanted:
             rows = reader.deaths(now, state['game'])

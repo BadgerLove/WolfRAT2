@@ -2194,6 +2194,8 @@ function renderEvents() {
 function playerMeta(p) {
     const parts = [];
     if (p.rank) parts.push(`<span class="rkt">${esc(p.rank)}</span>`);
+    // The rating from the match records: a number, or NEW under 100 duels (mmr_rating.py).
+    if (p.mmr) parts.push(`<span class="mmt">MMR ${esc(p.mmr)}</span>`);
     if (p.country) parts.push(esc(String(p.country).toUpperCase()));
     const on = num(p.time_on_min);
     if (on !== null) parts.push(esc(minutesShort(on)));
@@ -2298,7 +2300,7 @@ function playerHeadHtml(p) {
     if (on !== null) sub.push(`on for ${minutesLong(on)}`);
     if (p.country) sub.push(String(p.country).toUpperCase());
     return `<div class="sh-head"><div class="av ${teamClass(code)}">${esc(initials(p.name))}</div>`
-        + `<div class="grow"><b>${esc(p.name)}</b>${p.rank ? ` <span class="rk">${esc(p.rank)}</span>` : ''}<small>${esc(sub.join(DOT))}</small></div>`
+        + `<div class="grow"><b>${esc(p.name)}</b>${p.rank ? ` <span class="rk">${esc(p.rank)}</span>` : ''}${p.mmr ? ` <span class="rk mm">MMR ${esc(p.mmr)}</span>` : ''}<small>${esc(sub.join(DOT))}</small></div>`
         + `<span class="ping${band === null ? '' : ` ${BAND_CLASS[band]}`} num">${esc(pingText(p))}</span></div>`;
 }
 
