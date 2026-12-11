@@ -910,6 +910,7 @@ class PhoneBridge(QObject):
         # when this WolfRAT has no records (it is not on the server's PC).
         records = self._get("match_records_panel")
         rating = getattr(records, "rating_text", None)
+        parts = getattr(records, "rating_parts", None)
         out = {}
         for name in names:
             key = name.casefold()
@@ -918,6 +919,7 @@ class PhoneBridge(QObject):
                 "rank": career.get("rank"),
                 "xp": career.get("xp"),
                 "mmr": rating(name) if rating is not None else None,
+                "mmr_parts": parts(name) if parts is not None else None,
                 "country": self._country_of(name),
                 "time_on_min": minutes.get(key),
             }

@@ -227,7 +227,8 @@ def test_panel_is_off_by_default_and_remembers_the_choice(tmp_path):
     rig.panel.gap_spin.setValue(3)
     saved = json.loads((tmp_path / SETTINGS_FILE).read_text())
     # skill / trigger: the balance by rating (2026-12-11), on at 50 unless changed
-    assert saved == {"mode": "wolfrat", "gap": 3, "skill": True, "trigger": 50}
+    assert saved == {"mode": "wolfrat", "gap": 3, "skill": True, "trigger": 50,
+                     "last_on": "wolfrat"}
     again = Rig(tmp_path)
     assert again.panel.mode == ab.MODE_WOLFRAT and again.panel.balancer.gap == 3
 

@@ -65,6 +65,8 @@ const COMMANDS = [
     ['!startvote', '', 'Start the map vote now'],
     ['!mixteams', '', 'Shuffle the teams'],
     ['!balanceteams', '', 'Even up the teams'],
+    ['!autobalance', 'on | off', 'Automatic team balance'],
+    ['!mmrbalance', 'on | off', 'Balancing by player rating'],
     ['!warn', '<player> [reason]', 'Warning in game chat'],
     ['!kick', '<player> [reason]', 'Kick a player'],
     ['!kill', '<player>', 'Kill a player'],
@@ -2299,6 +2301,8 @@ function playerHeadHtml(p) {
     const on = num(p.time_on_min);
     if (on !== null) sub.push(`on for ${minutesLong(on)}`);
     if (p.country) sub.push(String(p.country).toUpperCase());
+    // What the rating is made of ("combat 1103, team play +52"), when team play is counted.
+    if (p.mmr_parts) sub.push(String(p.mmr_parts));
     return `<div class="sh-head"><div class="av ${teamClass(code)}">${esc(initials(p.name))}</div>`
         + `<div class="grow"><b>${esc(p.name)}</b>${p.rank ? ` <span class="rk">${esc(p.rank)}</span>` : ''}${p.mmr ? ` <span class="rk mm">MMR ${esc(p.mmr)}</span>` : ''}<small>${esc(sub.join(DOT))}</small></div>`
         + `<span class="ping${band === null ? '' : ` ${BAND_CLASS[band]}`} num">${esc(pingText(p))}</span></div>`;

@@ -9,6 +9,8 @@ the ratings out again within a second or two, and this window shows them when th
 
 from __future__ import annotations
 
+import time
+
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import (QComboBox, QDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
                              QPushButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout)
@@ -23,7 +25,7 @@ class LinkedNamesDialog(QDialog):
     def __init__(self, collector, parent=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Linked names - one player, one rating")
-        self.resize(640, 560)
+        self.resize(660, 720)
         self._collector = collector
         self._shown = None                   # the Links object on screen
         self._build()
@@ -78,6 +80,10 @@ class LinkedNamesDialog(QDialog):
         row.addWidget(self.link_btn)
         layout.addLayout(row)
 
+        layout.addWidget(QLabel("History - every link made and undone, newest first:"))
+        self.history_list = QListWidget()
+        layout.addWidget(self.history_list, 1)
+
         self.note_lbl = QLabel()
         self.note_lbl.setWordWrap(True)
         layout.addWidget(self.note_lbl)
@@ -100,6 +106,10 @@ class LinkedNamesDialog(QDialog):
         ratings = self._collector.ratings
         self.tree.clear()
         self.apart_list.clear()
+        self.history_list.clear()
+        for when, what, a, b in self._collector.alts.history():
+            stamp = time.strftime("%d %b %Y %H:%M", time.localtime(when))
+            self.history_list.addItem(f"{stamp}   {self._show_name(a)}  and  {self._show_name(b)}:  {what}")
         if links is None or ratings is None:
             self.note_lbl.setText("No match records are open on this PC yet, so there is nothing to link.")
             self._sync()

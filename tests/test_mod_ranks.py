@@ -39,7 +39,8 @@ def test_on_a_server_from_before_admin_keeps_every_command_it_had():
                                     "ranks": [{"name": "Moderator", "permissions": ["kick"]}]})
     assert roster.rank_names() == [ADMIN, MODERATOR]
     assert all(roster.allows("DALE", cmd) for cmd in GUARDED)
-    assert LEGACY_ADMIN == frozenset(ALL_PERMISSIONS) - {"mod"}
+    # commands added since are off for every rank until the owner ticks them
+    assert LEGACY_ADMIN == frozenset(ALL_PERMISSIONS) - {"mod", "autobalance", "mmrbalance"}
     # ...and the new !mod / !unmod is not handed out by an update.
     assert not roster.allows("dale", "!mod") and not roster.allows("dale", "!unmod")
     # an old file edited by hand could never trim Admin, and still cannot

@@ -41,6 +41,11 @@ class AutoBalancePanel(QWidget):
         self._say, self._move, self._set_jo_balance = say, move, set_jo_balance
         cfg = self._load()
         self.mode = cfg.get("mode", MODE_OFF) if cfg.get("mode") in MODE_LABELS else MODE_OFF
+        # What "!autobalance on" goes back to: the kind of balance the owner last had on.
+        last = cfg.get("last_on")
+        self.last_on = last if last in (MODE_JOINTOPS, MODE_WOLFRAT) else MODE_WOLFRAT
+        if self.mode != MODE_OFF:
+            self.last_on = self.mode
         self.balancer = Balancer(gap=int(cfg.get("gap", DEFAULT_GAP)), clock=clock, rng=rng)
         self.balancer.skill_on = cfg.get("skill", True) is not False
         try:
@@ -78,7 +83,8 @@ class AutoBalancePanel(QWidget):
         try:
             with open(self._path, "w") as f:
                 json.dump({"mode": self.mode, "gap": self.balancer.gap,
-                           "skill": self.balancer.skill_on, "trigger": self.balancer.trigger}, f, indent=2)
+                           "skill": self.balancer.skill_on, "trigger": self.balancer.trigger,
+                           "last_on": self.last_on}, f, indent=2)
         except OSError:
             pass
 
@@ -140,6 +146,8 @@ class AutoBalancePanel(QWidget):
         if new == old:
             return
         self.mode = new
+        if new != MODE_OFF:
+            self.last_on = new
         self.balancer.reset()
         self._save()
         if new == MODE_JOINTOPS:
@@ -171,6 +179,35 @@ class AutoBalancePanel(QWidget):
         self.balancer.gap = value
         self._save()
         self.refresh_status()
+
+    # ---- the moderators' switches (!autobalance, !mmrbalance) --------------------------
+    def chat_switch(self, command: str, word: str, by: str) -> tuple:
+        """``!autobalance on|off`` / ``!mmrbalance on|off`` typed by ``by``.  Returns
+        (changed, line): changed = True and the line for everybody, or False and a line
+        for the one who typed it (the state, or why nothing was done).  What is switched is
+        the same thing the Players tab shows, and it stays that way until somebody
+        switches it back (Dale 2026-12-11)."""
+        word = str(word or "").strip().lower()
+        mmr = command == "!mmrbalance"
+        what = "MMR balance" if mmr else "Auto-balance"
+        is_on = (self.mode == MODE_WOLFRAT and self.balancer.skill_on) if mmr else self.mode != MODE_OFF
+        if word not in ("on", "off"):
+            if mmr and self.balancer.skill_on and self.mode != MODE_WOLFRAT:
+                return False, "MMR balance is OFF: auto-balance is off."
+            return False, f"{what} is {'ON' if is_on else 'OFF'}. {command} on / off"[:59]
+        want = word == "on"
+        if mmr:
+            if want and self.mode != MODE_WOLFRAT:
+                return False, "Turn auto-balance on first: !autobalance on"
+            if want == self.balancer.skill_on:
+                return False, f"{what} is already {'ON' if want else 'OFF'}."
+            self.skill_box.setChecked(want)            # saves, resets a running warning
+        else:
+            if want == is_on:
+                return False, f"{what} is already {'ON' if want else 'OFF'}."
+            target = self.last_on if want else MODE_OFF
+            self.mode_combo.setCurrentIndex(self.mode_combo.findData(target))
+        return True, f"{what} {'ON' if want else 'OFF'} by {by}"[:59]
 
     # ---- feeding --------------------------------------------------------------------
     def _team_game(self) -> bool:

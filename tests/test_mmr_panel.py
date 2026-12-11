@@ -66,7 +66,7 @@ def test_unticking_turns_it_off_says_so_and_is_remembered(tmp_path):
     assert collector.enabled is False
     assert panel.status_lbl.text() == "Off: no match records are being kept."
     with open(os.path.join(str(tmp_path), SETTINGS_FILE)) as f:
-        assert json.load(f) == {"enabled": False}
+        assert json.load(f) == {"enabled": False, "team_play": True, "maps_out": []}
     again, again_collector = panel_in(tmp_path)
     assert again_collector.enabled is False and not again.keep_box.isChecked()
 

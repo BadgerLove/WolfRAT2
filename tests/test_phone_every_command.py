@@ -9,6 +9,7 @@ A command added to WolfRAT must be added to PHONE (or PLAYERS_ONLY) below:
 the lists are checked against the Mods tab's own, the ranks table, the
 command reference, !mycmd and the phone page's command list.
 """
+import tempfile
 import re
 from pathlib import Path
 from types import SimpleNamespace
@@ -155,6 +156,25 @@ def blood_moon(rig):
     assert rig.server.chat == ["Sky: Blood Moon for 10 min."]
 
 
+def balance_first(rig):
+    """The Players tab's Team Balance row, with WolfRAT's own balance chosen."""
+    from wolfrat import auto_balance
+    from wolfrat.auto_balance_panel import AutoBalancePanel
+    folder = tempfile.mkdtemp(prefix="wolfrat-balance-test-")
+    panel = AutoBalancePanel(folder, say=lambda text: None, move=lambda player, team: None,
+                             set_jo_balance=lambda on: None)
+    panel.mode_combo.setCurrentIndex(panel.mode_combo.findData(auto_balance.MODE_WOLFRAT))
+    rig.tab.auto_balance_panel = panel
+
+
+def balance_is(ab_off=False, mmr_off=False):
+    def check(rig):
+        panel = rig.tab.auto_balance_panel
+        assert (panel.mode == "off") is ab_off and (not panel.balancer.skill_on) is mmr_off
+        assert rig.server.calls == []
+    return check
+
+
 # command: (what is typed on the phone, how it shows it reached its handler[, set up first])
 PHONE = {
     "!warn": ("!warn Griefer stop that", player_call("warn_player", "Griefer", "stop that")),
@@ -184,6 +204,10 @@ PHONE = {
     "!startgame": ("!startgame", game_started),
     "!mixteams": ("!mixteams", server_call("shuffle_teams")),
     "!balanceteams": ("!balanceteams", server_call("mix_teams")),
+    "!autobalance": ("!autobalance off", both(says("Auto-balance OFF by Web Admin"), balance_is(ab_off=True)),
+                     balance_first),
+    "!mmrbalance": ("!mmrbalance off", both(says("MMR balance OFF by Web Admin"), balance_is(mmr_off=True)),
+                    balance_first),
     "!time": ("!time 1830", both(
         server_call("set_time_of_day", "1830"), says("Time set to 18:30"))),
     "!gametime": ("!gametime 30", both(

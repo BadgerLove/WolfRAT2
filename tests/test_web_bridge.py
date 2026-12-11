@@ -445,11 +445,13 @@ def test_the_snapshot_carries_the_rating_from_the_match_records(qtbot):
         asked.append(name)
         return {"Alice": "1086"}.get(name, "NEW")
 
-    records = types.SimpleNamespace(rating_text=rating_text)
+    records = types.SimpleNamespace(rating_text=rating_text,
+                                    rating_parts=lambda name: "combat 1034, team play +52" if name == "Alice" else None)
     bridge, _window, web = make_bridge(match_records_panel=records)
     bridge.publish()
     players = web.desktop_state["players"]
     assert players["alice"]["mmr"] == "1086"
+    assert players["alice"]["mmr_parts"] == "combat 1034, team play +52"
     assert asked and all(isinstance(name, str) for name in asked)
     for key, row in players.items():
         if key != "alice":

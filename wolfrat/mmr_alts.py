@@ -16,6 +16,11 @@ on one network (a household, a LAN centre).  The owner can still link them by ha
   chain through a third name brings them together again.
 * *together* - linked by hand, for an alt the network does not show.
 
+**History.**  Every link made and undone is written down with its date, automatic ones too
+(``AltBook.note``), so "why did my rating change" always has an answer.  Nothing is lost by a
+link: kills stay stored under the name that made them and the ratings are worked out fresh
+each time, so a separated name gets exactly the rating it would have had alone.
+
 Pure rules and a small settings file here; no Qt, no Windows calls.  The collector's thread
 builds the groups (``build``) each time the ratings are worked out; the window only ever
 changes the ``AltBook``.
@@ -26,6 +31,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Iterable, Mapping, Optional
 
@@ -33,6 +39,10 @@ SETTINGS_FILE = "wolfrat_alts.json"
 TOGETHER_SECONDS = 180.0      # on the server at the same time this long = two people
                               # (a rejoin while the old copy hangs overlaps for up to 2 minutes)
 AUTO, MANUAL = "same network", "linked by you"
+# What the history says (a complete record of every link made and undone).
+H_AUTO, H_LINK, H_APART, H_BACK = ("linked automatically (same network)", "linked by you",
+                                   "separated by you", "your word taken back")
+HISTORY_KEPT = 2000
 _COLOUR = re.compile(r"<c[0-9A-Fa-f]{3,6}>|</>")
 
 
@@ -87,11 +97,14 @@ def seen_together(db, pairs: Iterable, now: float) -> set:
 class AltBook:
     """The pairs the owner has set: kept apart, or linked by hand.  Any thread may read it."""
 
-    def __init__(self, path: Optional[str] = None) -> None:
+    def __init__(self, path: Optional[str] = None, clock=time.time) -> None:
         self._path = path
+        self._clock = clock
         self._lock = threading.Lock()
         self._apart: set = set()
         self._together: set = set()
+        self._history: list = []            # [when, what, name, other name], oldest first
+        self._known: set = set()            # names whose automatic link is already in the history
         self.version = 0                    # goes up with every change: time to work the ratings out again
         self._load()
 
@@ -110,6 +123,13 @@ class AltBook:
                 if isinstance(entry, (list, tuple)) and len(entry) == 2 and key(entry[0]) != key(entry[1]):
                     into.add(pair(entry[0], entry[1]))
         self._together -= self._apart
+        for entry in data.get("history") or ():
+            if isinstance(entry, (list, tuple)) and len(entry) == 4:
+                try:
+                    self._history.append([float(entry[0]), str(entry[1]), str(entry[2]), str(entry[3])])
+                except (TypeError, ValueError):
+                    pass
+        self._known = {key(name) for name in data.get("known") or () if isinstance(name, str)}
 
     def _save(self) -> None:
         if not self._path:
@@ -117,32 +137,60 @@ class AltBook:
         try:
             with open(self._path, "w", encoding="utf-8") as f:
                 json.dump({"apart": sorted(map(list, self._apart)),
-                           "together": sorted(map(list, self._together))}, f, indent=2)
+                           "together": sorted(map(list, self._together)),
+                           "known": sorted(self._known),
+                           "history": self._history[-HISTORY_KEPT:]}, f, indent=2)
         except OSError:
             pass
 
-    def _change(self, add: Optional[set], drop: tuple, value: tuple) -> None:
+    def _change(self, add: Optional[set], drop: tuple, value: tuple, what: str) -> None:
         with self._lock:
             for group in drop:
                 group.discard(value)
             if add is not None:
                 add.add(value)
+            self._history.append([self._clock(), what, value[0], value[1]])
             self.version += 1
             self._save()
 
     def separate(self, a, b) -> None:
         """These two are different people."""
         if key(a) != key(b):
-            self._change(self._apart, (self._together,), pair(a, b))
+            self._change(self._apart, (self._together,), pair(a, b), H_APART)
 
     def link(self, a, b) -> None:
         """These two are the same player."""
         if key(a) != key(b):
-            self._change(self._together, (self._apart,), pair(a, b))
+            self._change(self._together, (self._apart,), pair(a, b), H_LINK)
 
     def forget(self, a, b) -> None:
         """Take the owner's word on these two away: back to what the network says."""
-        self._change(None, (self._apart, self._together), pair(a, b))
+        self._change(None, (self._apart, self._together), pair(a, b), H_BACK)
+
+    def note(self, links: "Links") -> None:
+        """Write down the automatic links in ``links`` that are not in the history yet (the
+        collector calls this each time it has worked the groups out).  A name that is no
+        longer linked is forgotten, so a later link is written down again."""
+        linked = {}
+        for main, names in links.groups:
+            for name, why in names:
+                if name != main and why == AUTO:
+                    linked[name] = main
+        with self._lock:
+            new = sorted(name for name in linked if name not in self._known)
+            gone = self._known - set(linked)
+            if not new and not gone:
+                return
+            now = self._clock()
+            for name in new:
+                self._history.append([now, H_AUTO, name, linked[name]])
+            self._known = set(linked)
+            self._save()
+
+    def history(self) -> list:
+        """[(when, what, name, other name)], newest first."""
+        with self._lock:
+            return [tuple(entry) for entry in reversed(self._history)]
 
     def snapshot(self) -> tuple:
         with self._lock:
@@ -235,4 +283,4 @@ def from_db(db, book: AltBook, weight: Mapping, now: float) -> Links:
 
 
 __all__ = ["AltBook", "Links", "build", "from_db", "ip_pairs", "seen_together", "pair", "plain", "key",
-           "SETTINGS_FILE", "TOGETHER_SECONDS", "AUTO", "MANUAL"]
+           "SETTINGS_FILE", "TOGETHER_SECONDS", "AUTO", "MANUAL", "H_AUTO", "H_LINK", "H_APART", "H_BACK"]

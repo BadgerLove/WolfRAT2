@@ -38,7 +38,7 @@ import threading
 import time
 from typing import Callable, Optional
 
-from wolfrat import jo_players, mmr_alts, mmr_core, mmr_rating, server_process
+from wolfrat import jo_players, mmr_alts, mmr_core, mmr_rating, mmr_teamplay, server_process
 from wolfrat.mmr_rating import Ratings
 from wolfrat.memory_feed import chat_code_matches
 from wolfrat.mmr_core import COUNTERS, Frame, Player
@@ -407,6 +407,13 @@ class MatchCollector:
         self.names: dict = {}         # name_lower -> the name as the player writes it (last fit)
         self._alts_version = -1
         self._ip_rows = -1
+        # What goes into the rating (the Match records box sets these through configure()).
+        self.team_play = True         # revives and zone captures count (mmr_teamplay.py)
+        self.maps_out: frozenset = frozenset()     # map file names (lower case) left out of the rating
+        self._settings_version = 0
+        self._rated_settings = -1
+        self.team_stats: dict = {}    # main name -> [seconds, revives, captures] (last fit)
+        self.map_kills: dict = {}     # map file name -> kills kept on it (last fit; for the Maps window)
         self.enabled = True
         self.status = "Not started."
 
@@ -467,15 +474,32 @@ class MatchCollector:
         records open and after each round that closes; a failure keeps the last ones."""
         self._rated_round = self._tracker.closed
         self._alts_version = self.alts.version
+        self._rated_settings = self._settings_version
+        team_play, maps_out = self.team_play, self.maps_out
         try:
             self._ip_rows = self._count_ip_rows()
-            duels = mmr_rating.load_duels(self._db)
+            duels = mmr_rating.load_duels(self._db, maps_out)
             links = mmr_alts.from_db(self._db, self.alts, mmr_rating.duel_counts(duels), self._clock())
-            ratings = Ratings.from_duels(duels, before=self.ratings, main=links.main)
+            stats = mmr_teamplay.load(self._db, links.main, maps_out)
+            team = mmr_teamplay.points(stats) if team_play else None
+            ratings = Ratings.from_duels(duels, before=self.ratings, main=links.main, team=team)
             names = dict(self._db.execute('SELECT name_lower, name FROM players'))
-            self.names, self.links, self.ratings = names, links, ratings
+            map_kills = dict(self._db.execute(
+                "SELECT r.mission, COUNT(*) FROM kills k JOIN rounds r ON r.id = k.round_id"
+                " WHERE k.how = 'kill' AND r.mission <> '' GROUP BY r.mission"))
+            self.names, self.links, self.team_stats, self.map_kills = names, links, stats, map_kills
+            self.ratings = ratings
+            self.alts.note(links)
         except Exception as exc:
             self._say('match records: the ratings could not be worked out (%r)' % (exc,))
+
+    def configure(self, team_play: Optional[bool] = None, maps_out=None) -> None:
+        """What goes into the rating; the ratings are worked out again within a second or two."""
+        if team_play is not None:
+            self.team_play = bool(team_play)
+        if maps_out is not None:
+            self.maps_out = frozenset(str(name).lower() for name in maps_out if str(name).strip())
+        self._settings_version += 1
 
     def _count_ip_rows(self) -> int:
         return self._db.execute('SELECT COUNT(*) FROM player_ips').fetchone()[0]
@@ -483,7 +507,8 @@ class MatchCollector:
     def _rating_is_stale(self) -> bool:
         """A round has just been kept, the owner has changed a link, or a name has joined from a
         network not seen with it before (a new account, perhaps: it gets its player's rating now)."""
-        if self._tracker.closed is not self._rated_round or self.alts.version != self._alts_version:
+        if (self._tracker.closed is not self._rated_round or self.alts.version != self._alts_version
+                or self._settings_version != self._rated_settings):
             return True
         try:
             return self._count_ip_rows() != self._ip_rows

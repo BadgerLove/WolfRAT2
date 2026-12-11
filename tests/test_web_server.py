@@ -130,6 +130,7 @@ class WebStateTests(unittest.TestCase):
                 "rank": None,
                 "xp": None,
                 "mmr": None,
+                "mmr_parts": None,
                 "country": None,
                 "time_on_min": None,
                 "ping_band": None,

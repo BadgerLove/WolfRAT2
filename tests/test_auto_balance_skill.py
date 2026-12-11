@@ -472,9 +472,79 @@ def test_panel_rating_balance_is_on_by_default_at_50_and_only_live_with_wolfrats
     panel.skill_box.setChecked(True)
     panel.trigger_spin.setValue(45)
 
-    assert rig.saved() == {"mode": "wolfrat", "gap": 2, "skill": True, "trigger": 45}
+    assert rig.saved() == {"mode": "wolfrat", "gap": 2, "skill": True, "trigger": 45, "last_on": "wolfrat"}
     again = rig.build()
     assert again.balancer.trigger == 45 and again.skill_box.isChecked() and again.mode == ab.MODE_WOLFRAT
+
+
+# ---- the moderators' switches: !autobalance and !mmrbalance ---------------------------------------
+
+def test_autobalance_off_and_on_changes_what_the_players_tab_shows_and_stays(tmp_path):
+    rig = PanelRig(tmp_path)
+    panel = rig.panel
+    panel.mode_combo.setCurrentIndex(panel.mode_combo.findData(ab.MODE_WOLFRAT))
+
+    assert panel.chat_switch("!autobalance", "", "Ham") == (False, "Auto-balance is ON. !autobalance on / off")
+    assert panel.chat_switch("!autobalance", "OFF", "Ham") == (True, "Auto-balance OFF by Ham")
+    assert panel.mode == ab.MODE_OFF and panel.mode_combo.currentData() == ab.MODE_OFF
+    assert rig.saved()["mode"] == "off" and rig.saved()["last_on"] == "wolfrat"
+    assert panel.chat_switch("!autobalance", "off", "Ham") == (False, "Auto-balance is already OFF.")
+    assert rig.build().mode == ab.MODE_OFF                               # still off after a restart
+
+    assert panel.chat_switch("!autobalance", "on", "Ham") == (True, "Auto-balance ON by Ham")
+    assert panel.mode == ab.MODE_WOLFRAT
+    assert panel.chat_switch("!autobalance", "maybe", "Ham")[0] is False
+
+
+def test_autobalance_on_goes_back_to_the_kind_the_owner_had(tmp_path):
+    rig = PanelRig(tmp_path)
+    panel = rig.panel
+    panel.mode_combo.setCurrentIndex(panel.mode_combo.findData(ab.MODE_JOINTOPS))
+
+    panel.chat_switch("!autobalance", "off", "Ham")
+    assert panel.mode == ab.MODE_OFF
+    panel.chat_switch("!autobalance", "on", "Ham")
+
+    assert panel.mode == ab.MODE_JOINTOPS
+
+
+def test_mmrbalance_switches_only_the_rating_swaps(tmp_path):
+    rig = PanelRig(tmp_path)
+    panel = rig.panel
+    assert panel.chat_switch("!mmrbalance", "", "Ham") == (False, "MMR balance is OFF: auto-balance is off.")
+    assert panel.chat_switch("!mmrbalance", "on", "Ham") == (False, "Turn auto-balance on first: !autobalance on")
+
+    panel.mode_combo.setCurrentIndex(panel.mode_combo.findData(ab.MODE_WOLFRAT))
+    assert panel.chat_switch("!mmrbalance", "", "Ham") == (False, "MMR balance is ON. !mmrbalance on / off")
+    assert panel.chat_switch("!mmrbalance", "on", "Ham") == (False, "MMR balance is already ON.")
+    assert panel.chat_switch("!mmrbalance", "off", "A Very Long Moderator Name 12345") == (
+        True, "MMR balance OFF by A Very Long Moderator Name 12345")
+    assert not panel.skill_box.isChecked() and panel.balancer.skill_on is False and panel.mode == ab.MODE_WOLFRAT
+    assert rig.saved()["skill"] is False
+    assert rig.build().balancer.skill_on is False                        # still off after a restart
+    assert panel.chat_switch("!mmrbalance", "on", "Ham") == (True, "MMR balance ON by Ham")
+    assert panel.skill_box.isChecked()
+
+
+def test_mmrbalance_off_during_the_warning_calls_the_swap_off(tmp_path):
+    rig = PanelRig(tmp_path)
+    panel = rig.panel
+    panel.mode_combo.setCurrentIndex(panel.mode_combo.findData(ab.MODE_WOLFRAT))
+    rig.poll()
+    rig.poll(ab.SETTLE_SECONDS)
+    assert panel.balancer.state == "countdown"
+
+    assert panel.chat_switch("!mmrbalance", "off", "Ham")[0] is True
+    rig.poll(ab.COUNTDOWN_SECONDS)
+    rig.poll(60)
+
+    assert rig.moved == [] and panel.balancer.state == "idle"
+
+
+def test_every_switch_line_fits_the_chat():
+    assert all(len(line) <= ab.CHAT_LIMIT for line in (
+        "MMR balance is OFF: auto-balance is off.", "MMR balance is OFF. !mmrbalance on / off",
+        "Turn auto-balance on first: !autobalance on", "Auto-balance OFF by " + "N" * 32))
 
 
 def test_panel_reads_an_old_settings_file_and_a_silly_figure(tmp_path):

@@ -2036,6 +2036,7 @@ class WolfWebServer:
                 'rank': extra.get('rank'),
                 'xp': extra.get('xp'),
                 'mmr': extra.get('mmr'),
+                'mmr_parts': extra.get('mmr_parts'),
                 'country': extra.get('country'),
                 'time_on_min': extra.get('time_on_min'),
                 'ping_band': web_state.ping_band(player.ping),

@@ -113,7 +113,9 @@ def test_the_book_remembers_and_the_last_word_wins(tmp_path):
     book.forget("rr", "elk road")
     assert AltBook(path).snapshot() == (frozenset({("a-99", "solo")}), frozenset())
     with open(path, encoding="utf-8") as f:
-        assert json.load(f) == {"apart": [["a-99", "solo"]], "together": []}
+        saved = json.load(f)
+    assert (saved["apart"], saved["together"]) == ([["a-99", "solo"]], [])
+    assert [entry[1] for entry in saved["history"]] == [ma.H_APART, ma.H_LINK, ma.H_LINK, ma.H_APART, ma.H_BACK]
 
 
 def test_a_name_with_itself_and_a_broken_file_do_nothing(tmp_path):

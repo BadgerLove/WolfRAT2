@@ -21,6 +21,13 @@ used.  Leaving out kills on players who had been alive under 3 s changed nothing
 the text is "NEW".  The same idea as the "provisional" ratings other games use: the number is
 there, but not sure enough to show or to rank by.
 
+**Maps left out.**  The owner can leave maps out of the rating (``load_duels(maps_out)``): on
+our server DM-RedneckChristmas, a knife map that was 23 % of every kill (31 % by knife, 7.7 m
+apart on average).  Rating without it called the other maps' duels and rounds just as well.
+
+**Team play.**  Revives and zone captures are a second, limited part of the number
+(mmr_teamplay.py): ``value`` = the duel fit (``combat``) + ``team``.
+
 **Linked names.**  A player's names are rated as one (mmr_alts.py says which names belong
 together): every name's duels are counted for the group's main name, and every name shows the
 group's rating.  So a new account has its player's rating at once, not an hour as NEW.
@@ -54,14 +61,27 @@ NEW_TEXT = "NEW"
 # our records (47 team rounds, 2026-12-11) calling winners went from 38 right at 0 to 40 at 50.
 NEW_MARGIN = 50.0
 
-DUELS_SQL = ("SELECT killer_lower, victim_lower, COUNT(*) FROM kills"
-             " WHERE how = 'kill' AND killer_lower <> '' AND victim_lower <> ''"
-             " AND killer_lower <> victim_lower GROUP BY killer_lower, victim_lower")
+DUELS_SQL = ("SELECT k.killer_lower, k.victim_lower, COUNT(*) FROM kills k"
+             " LEFT JOIN rounds r ON r.id = k.round_id"
+             " WHERE k.how = 'kill' AND k.killer_lower <> '' AND k.victim_lower <> ''"
+             " AND k.killer_lower <> k.victim_lower%s GROUP BY k.killer_lower, k.victim_lower")
 
 
-def load_duels(db) -> dict:
-    """{(killer, victim): how many times} from the match records (names in lower case)."""
-    return {(killer, victim): int(count) for killer, victim, count in db.execute(DUELS_SQL)}
+def maps_clause(maps_out, column: str = "r.mission") -> tuple:
+    """(SQL, values) that leaves out the rounds played on ``maps_out`` (map file names in any
+    case).  A kill between rounds has no map and is kept."""
+    maps = sorted({str(name).lower() for name in maps_out or () if str(name).strip()})
+    if not maps:
+        return "", []
+    marks = ",".join("?" * len(maps))
+    return " AND (%s IS NULL OR LOWER(%s) NOT IN (%s))" % (column, column, marks), maps
+
+
+def load_duels(db, maps_out=()) -> dict:
+    """{(killer, victim): how many times} from the match records (names in lower case), without
+    the maps the owner has left out of the rating (a knife map, say)."""
+    clause, values = maps_clause(maps_out)
+    return {(killer, victim): int(count) for killer, victim, count in db.execute(DUELS_SQL % clause, values)}
 
 
 def duel_counts(duels: Mapping) -> dict:
@@ -136,24 +156,44 @@ class Ratings:
     """One finished fit.  Never changed after it is made, so any thread may read it."""
 
     def __init__(self, strength: Optional[Mapping] = None, duels: Optional[Mapping] = None,
-                 min_duels: int = MIN_DUELS, main: Optional[Mapping] = None) -> None:
+                 min_duels: int = MIN_DUELS, main: Optional[Mapping] = None,
+                 team: Optional[Mapping] = None) -> None:
         self._strength = dict(strength or {})
         self._duels = dict(duels or {})
         self._min = min_duels
         self._main = dict(main or {})       # name -> its player's main name (linked names)
-        self._points = {name: points(value) for name, value in self._strength.items()}
+        self._team = {name: int(round(value)) for name, value in (team or {}).items()}   # mmr_teamplay.py
+        self._combat = {name: points(value) for name, value in self._strength.items()}
+        self._points = {name: value + self._team.get(name, 0) for name, value in self._combat.items()}
 
     @classmethod
     def from_duels(cls, duels: Mapping, before: Optional["Ratings"] = None,
-                   main: Optional[Mapping] = None) -> "Ratings":
-        """Fitted on ``duels`` (as ``load_duels`` gives them), linked names rated as one."""
+                   main: Optional[Mapping] = None, team: Optional[Mapping] = None) -> "Ratings":
+        """Fitted on ``duels`` (as ``load_duels`` gives them), linked names rated as one.
+        ``team`` ({main name: points}) is the team play part, added on top of the fit."""
         strength, count = fit(group_duels(duels, main),
                               start=before._strength if before is not None else None)
-        return cls(strength, count, main=main)
+        return cls(strength, count, main=main, team=team)
 
     @classmethod
-    def from_db(cls, db, before: Optional["Ratings"] = None, main: Optional[Mapping] = None) -> "Ratings":
-        return cls.from_duels(load_duels(db), before=before, main=main)
+    def from_db(cls, db, before: Optional["Ratings"] = None, main: Optional[Mapping] = None,
+                maps_out=()) -> "Ratings":
+        return cls.from_duels(load_duels(db, maps_out), before=before, main=main)
+
+    def combat(self, name: str) -> int:
+        """The duel part of the number (1000 for somebody never seen)."""
+        return self._combat.get(self.key(name), int(AVERAGE))
+
+    def team(self, name: str) -> int:
+        """The team play part: points added (or taken off) for revives and zone captures."""
+        return self._team.get(self.key(name), 0)
+
+    def parts_text(self, name: str) -> Optional[str]:
+        """"combat 1103, team play +52" for a rated player with a team play part, else None."""
+        team = self.team(name)
+        if not team or not self.rated(name):
+            return None
+        return "combat %d, team play %+d" % (self.combat(name), team)
 
     def key(self, name: str) -> str:
         name = str(name).lower()            # mmr_core's key (name_lower)
@@ -175,9 +215,10 @@ class Ratings:
         return self._points.get(self.key(name)) if self.rated(name) else None
 
     def raw(self, name: str) -> int:
-        """The number even for a NEW player (1000 for somebody never seen): for balancing
-        later, never for showing."""
-        return self._points.get(self.key(name), int(AVERAGE))
+        """The number even for a NEW player (1000 for somebody never seen): for balancing,
+        never for showing.  Team play counts for a player who has no duel yet, too."""
+        key = self.key(name)
+        return self._points.get(key, int(AVERAGE) + self._team.get(key, 0))
 
     def balance(self, name: str) -> float:
         """The rating the team balance uses: ``raw`` less NEW_MARGIN for somebody never seen,
@@ -188,6 +229,10 @@ class Ratings:
     def text(self, name: str) -> str:
         value = self.value(name)
         return NEW_TEXT if value is None else str(value)
+
+    def players(self) -> list:
+        """Every player with a duel (main names), rated or not."""
+        return list(self._duels)
 
     def known(self) -> int:
         """How many players have a number that is shown."""

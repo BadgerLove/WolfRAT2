@@ -65,6 +65,9 @@ PERMISSION_GROUPS = (
         ("swap", "!swap - move a player to the other team", ("!swap",)),
         ("mixteams", "!mixteams - shuffle everyone", ("!mixteams",)),
         ("balanceteams", "!balanceteams - even the teams up", ("!balanceteams",)),
+        # Added 2026-12-11: off for every rank, Admin too, until the owner ticks them.
+        ("autobalance", "!autobalance on / off - the automatic team balance", ("!autobalance",)),
+        ("mmrbalance", "!mmrbalance on / off - balancing by player rating (MMR)", ("!mmrbalance",)),
     )),
     ("Players", (
         ("warn", "!warn - warn a player", ("!warn",)),

@@ -137,7 +137,10 @@ def test_admin_is_an_ordinary_rank_it_can_be_unticked_renamed_and_deleted(tmp_pa
     boxes = panel._perm_boxes
     assert all(box.isEnabled() for box in boxes.values())
     # On a server from before, Admin still has everything it had; !mod is new and off.
-    assert all(box.isChecked() for key, box in boxes.items() if key != "mod")
+    # commands added after Admin stopped being built in start unticked, for Admin too
+    later = ("mod", "autobalance", "mmrbalance")
+    assert all(box.isChecked() for key, box in boxes.items() if key not in later)
+    assert not any(boxes[key].isChecked() for key in later)
     assert not boxes["mod"].isChecked()
     assert panel.rename_rank_btn.isEnabled() and panel.delete_rank_btn.isEnabled()
     assert "always has every command" not in panel.rank_hint.text()

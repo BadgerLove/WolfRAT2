@@ -795,7 +795,8 @@ test('the rating (MMR) shows beside the rank: a number, NEW, or nothing', async 
     const page = await signedInPage(stateWith({
         features: ALL_FEATURES,
         players: [
-            {id: 7, name: 'Alice', team: '1', kills: '3', deaths: '1', ping: '40', rank: 'Sergeant', mmr: '1086'},
+            {id: 7, name: 'Alice', team: '1', kills: '3', deaths: '1', ping: '40', rank: 'Sergeant', mmr: '1086',
+             mmr_parts: 'combat 1034, team play +52'},
             {id: 8, name: 'Fresh', team: '2', kills: '0', deaths: '0', ping: '50', rank: 'Recruit', mmr: 'NEW'},
             {id: 9, name: 'NoRecords', team: '2', kills: '0', deaths: '0', ping: '60', rank: 'Recruit', mmr: null},
             {id: 10, name: 'Evil', team: '1', kills: '0', deaths: '0', ping: '70', mmr: '<b>9</b>'},
@@ -812,6 +813,7 @@ test('the rating (MMR) shows beside the rank: a number, NEW, or nothing', async 
     page.run(`openPlayerSheet(7, 'Alice')`);
     let sheet = page.el('sheet-body').innerHTML;
     assert(sheet.includes('<span class="rk">Sergeant</span> <span class="rk mm">MMR 1086</span>'), sheet);
+    assert(sheet.includes('combat 1034, team play +52'), sheet);
     page.run(`openPlayerSheet(8, 'Fresh')`);
     assert(page.el('sheet-body').innerHTML.includes('<span class="rk mm">MMR NEW</span>'));
     page.run(`openPlayerSheet(9, 'NoRecords')`);

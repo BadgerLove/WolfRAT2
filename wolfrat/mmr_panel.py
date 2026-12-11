@@ -26,7 +26,11 @@ class MatchRecordsPanel(QGroupBox):
         super().__init__("Match records", parent)
         self._path = os.path.join(folder, SETTINGS_FILE)
         self.collector = collector if collector is not None else MatchCollector(folder, log=log, quiet=quiet)
-        self.collector.enabled = self._load().get("enabled", True) is not False
+        settings = self._load()
+        self.collector.enabled = settings.get("enabled", True) is not False
+        self.team_play = settings.get("team_play", True) is not False
+        self.maps_out = sorted({str(name).lower() for name in settings.get("maps_out") or () if str(name).strip()})
+        self._configure()
         self._build()
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.refresh_status)
@@ -44,9 +48,16 @@ class MatchRecordsPanel(QGroupBox):
     def _save(self) -> None:
         try:
             with open(self._path, "w") as f:
-                json.dump({"enabled": self.collector.enabled}, f, indent=2)
+                json.dump({"enabled": self.collector.enabled, "team_play": self.team_play,
+                           "maps_out": self.maps_out}, f, indent=2)
         except OSError:
             pass
+
+    def _configure(self) -> None:
+        """Tell the collector what goes into the rating."""
+        configure = getattr(self.collector, "configure", None)
+        if configure is not None:
+            configure(team_play=self.team_play, maps_out=self.maps_out)
 
     # ---- UI -------------------------------------------------------------------------
     def _build(self) -> None:
@@ -61,10 +72,29 @@ class MatchRecordsPanel(QGroupBox):
             f"The records stay on this PC, in {DATABASE_FILE}. IP addresses are not stored in it.")
         self.keep_box.toggled.connect(self._toggled)
         layout.addWidget(self.keep_box)
+        self.team_box = QCheckBox("Count revives and zone captures in the rating (team play)")
+        self.team_box.setChecked(self.team_play)
+        self.team_box.setToolTip(
+            "A player who revives more, or captures more zones, per hour than the server's\n"
+            "average gets up to 60 points on top of the duel rating; one who does less loses\n"
+            "up to 60. 4 points for each revive or capture an hour above the average.\n"
+            "Team game types only. Unticked, the rating is duels alone.")
+        self.team_box.toggled.connect(self._team_toggled)
+        layout.addWidget(self.team_box)
         self.status_lbl = QLabel()
         self.status_lbl.setWordWrap(True)
         layout.addWidget(self.status_lbl)
         row = QHBoxLayout()
+        self.table_btn = QPushButton("Ratings table...")
+        self.table_btn.setToolTip("Every player's rating and what it is made of.")
+        self.table_btn.clicked.connect(self._open_table)
+        row.addWidget(self.table_btn)
+        self.maps_btn = QPushButton("Maps left out...")
+        self.maps_btn.setToolTip(
+            "Maps whose kills do not count for the rating (a knife map, say).\n"
+            "Their rounds are still kept in the match records.")
+        self.maps_btn.clicked.connect(self._open_maps)
+        row.addWidget(self.maps_btn)
         self.links_btn = QPushButton("Linked names...")
         self.links_btn.setToolTip(
             "Names that have joined from the same network are rated as one player, so a new\n"
@@ -74,6 +104,27 @@ class MatchRecordsPanel(QGroupBox):
         row.addWidget(self.links_btn)
         row.addStretch(1)
         layout.addLayout(row)
+        self.refresh_status()
+
+    def _team_toggled(self, checked: bool) -> None:
+        self.team_play = checked
+        self._save()
+        self._configure()
+
+    def _open_table(self) -> None:
+        from wolfrat.mmr_dialogs import RatingsTableDialog
+        RatingsTableDialog(self.collector, self).exec()
+
+    def _open_maps(self) -> None:
+        from wolfrat.mmr_dialogs import MapsOutDialog
+        dialog = MapsOutDialog(getattr(self.collector, "map_kills", {}) or {}, self.maps_out, self)
+        if dialog.exec():
+            self.set_maps_out(dialog.chosen())
+
+    def set_maps_out(self, maps) -> None:
+        self.maps_out = sorted({str(name).lower() for name in maps if str(name).strip()})
+        self._save()
+        self._configure()
         self.refresh_status()
 
     def _open_links(self) -> None:
@@ -97,11 +148,18 @@ class MatchRecordsPanel(QGroupBox):
             linked = ratings.linked()
             if linked:
                 text += " %d with linked names." % linked
+        if self.maps_out:
+            text += "\nLeft out of the rating: %s." % ", ".join(self.maps_out)
         self.status_lbl.setText(text)
 
     def rating_text(self, name: str):
         """The number, "NEW", or None when there are no ratings (the web admin shows it)."""
         return self.collector.rating_text(name)
+
+    def rating_parts(self, name: str):
+        """"combat 1103, team play +52" or None (the web admin's player sheet shows it)."""
+        ratings = getattr(self.collector, "ratings", None)
+        return ratings.parts_text(name) if ratings is not None else None
 
     def balance_rating(self, name: str):
         """The rating the team balance uses, None with no ratings (auto_balance.py)."""

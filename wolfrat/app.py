@@ -7235,7 +7235,8 @@ class ModsTab(QWidget):
             '!warn', '!kick', '!ban', '!unban', '!swap', '!kill', '!next', '!map',
             '!setnext', '!add', '!remove', '!1', '!2', '!3', '!4', '!5',
             '!startvote', '!startgame', '!mixteams', '!balanceteams', '!time',
-            '!gametime', '!mod', '!unmod', *weather.CHAT_COMMANDS,
+            '!gametime', '!mod', '!unmod', '!autobalance', '!mmrbalance',
+            *weather.CHAT_COMMANDS,
         }
 
     @staticmethod
@@ -7580,6 +7581,8 @@ class ModsTab(QWidget):
             ("!swap <player>", "Move a player to the other team (swaps, then kills)", False),
             ("!mixteams", "Randomly shuffle everyone", False),
             ("!balanceteams", "Move players off the bigger team", False),
+            ("!autobalance on | off", "The automatic team balance; stays as set until switched back", False),
+            ("!mmrbalance on | off", "Balancing by player rating (MMR); stays as set until switched back", False),
         )),
         ("Players (mods)", (
             ("!warn <player> [reason]", "Warn a player in chat", False),
@@ -8541,6 +8544,20 @@ class ModsTab(QWidget):
                 ),
                 "Moderator team balance",
             )
+
+        elif cmd in ('!autobalance', '!mmrbalance'):
+            # The same two switches as in the Players tab (auto_balance_panel.py).
+            panel = getattr(self, 'auto_balance_panel', None)
+            if panel is None:
+                refuse("Team balance is not available here.", "Send balance refusal")
+                return
+            changed, line = panel.chat_switch(cmd, args[0] if args else '', display_name)
+            if changed:
+                self.mod_log.addItem(f"[{now}] {sender}: {line}")
+                wire_log(f"[BALANCE] {cmd} by {sender}: {line}")
+                self._send_mod_chat(line, "Send balance switch")
+            else:
+                refuse(line, "Send balance state")
 
         elif cmd == '!time':
             if sender not in self.mods and sender != 'web_admin':
@@ -11607,6 +11624,7 @@ class MainWindow(QMainWindow):
         self.auto_balance_panel.minutes_left_source = lambda: web_state.parse_gametime(
             (getattr(self.server, "game_settings", None) or {}).get("gametime"))[0]
         self.players_tab.balance_layout.addWidget(self.auto_balance_panel)
+        self.mods_tab.auto_balance_panel = self.auto_balance_panel     # !autobalance / !mmrbalance
 
         # Stats back for a player who drops and rejoins.
         def _keep_stats_log(text):
