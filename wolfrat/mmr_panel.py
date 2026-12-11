@@ -165,6 +165,10 @@ class MatchRecordsPanel(QGroupBox):
         """The rating the team balance uses, None with no ratings (auto_balance.py)."""
         return self.collector.balance_rating(name)
 
+    def round_state(self):
+        """((kills, kills), (zones, zones)) by side for the round being kept, or None."""
+        return self.collector.round_state()
+
     def round_now(self):
         """(round id, seconds since it started) or None."""
         return self.collector.round_now()

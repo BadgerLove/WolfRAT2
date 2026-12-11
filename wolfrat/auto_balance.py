@@ -40,6 +40,22 @@ trigger starts at 50 (the owner can set 15 to 100).  So:
 * no rating swap is started with under END_HOLD_MINUTES left.
 
 Without ratings (WolfRAT on another PC, no match records) nothing changes: random picks.
+
+Four changes after the first evening it ran with players (2026-12-11, Dale: "it just swapped
+their best player to my side and they are losing").  At 9 v 10 with the two sides' ratings
+level, the one extra player alone made a score of 51; the only swap that cancels that on
+teams of that size is the best player for the worst, so their best player came over - to the
+side that already held more zones and had more kills.  A player then rejoined onto the
+stronger side and nothing could be put right, because of the one-swap limit.  So:
+
+* an extra player counts PLAYER_POINTS only on a side of FULL_VALUE_SIDE players or fewer
+  (the size the 50 was measured at) and less in proportion on bigger teams: about 24 at 9 v 10;
+* a difference in numbers alone never starts a rating swap: the sides' average ratings must
+  also be MIN_AVERAGE_GAP apart, the same way round as the score;
+* the side that is winning the round (``round_leader``: more zones and not behind on kills,
+  or more kills where there are no zones) is never made stronger;
+* after a swap, one more is allowed in the same round, only once the score is past
+  CORRECTION_SCORE (somebody joined and upset it).
 """
 
 from __future__ import annotations
@@ -68,7 +84,14 @@ COUNTDOWN_SECONDS = 30     # warning -> move, as Dale asked
 COOLDOWN_SECONDS = 120     # after a balance, let the moves settle before looking again
 CHAT_LIMIT = MAX_CHAT_LEN   # 59: JO cuts every line there
 CANCEL_LINE = "Teams are even again - auto-balance cancelled"
-PLAYER_POINTS = 50.0       # one extra player counts like this many points of average rating
+PLAYER_POINTS = 50.0       # one extra player counts like this many points of average rating ...
+FULL_VALUE_SIDE = 4.5      # ... on a side of this many players or fewer; less in proportion on bigger teams
+MIN_AVERAGE_GAP = 20       # the sides' average ratings must be this far apart before a rating swap
+CORRECTION_SCORE = 100     # after a swap, a second one in the round only once the score is past this
+MAX_SWAPS = 2              # rating swaps in one round, the correction included
+LEAD_MIN_KILLS = 10        # a side "leads on kills" with at least this many ...
+LEAD_MIN_MARGIN = 5        # ... this many more than the other side ...
+LEAD_KILL_SHARE = 0.10     # ... and at least this share more
 DEFAULT_TRIGGER = 50       # act when the score reaches this (see the docstring: why not 30)
 FAIR_SCORE = 15            # under this a round is a coin toss: never touched
 CANCEL_MARGIN = 10         # during the warning the score must fall this far under the trigger to cancel
@@ -146,12 +169,51 @@ def side_ratings(sides: dict, rating) -> Optional[dict]:
     return out
 
 
+def player_points(first_count: int, second_count: int) -> float:
+    """What one extra player counts for on teams of this size: PLAYER_POINTS up to
+    FULL_VALUE_SIDE a side, less in proportion above it (one of ten is not one of four)."""
+    size = (first_count + second_count) / 2.0
+    if size <= FULL_VALUE_SIDE:
+        return PLAYER_POINTS
+    return PLAYER_POINTS * FULL_VALUE_SIDE / size
+
+
+def average_gap(ratings: dict) -> float:
+    """Average rating of side 1 less that of side 2 (0 when a side is empty)."""
+    if not ratings[1] or not ratings[2]:
+        return 0.0
+    return sum(ratings[1]) / len(ratings[1]) - sum(ratings[2]) / len(ratings[2])
+
+
 def score_of(first: list, second: list) -> Optional[float]:
     """The score for two lists of ratings: above zero = the first side is ahead."""
     if not first or not second:
         return None
     return (sum(first) / len(first) - sum(second) / len(second)
-            + PLAYER_POINTS * (len(first) - len(second)))
+            + player_points(len(first), len(second)) * (len(first) - len(second)))
+
+
+def round_leader(state) -> int:
+    """1 or 2 = the side winning the round as it stands, 0 = nobody clearly, or not known.
+    ``state`` = ((kills by side 1, by side 2), (zones held by side 1, by side 2)) or None.
+    With zones on the map: the side holding more of them, unless the other side leads on
+    kills.  Without: the side that leads on kills."""
+    if not state:
+        return 0
+    try:
+        (k1, k2), (z1, z2) = state
+    except (TypeError, ValueError):
+        return 0
+    big, small = max(k1, k2), min(k1, k2)
+    kill_lead = 0
+    if big >= LEAD_MIN_KILLS and big - small >= max(LEAD_MIN_MARGIN, LEAD_KILL_SHARE * big):
+        kill_lead = 1 if k1 > k2 else 2
+    if z1 + z2 > 0:
+        if z1 == z2:
+            return 0
+        zone_lead = 1 if z1 > z2 else 2
+        return zone_lead if kill_lead in (0, zone_lead) else 0
+    return kill_lead
 
 
 def best_swap(ratings: dict, keen: Optional[dict] = None) -> Optional[tuple]:
@@ -163,7 +225,7 @@ def best_swap(ratings: dict, keen: Optional[dict] = None) -> Optional[tuple]:
     if not one or not two:
         return None
     sum1, sum2, n1, n2 = sum(one), sum(two), len(one), len(two)
-    head = PLAYER_POINTS * (n1 - n2)
+    head = player_points(n1, n2) * (n1 - n2)
     keen = keen or {1: set(), 2: set()}
     found = {}                                   # volunteers used -> (abs score, score, i, j)
     for i, a in enumerate(one):
@@ -231,7 +293,8 @@ class Balancer:
     For the balance by rating the owner (auto_balance_panel) sets three sources:
     ``rating_of(name)`` -> the player's rating for balancing, None = no ratings;
     ``round_now()`` -> (round id, seconds since it started) or None = not known;
-    ``minutes_left()`` -> minutes left in the round, None = no timer / not known."""
+    ``minutes_left()`` -> minutes left in the round, None = no timer / not known;
+    ``round_state()`` -> ((kills, kills), (zones, zones)) by side, None = not known."""
 
     def __init__(self, gap: int = DEFAULT_GAP, clock: Callable[[], float] = time.time,
                  rng: Optional[random.Random] = None) -> None:
@@ -241,10 +304,11 @@ class Balancer:
         self.rating_of: Optional[Callable[[str], Optional[float]]] = None
         self.round_now: Callable[[], Optional[tuple]] = lambda: None
         self.minutes_left: Callable[[], Optional[float]] = lambda: None
+        self.round_state: Callable[[], Optional[tuple]] = lambda: None
         self._clock = clock
         self._rng = rng or random.Random()
         self._round_key = None
-        self._skill_done = False             # a rating swap has been made this round
+        self._swaps = 0                      # rating swaps made this round
         self.reset()
 
     def reset(self) -> None:
@@ -266,16 +330,31 @@ class Balancer:
         except Exception:
             info = None
         if info is not None and info[0] != self._round_key:
-            self._round_key, self._skill_done = info[0], False
+            self._round_key, self._swaps = info[0], 0
         return info
 
+    def _leader(self) -> int:
+        try:
+            return round_leader(self.round_state())
+        except Exception:
+            return 0
+
     def _skill_case(self, ratings, info, level: float, starting: bool) -> bool:
-        """True when a rating swap is wanted now: the score is at ``level`` or more and one
-        swap would bring it at least MIN_GAIN nearer zero."""
+        """True when a rating swap is wanted now: the score is at ``level`` or more, the sides'
+        averages are really apart, the side it would help is not already winning the round,
+        and one swap would bring the score at least MIN_GAIN nearer zero."""
         self.held = ""
         if not self.skill_on or ratings is None or self.score is None:
             return False
+        if self._swaps >= 1:                           # a second swap is only ever a correction
+            level = max(level, CORRECTION_SCORE if starting else CORRECTION_SCORE - CANCEL_MARGIN)
         if abs(self.score) < level:
+            if self._swaps >= 1 and abs(self.score) >= self.trigger:
+                self.held = "one rating swap already made this round"
+            return False
+        gap = average_gap(ratings)
+        if gap * self.score <= 0 or abs(gap) < (MIN_AVERAGE_GAP if starting else MIN_AVERAGE_GAP / 2.0):
+            self.held = "the ratings are close, only the numbers differ"
             return False
         if len(ratings[1]) < MIN_SIDE or len(ratings[2]) < MIN_SIDE:
             self.held = "too few players for a swap"
@@ -283,8 +362,8 @@ class Balancer:
         if info is None:
             self.held = "the round is not known yet"
             return False
-        if self._skill_done:
-            self.held = "one rating swap already made this round"
+        if self._swaps >= MAX_SWAPS:
+            self.held = "two rating swaps already made this round"
             return False
         if starting:
             try:
@@ -294,6 +373,9 @@ class Balancer:
             if left is not None and left < END_HOLD_MINUTES:
                 self.held = "the round is nearly over"
                 return False
+        if self._leader() == (2 if self.score > 0 else 1):     # the side a swap would make stronger
+            self.held = "the lower-rated side is winning the round"
+            return False
         swap = best_swap(ratings)
         if swap is None or abs(swap[0]) > abs(self.score) - MIN_GAIN:
             self.held = "no swap would make it fairer"
@@ -392,7 +474,8 @@ class Balancer:
             return [Say(CANCEL_LINE)]
         _after, i, j = swap
         first, second = sides[1][i], sides[2][j]
-        self.state, self._cooldown_until, self._skill_done = "cooldown", now + COOLDOWN_SECONDS, True
+        self.state, self._cooldown_until = "cooldown", now + COOLDOWN_SECONDS
+        self._swaps += 1
         return ([Move(first, 2), Move(second, 1)]
                 + [Say(line) for line in moved_lines([_name(first)], 2)]
                 + [Say(line) for line in moved_lines([_name(second)], 1)])

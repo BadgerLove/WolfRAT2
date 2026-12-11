@@ -57,9 +57,11 @@ class AutoBalancePanel(QWidget):
         self.rating_source: Callable[[str], Optional[float]] = lambda _name: None
         self.round_source: Callable[[], Optional[tuple]] = lambda: None
         self.minutes_left_source: Callable[[], Optional[float]] = lambda: None
+        self.round_state_source: Callable[[], Optional[tuple]] = lambda: None
         self.balancer.rating_of = lambda name: self.rating_source(name)
         self.balancer.round_now = lambda: self.round_source()
         self.balancer.minutes_left = lambda: self.minutes_left_source()
+        self.balancer.round_state = lambda: self.round_state_source()
         self.game_type_source: Callable[[], Optional[int]] = lambda: None
         self.current_map_source: Callable[[], Optional[str]] = lambda: None
         self.vote_active_source: Callable[[], bool] = lambda: False
@@ -118,12 +120,15 @@ class AutoBalancePanel(QWidget):
         self.skill_box.setToolTip(
             "Needs WolfRAT's automatic balance above, and the match records (WolfRAT on the\n"
             "server's PC). WolfRAT works out one score for the teams: the gap between the two\n"
-            "sides' average rating, plus 50 for each player one side has more.\n"
+            "sides' average rating, plus up to 50 for each player one side has more (the full\n"
+            "50 on small teams, about 25 at nine a side).\n"
             "When the head count is balanced, the players who move are picked by rating\n"
             "(volunteers still go first). With the numbers level and the score at the figure\n"
             "on the right or more, WolfRAT warns 30 s ahead and swaps one player each way.\n"
-            "A side one player short gets the stronger players. Once a round at most, never\n"
-            f"in a round's first {START_HOLD_SECONDS} seconds and never in its last 5 minutes.\n"
+            "A difference in numbers alone never starts a swap: the ratings must be apart too.\n"
+            "The side that is winning the round is never made stronger. Once a round, and once\n"
+            "more only if somebody joining leaves it badly out (score past 100). Never in a\n"
+            f"round's first {START_HOLD_SECONDS} seconds and never in its last 5 minutes.\n"
             "On our own server's records a side 50 or more ahead a minute into the round went\n"
             "on to win 18 rounds of 21. A lower figure swaps more often, and more often for nothing.")
         self.skill_box.toggled.connect(self._skill_toggled)

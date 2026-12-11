@@ -69,7 +69,7 @@ def test_the_lines_fit_the_chat_limit():
 def test_the_score_is_the_gap_in_averages_plus_50_a_head():
     assert ab.score_of([1100, 1000], [1000, 900]) == 100
     assert ab.score_of([1000, 1000, 1000], [1000, 1000]) == 50          # level on rating, one more player
-    assert ab.score_of([1000, 1000], [1050, 1050, 1050]) == -100
+    assert ab.score_of([1000, 1000], [1050, 1050, 1050]) == -100         # small teams: the full 50 a head
     assert ab.score_of([1075, 1075], [1000, 1000, 1000]) == 25          # a player short but stronger
     assert ab.score_of([], [1000]) is None
 
@@ -143,21 +143,56 @@ def test_at_the_default_a_score_of_45_is_left_alone_and_50_is_not():
     assert says(acts.to_warning()) == ab.skill_warning_lines()
 
 
-def test_a_side_one_player_short_gets_the_stronger_players():
+def test_a_difference_in_numbers_alone_never_starts_a_rating_swap():
+    """The evening of 2026-12-11: 9 v 10, the two sides' ratings level, and their best player
+    was swapped across.  A one-player difference with level ratings is left alone."""
     one = {"A": 1000, "B": 1000, "C": 1000}
     two = {"D": 1060, "E": 1000, "F": 1000, "G": 940}                    # level on rating, Rebels one more: -50
     rig = Rig(one, two)
-    assert rig.balancer.gap == 2                                         # the head-count rule does not fire at 1
+    for _ in range(12):
+        assert rig.tick(10) == []
+    assert rig.balancer.score == pytest.approx(-50)
+    assert rig.balancer.held == "the ratings are close, only the numbers differ"
+
+
+def test_the_evening_it_went_wrong_is_left_alone_now():
+    one = dict(zip("abcdefghi", (1129, 1099, 1074, 1024, 1011, 994, 950, 957, 912)))            # 9, average 1016.7
+    two = dict(zip("jklmnopqrs", (1164, 1099, 1097, 1088, 1067, 1003, 950, 950, 950, 859)))     # 10, average 1022.7
+    rig = Rig(one, two)
+    for _ in range(12):
+        assert rig.tick(10) == []
+    # one player of ten counts about 24 now, not 50: the score is about -30, under the trigger
+    assert -32 < rig.balancer.score < -28 and rig.balancer.held == ""
+
+
+def test_a_side_one_player_short_and_weaker_gets_a_stronger_player():
+    one = {"A": 1000, "B": 990, "C": 980}                                # average 990
+    two = {"D": 1090, "E": 1020, "F": 1010, "G": 1000}                   # average 1030, and one more: -90
+    rig = Rig(one, two)
 
     done = rig.to_deadline()
 
     moved = rig.moved(done)
-    assert moved["D"] == 1 and sorted(moved.values()) == [1, 2]          # the best Rebel joins the short side
-    assert len(moved) == 2
+    assert len(moved) == 2 and sorted(moved.values()) == [1, 2]
+    stronger = next(name for name, team in moved.items() if team == 1)
+    weaker = next(name for name, team in moved.items() if team == 2)
+    assert rig.table[stronger] > rig.table[weaker]                       # the short side is made stronger
+
+
+def test_an_extra_player_counts_less_on_big_teams():
+    assert ab.player_points(4, 5) == 50 and ab.player_points(2, 3) == 50 and ab.player_points(4, 4) == 50
+    assert ab.player_points(9, 10) == pytest.approx(50 * 4.5 / 9.5)      # 23.7
+    assert ab.player_points(16, 16) == pytest.approx(50 * 4.5 / 16)
+    assert ab.score_of([1000] * 10, [1000] * 9) == pytest.approx(23.68, abs=0.01)
+    assert ab.average_gap({1: [1100, 1000], 2: [1000, 900]}) == 100 and ab.average_gap({1: [], 2: [1000]}) == 0
+
+
+MILD_ONE = {"Ace": 1100, "Bob": 1070, "Cal": 1040, "Dee": 1000}          # average 1052.5
+MILD_TWO = {"Eve": 1010, "Fay": 990, "Gus": 980, "Hal": 950}             # average 982.5: score 70
 
 
 def test_only_one_rating_swap_a_round_and_again_in_the_next_round():
-    rig = Rig(STRONG, WEAK)
+    rig = Rig(MILD_ONE, MILD_TWO)
     assert moves(rig.to_deadline())                                      # swapped (the test leaves the teams as they were)
     for _ in range(40):
         assert rig.tick(30) == []
@@ -166,6 +201,18 @@ def test_only_one_rating_swap_a_round_and_again_in_the_next_round():
     rig.round_id, rig.started = 8, rig.clock.now - 200
     assert rig.tick() == []                                              # seen in the new round: settling
     assert says(rig.tick(ab.SETTLE_SECONDS)) == ab.skill_warning_lines()
+
+
+def test_one_correction_is_allowed_when_the_score_goes_past_100_after_a_swap():
+    rig = Rig(STRONG, WEAK)                                              # score 105 (and the test leaves the teams as they were)
+    assert len(moves(rig.to_deadline())) == 2
+    assert rig.tick(ab.COOLDOWN_SECONDS) == []                           # cooled down, seen again: settling
+    assert says(rig.tick(ab.SETTLE_SECONDS)) == ab.skill_warning_lines()
+    assert len(moves(rig.tick(ab.COUNTDOWN_SECONDS))) == 2               # the correction
+
+    for _ in range(40):
+        assert rig.tick(30) == []
+    assert rig.balancer.held == "two rating swaps already made this round"
 
 
 def test_nobody_is_moved_in_the_rounds_first_45_seconds():
@@ -255,13 +302,89 @@ def test_the_numbers_going_uneven_during_the_warning_becomes_a_head_count_balanc
 
 
 def test_no_swap_is_announced_when_none_would_help():
-    one = {"A": 1000, "B": 1000, "C": 1000}
-    two = {"D": 1000, "E": 1000}                 # 3 v 2, all the same: score 50, and any swap leaves it 50
+    one = {"A": 1100, "B": 1000}
+    two = {"C": 1000, "D": 1000}                 # score 50: A for anybody makes it -50, B for anybody leaves 50
     rig = Rig(one, two)
 
     for _ in range(10):
         assert rig.tick(10) == []
     assert rig.balancer.held == "no swap would make it fairer"
+
+
+# ---- the side that is winning the round is never made stronger ----------------------------------------
+
+def test_who_is_winning_the_round():
+    assert ab.round_leader(None) == 0 and ab.round_leader(((0, 0), (0, 0))) == 0
+    assert ab.round_leader(((151, 134), (3, 2))) == 1                    # more zones and more kills (11 Dec, 21:23)
+    assert ab.round_leader(((40, 42), (4, 1))) == 1                      # more zones, kills about level
+    assert ab.round_leader(((40, 60), (4, 1))) == 0                      # more zones but well behind on kills: not clear
+    assert ab.round_leader(((80, 40), (2, 2))) == 0                      # zones level: nobody is winning yet
+    assert ab.round_leader(((30, 50), (0, 0))) == 2                      # no zones on the map: kills decide
+    assert ab.round_leader(((9, 2), (0, 0))) == 0                        # too few kills to say
+    assert ab.round_leader(((50, 46), (0, 0))) == 0                      # under a tenth apart
+    assert ab.round_leader("junk") == 0
+
+
+def test_the_lower_rated_side_is_left_alone_while_it_is_winning():
+    rig = Rig(STRONG, WEAK)                                              # Joint Ops ahead on rating by 105
+    rig.balancer.round_state = lambda: ((60, 80), (1, 3))                # ... and Rebels are winning the round
+    for _ in range(10):
+        assert rig.tick(10) == []
+    assert rig.balancer.held == "the lower-rated side is winning the round"
+
+    rig.balancer.round_state = lambda: ((80, 60), (3, 1))                # the stronger side is winning: act
+    assert says(rig.to_warning()) == ab.skill_warning_lines()
+
+
+def test_the_swap_is_called_off_when_the_lower_rated_side_takes_the_lead_during_the_warning():
+    rig = Rig(STRONG, WEAK)
+    rig.to_warning()
+    rig.balancer.round_state = lambda: ((60, 80), (1, 3))
+
+    assert says(rig.tick(5)) == [ab.CANCEL_LINE] and rig.balancer.state == "idle"
+
+
+def test_a_round_state_that_fails_is_read_as_not_known():
+    rig = Rig(STRONG, WEAK)
+
+    def broken():
+        raise RuntimeError("no zones")
+
+    rig.balancer.round_state = broken
+    assert says(rig.to_warning()) == ab.skill_warning_lines()
+
+
+def test_the_collector_says_how_the_round_stands(tmp_path):
+    import struct
+    from tests.test_mmr_collector import FakePlayers, FakeServer, K
+    from wolfrat import mmr_collector as mc
+    server = FakeServer()
+    server.join(1, "Alpha", team=1)
+    server.join(2, "Bravo", team=2)
+    chain = 0x5000000
+    server.u32(mc.ZONE_CHAIN_VA + 44, chain)
+    server.u32(mc.ZONE_CHAIN_VA + 48, chain + 12)
+    for i, team in enumerate((1, 2, 2)):
+        entry, entity = 0x5100000 + i * 16, 0x5200000 + i * 0x1000
+        server.u32(chain + 4 * i, entry)
+        server.u32(entry, entity)
+        server.put(entity + mc.ZONE_TEAM, bytes([team]))
+    clock = Clock()
+    collector = mc.MatchCollector(str(tmp_path), players=FakePlayers(server), clock=clock)
+    assert collector.round_state() is None
+    assert collector._open()
+    state = {'next_full': 0.0, 'game': 0}
+    collector.step(clock.now, state)
+    server.counter(1, K, 3)
+    server.counter(2, K, 1)
+    collector.step(clock.now + 1.0, state)
+
+    assert collector.round_state() == ((3, 1), (1, 2))
+    assert ab.round_leader(collector.round_state()) == 2                 # Bravo's side holds more zones (3 kills are too few to say)
+    server.over(winner=1)
+    collector.step(clock.now + 2.0, state)
+    assert collector.round_state() is None                               # between rounds
+    collector._close()
 
 
 def test_too_few_players_for_a_swap():

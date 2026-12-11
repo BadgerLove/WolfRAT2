@@ -11621,6 +11621,7 @@ class MainWindow(QMainWindow):
 
         self.auto_balance_panel.rating_source = lambda name: _balance_records("balance_rating", name)
         self.auto_balance_panel.round_source = lambda: _balance_records("round_now")
+        self.auto_balance_panel.round_state_source = lambda: _balance_records("round_state")
         self.auto_balance_panel.minutes_left_source = lambda: web_state.parse_gametime(
             (getattr(self.server, "game_settings", None) or {}).get("gametime"))[0]
         self.players_tab.balance_layout.addWidget(self.auto_balance_panel)

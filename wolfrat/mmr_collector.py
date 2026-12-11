@@ -52,6 +52,7 @@ KILL_WAIT = 1.0                    # seconds to wait for the killer pointer afte
 OPEN_RETRY = 60.0                  # the database could not be opened / another WolfRAT has it
 ERROR_RETRY = 30.0
 ERRORS_BEFORE_REOPEN = 5
+ZONES_EVERY = 5.0                  # how often the zones held are read for the team balance
 COUNT_EVERY = 30.0                 # how often the "rounds kept" number in the status is counted again
 
 SLOT_HEAD = 0x1A4                  # up to and including the team byte
@@ -411,6 +412,9 @@ class MatchCollector:
         self.team_play = True         # revives and zone captures count (mmr_teamplay.py)
         self.maps_out: frozenset = frozenset()     # map file names (lower case) left out of the rating
         self._settings_version = 0
+        # How the round being kept stands, for the team balance: (round id, kills by side, zones by side).
+        self._live: Optional[tuple] = None
+        self._zones, self._zones_at, self._zones_round = (0, 0), 0.0, None
         self._rated_settings = -1
         self.team_stats: dict = {}    # main name -> [seconds, revives, captures] (last fit)
         self.map_kills: dict = {}     # map file name -> kills kept on it (last fit; for the Maps window)
@@ -526,6 +530,35 @@ class MatchCollector:
         ratings = self.ratings
         return ratings.balance(name) if ratings is not None else None
 
+    def _publish_live(self, frame, now: float) -> None:
+        """Kills made by each side in the round so far (from the tracker's own spans) and the
+        zones each side holds (read every ZONES_EVERY seconds)."""
+        current = self._tracker.round if frame is not None else None
+        if current is None:
+            self._live = None
+            return
+        if current['id'] != self._zones_round:
+            self._zones_round, self._zones, self._zones_at = current['id'], (0, 0), 0.0
+        if now - self._zones_at >= ZONES_EVERY:
+            self._zones_at = now
+            try:
+                zones = (frame.extra() or {}).get('zones') or {}
+                self._zones = (int(zones.get(1, 0)), int(zones.get(2, 0)))
+            except Exception:                       # a failed read: keep what was read last
+                pass
+        kills = [0, 0]
+        for key, span in current['spans'].items():
+            team = key.rsplit('|', 1)[-1]
+            if team in ('1', '2'):
+                kills[int(team) - 1] += span['kills']
+        self._live = (current['id'], (kills[0], kills[1]), self._zones)
+
+    def round_state(self) -> Optional[tuple]:
+        """((kills by Joint Ops, by Rebels), (zones held by Joint Ops, by Rebels)) for the round
+        being kept, or None.  One immutable look: safe to read from the window's thread."""
+        live = self._live
+        return (live[1], live[2]) if live is not None else None
+
     def round_now(self) -> Optional[tuple]:
         """(round id, seconds since it started) for the round being kept now, or None (between
         rounds, not collecting).  Read from the window's thread: one look at the tracker."""
@@ -602,6 +635,7 @@ class MatchCollector:
             tracker.step(frame, now)
             if self._rating_is_stale():
                 self._rate()
+            self._publish_live(frame, now)
             self._describe(frame, now)
         if wanted:
             rows = reader.deaths(now, state['game'])
