@@ -81,6 +81,7 @@ from wolfrat.auto_balance_panel import AutoBalancePanel
 from wolfrat.keep_stats_panel import KeepStatsPanel
 from wolfrat.scoreboard_time_panel import ScoreboardTimePanel
 from wolfrat.career_panel import CareerPanel
+from wolfrat.mmr_panel import MatchRecordsPanel
 from wolfrat.server_link_panel import ServerLinkPanel
 from wolfrat.server_patches_panel import ServerPatchesPanel
 from wolfrat.server_patcher_panel import ServerPatcherPanel
@@ -11684,6 +11685,17 @@ class MainWindow(QMainWindow):
             switch=self.chatbot_tab.swap_trigger if self.chatbot_tab.auto_swap_enabled else None,
         )
         self.players_tab.stats_layout.addWidget(self.career_panel)
+
+        # Match records for the player rating (mmr_collector.py): read-only, on its own thread.
+        def _match_records_log(text):
+            wire_log(f"[MATCHES] {text}")
+
+        self.match_records_panel = MatchRecordsPanel(
+            os.path.dirname(str(self.runtime.path("wolfrat_matches.json"))),
+            log=_match_records_log,
+            quiet=manual_mode.quiet,
+        )
+        self.players_tab.stats_layout.addWidget(self.match_records_panel)
         self.players_tab.stats_layout.addStretch(1)
         self.keep_stats_panel.set_watcher(self.career_panel.observe)
         self.mods_tab.career_panel = self.career_panel
@@ -11838,6 +11850,7 @@ class MainWindow(QMainWindow):
         self._started = True
         self._web_led_timer.start(100)
         self.memory_feed.start()
+        self.match_records_panel.start()
         if self.runtime.web_autostart_enabled:
             self.web_admin_tab.start_configured_server()
         if self.runtime.auto_connect_enabled:
@@ -12236,6 +12249,7 @@ class MainWindow(QMainWindow):
             timer.stop()
 
         cleanups = [
+            ("match records", self.match_records_panel.shutdown),
             ("server memory feed", self.memory_feed.stop),
             ("retail connection", self.server_tab.shutdown),
             ("web server", self.web_server.stop),

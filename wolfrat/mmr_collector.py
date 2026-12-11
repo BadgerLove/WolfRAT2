@@ -1,0 +1,553 @@
+"""Match records for the player rating (MMR): every round on the server WolfRAT is connected
+to goes into wolfrat_matches.db (Dale 2026-12-11: "Collector was made for WR compatibility so
+it needs to start running as part of it").
+
+This is the collector that has run beside our own server since 2026-11-29
+(Jointops_64Hz/mmr/mmr_collector.py + mmr_core.py), moved into WolfRAT.  ``mmr_core.py`` here is
+that file unchanged, so the database is the same one, table for table.  It only collects: no
+rating is worked out here.
+
+Read-only on the server: the process comes from ``jo_players.LocalServerPlayers`` (the server
+WolfRAT's own admin connection goes to, opened with read rights only), so nothing here can
+change the game.  It runs on its own thread with its own database connection, so a slow disk
+never holds up the window.  It needs WolfRAT on the server's PC, like every memory feature.
+
+Before anything is read the server exe is checked the way memory_feed.py checks it
+(``chat_code_matches``): another build is never read.
+
+Where each address comes from (Jointops.exe.kong.c = the WolfRAT vault's decompile):
+- Player slots, the name, counters, team, join tick, hill seconds, IP: keep_stats.py /
+  jo_players.py and the WolfRAT vault 'Memory Map'.
+- Alive byte, ping, mission name, weapon names, the killer at entity+0x178: the live map recorder
+  (vault 'Spectator Viewer'), which has run on these since 2026-11-03.
+- Round-over latch 0x24C1928 (map_weapons.ROUND_OVER_FLAG), winner 0x24C1924 g_RoundWinningTeam,
+  the end board's copy 0x24C1970 g_EndRoundWinnerTeam, draw flag 0x24CFDB0 g_EndRoundDrawFlag:
+  Server_ProcessRoundEnd, kong.c line 265976.
+- Round time left 0x24C1958, score limit 0x24D2134, kill limit 0x24D2138: Server_CheckWinConditions,
+  kong.c line 269931 (the names are Kong's; the units of the time are not checked).
+- Team records 0xC87B10 + 0x154 x team, score block at +0x44, hill at +0x14C / +0x150, AAS zones
+  from the chain at 0x24D1EBC, zone team at entity+0x162: WolfRAT vault 'Memory Map'.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import struct
+import threading
+import time
+from typing import Callable, Optional
+
+from wolfrat import jo_players, mmr_core, server_process
+from wolfrat.memory_feed import chat_code_matches
+from wolfrat.mmr_core import COUNTERS, Frame, Player
+
+DATABASE_FILE = "wolfrat_matches.db"
+SALT_FILE = "wolfrat_matches_salt.bin"      # scrambles the IPs; never leaves this folder
+
+FAST_EVERY, FULL_EVERY = 0.2, 1.0  # deaths 5x a second, everything else once a second
+IDLE_EVERY = 1.0                   # no server to read
+KILL_WAIT = 1.0                    # seconds to wait for the killer pointer after a death (as the recorder)
+OPEN_RETRY = 60.0                  # the database could not be opened / another WolfRAT has it
+ERROR_RETRY = 30.0
+ERRORS_BEFORE_REOPEN = 5
+COUNT_EVERY = 30.0                 # how often the "rounds kept" number in the status is counted again
+
+SLOT_HEAD = 0x1A4                  # up to and including the team byte
+ACTIVE, LOCAL, NETPLAYER, STATE, NAME, NAME_LEN = 4, 5, 28, 32, 40, 32
+STATS = 72 + 4                     # dword 1 of the stats record
+TEAM = 416
+HILL = 94380                       # then the join tick at 94384
+PING = 0x170C0
+ALIVE = 0x178E0
+SPECTATOR = 0x188D7                # Game_CountAlivePlayersPerTeam @0x5001C0 skips a slot with this set (Memory
+                                   # Map, KOTH section); not seen live yet, so it is only recorded, never acted on
+IP = 196                           # in the CNetPlayer
+ENT_TEAM, ENT_HP, ENT_ATTACKER, ENT_WEAPON, ENT_NAME = 354, 0x11E, 0x178, 0x2B0, 0xF4
+MISSION_VA = 0x24D1F3E
+ADM_DEFS_VA, ADM_STRIDE, ADM_NAME = 0x24E7FE0, 1120, 20
+AMMO_NAME = 144
+ROUND_OVER_VA, WINNER_VA, END_WINNER_VA, DRAW_VA = 0x24C1928, 0x24C1924, 0x24C1970, 0x24CFDB0
+TIME_LEFT_VA, SCORE_LIMIT_VA, KILL_LIMIT_VA = 0x24C1958, 0x24D2134, 0x24D2138
+TEAM_RECORDS_VA, TEAM_RECORD_SIZE, TEAM_SCORE, TEAM_HILL = 0xC87B10, 0x154, 0x44, 0x14C
+ZONE_CHAIN_VA, ZONES_MAX, ZONE_TEAM = 0x24D1EBC, 64, 0x162
+
+NOT_THIS_BUILD = ("the server exe is not the build WolfRAT's memory reads were checked against, "
+                  "so no match records are kept for it")
+
+
+def cstr(b):
+    return bytes(b).split(b'\0', 1)[0].decode('latin-1', 'replace')
+
+
+def mission_name(b):
+    """Cut at the file ending: a 32-character name has no 0 after it (recorder.py, 11-18)."""
+    s = cstr(b)
+    low = s.lower()
+    ends = [low.find(e) + 4 for e in ('.bms', '.npj', '.npz') if e in low]
+    return s[:min(ends)] if ends else s
+
+
+def metres(v):
+    return round(v / 65536.0, 2)
+
+
+class _Mem:
+    """The server's read-only handle with every failed read as OSError: what the reads below
+    and mmr_core expect (weather.ProcessMemory raises its own WeatherError)."""
+
+    def __init__(self, memory):
+        self._memory = memory
+
+    def read(self, address, size):
+        try:
+            return bytes(self._memory.read(address, size))
+        except OSError:
+            raise
+        except Exception as exc:
+            raise OSError(str(exc)) from None
+
+    def u32(self, address):
+        return struct.unpack('<I', self.read(address, 4))[0]
+
+
+class Reader:
+    """Looks at the server: ``frame()`` once a second, ``deaths()`` five times a second."""
+
+    def __init__(self, salt, players=None, port: Optional[Callable[[], int]] = None, log=lambda _text: None):
+        self.salt = salt
+        self._players = players if players is not None else jo_players.LocalServerPlayers()
+        self._port = port if port is not None else _admin_port
+        self._log = log
+        self.mem, self.pid = None, None
+        self._checked_pid = None     # the process whose exe has been checked
+        self.why = "Not looked yet."
+        self._forget()
+
+    def _forget(self):
+        self.weapons = {}
+        self.ips = {}              # player key -> hash
+        self.info = {}             # slot index -> (name, key, ping) from the last full look
+        self.alive, self.pending, self.spawned = {}, {}, {}
+
+    def attach(self):
+        handle = self._players.handle()
+        if handle is None:
+            self._gone(self._players.status or "No server process on this PC.")
+            return False
+        pid = self._players.pid
+        if pid != self.pid:
+            self._forget()
+        if self._checked_pid != pid:
+            if not chat_code_matches(handle):
+                self._players.release("not the Joint Ops build these addresses are for")
+                self._gone(NOT_THIS_BUILD)
+                return False
+            self._checked_pid = pid
+            self._log('watching the server, process %s' % pid)
+        self.mem, self.pid = _Mem(handle), pid
+        self.why = ""
+        return True
+
+    def _gone(self, why):
+        if self.mem is not None:
+            self._log('lost the server (process %s)' % self.pid)
+        self.mem, self.pid = None, None
+        self.why = why
+
+    def detach(self, why="Lost the server process."):
+        """A read failed, or records are not wanted now: let go of the process."""
+        if self.mem is not None or self._players.pid is not None:
+            self._players.release(why)
+        self._checked_pid = None
+        self._gone(why)
+
+    def weapon(self, index):
+        if index not in self.weapons:
+            try:
+                self.weapons[index] = cstr(self.mem.read(ADM_DEFS_VA + index * ADM_STRIDE + ADM_NAME, 32))
+            except OSError:
+                self.weapons[index] = ''
+        return self.weapons[index]
+
+    def slots(self):
+        m = self.mem
+        capacity, base = m.u32(jo_players.CAPACITY_VA), m.u32(jo_players.SLOTPTR_VA)
+        if not base or not capacity or capacity > jo_players.MAX_CAPACITY:
+            return 0, 0
+        return capacity, base
+
+    # ---- once a second ---------------------------------------------------------------------------
+
+    def frame(self, now):
+        """Everything the tracker needs, or None when there is no server."""
+        if not self.attach():
+            return None
+        m = self.mem
+        try:
+            capacity, base = self.slots()
+            mission = mission_name(m.read(MISSION_VA, 64))
+            game = m.u32(jo_players.GAME_TYPE_VA)
+            over, winner, end_winner = m.u32(ROUND_OVER_VA), m.u32(WINNER_VA), m.u32(END_WINNER_VA)
+            draw = m.read(DRAW_VA, 1)[0]
+            remaining = struct.unpack('<i', m.read(TIME_LEFT_VA, 4))[0]
+            score_limit, kill_limit = m.u32(SCORE_LIMIT_VA), m.u32(KILL_LIMIT_VA)
+        except OSError:
+            self.detach()
+            return None
+        players, info = [], {}
+        for index in range(1, capacity):            # slot 0 is the host itself
+            slot = base + index * jo_players.SLOT_STRIDE
+            try:
+                head = m.read(slot, SLOT_HEAD)
+                if not head[ACTIVE] or head[LOCAL]:
+                    continue
+                netplayer = struct.unpack_from('<I', head, NETPLAYER)[0]
+                if not netplayer:                   # bots have no network player (keep_stats.py)
+                    continue
+                name = cstr(head[NAME:NAME + NAME_LEN])
+                if not name:
+                    continue
+                hill, joined = struct.unpack('<iI', m.read(slot + HILL, 8))
+                ping = m.u32(slot + PING)
+                spectator = m.read(slot + SPECTATOR, 1)[0]
+            except OSError:
+                continue
+            key = '%d:%d' % (index, joined)
+            if key not in self.ips:
+                try:
+                    self.ips[key] = mmr_core.ip_hash(m.read(netplayer + IP, 4), self.salt)
+                except OSError:
+                    self.ips[key] = ''
+            players.append(Player(index, name, struct.unpack_from('<i', head, STATE)[0], head[TEAM], joined,
+                                  struct.unpack_from('<%di' % COUNTERS, head, STATS), hill, ping, self.ips[key],
+                                  1 if spectator else 0))
+            info[index] = (name, key, ping)
+        self.info = info
+        if len(self.ips) > 512:
+            self.ips = {p.key: p.ip for p in players}
+        return Frame(now, '%d:%d' % (self._port(), self.pid), mission, game, 1 if over else 0, players, winner,
+                     end_winner, draw, remaining, score_limit, kill_limit, self.extra)
+
+    def extra(self):
+        """Zones held by each team and both teams' score records: read when the tracker asks (ticks, round end)."""
+        m = self.mem
+        if m is None:
+            raise OSError('no server')
+        zones, total = {}, 0
+        begin, end = m.u32(ZONE_CHAIN_VA + 44), m.u32(ZONE_CHAIN_VA + 48)
+        if begin and begin <= end and end - begin <= 4 * ZONES_MAX:
+            for p in range(begin, end, 4):
+                try:
+                    entry = m.u32(p)
+                    entity = m.u32(entry) if entry else 0
+                    if not entity:
+                        continue
+                    team = m.read(entity + ZONE_TEAM, 1)[0]
+                except OSError:
+                    continue
+                total += 1
+                zones[team] = zones.get(team, 0) + 1
+        out = {'zones': zones, 'zones_total': total}
+        for team in (1, 2):
+            record = TEAM_RECORDS_VA + TEAM_RECORD_SIZE * team
+            score = struct.unpack('<44i', m.read(record + TEAM_SCORE, 176))
+            on_hill, hill_seconds = struct.unpack('<ii', m.read(record + TEAM_HILL, 8))
+            out['team%d' % team] = {'score': list(score), 'on_hill': on_hill, 'hill_seconds': hill_seconds}
+        return out
+
+    # ---- five times a second: who has just died, and who did it -----------------------------------
+
+    def deaths(self, now, game):
+        """Kill rows for the deaths that have a killer by now (the recorder's way: victim entity+0x178)."""
+        m = self.mem
+        if not m:
+            return []
+        try:
+            capacity, base = self.slots()
+        except OSError:
+            return []
+        bodies = {}                                # entity -> slot index
+        for index in self.info:
+            if index >= capacity:
+                continue
+            slot = base + index * jo_players.SLOT_STRIDE
+            try:
+                head = m.read(slot, 0x24)
+                entity, state = struct.unpack_from('<I', head, 0)[0], struct.unpack_from('<I', head, STATE)[0]
+                if not head[ACTIVE] or not entity or state != mmr_core.IN_MATCH:
+                    self.alive.pop(index, None)
+                    self.pending.pop(index, None)
+                    continue
+                alive = m.read(slot + ALIVE, 1)[0]
+            except OSError:
+                continue
+            bodies[entity] = index
+            was = self.alive.get(index)
+            self.alive[index] = alive
+            if was and not alive:
+                self.pending[index] = now
+            elif alive and not was:
+                self.spawned[index] = now
+        out = []
+        for index, when in list(self.pending.items()):
+            if index not in self.info:
+                self.pending.pop(index, None)
+                continue
+            slot = base + index * jo_players.SLOT_STRIDE
+            try:
+                entity = m.u32(slot)
+                e = m.read(entity, 0x2B4)
+            except OSError:
+                self.pending.pop(index, None)
+                continue
+            attacker, ammo = struct.unpack_from('<II', e, ENT_ATTACKER)
+            if not attacker and now - when < KILL_WAIT:
+                continue
+            self.pending.pop(index, None)
+            name, _, ping = self.info[index]
+            vx, vy, vz = struct.unpack_from('<iii', e, 4)
+            row = {'t': when, 'how': 'died', 'victim_lower': name.lower(), 'victim': name, 'victim_team': e[ENT_TEAM],
+                   'victim_ping': ping, 'vx': metres(vx), 'vy': metres(vy), 'vz': metres(vz),
+                   'victim_weapon': self.weapon(struct.unpack_from('<I', e, ENT_WEAPON)[0] & 0xFF),
+                   'victim_alive_s': round(when - self.spawned[index], 1) if index in self.spawned else None}
+            if ammo:
+                try:
+                    row['ammo'] = cstr(m.read(ammo + AMMO_NAME, 32))
+                except OSError:
+                    pass
+            if attacker == entity:
+                row['how'] = 'suicide'
+            elif attacker in bodies:
+                killer = bodies[attacker]
+                kname, _, kping = self.info[killer]
+                row.update(killer_lower=kname.lower(), killer=kname, killer_ping=kping,
+                           killer_alive_s=round(when - self.spawned[killer], 1) if killer in self.spawned else None)
+                try:
+                    k = m.read(attacker, 0x2B4)
+                    kx, ky, kz = struct.unpack_from('<iii', k, 4)
+                    row.update(killer_team=k[ENT_TEAM], kx=metres(kx), ky=metres(ky), kz=metres(kz),
+                               killer_hp=struct.unpack_from('<h', k, ENT_HP)[0],
+                               weapon=self.weapon(struct.unpack_from('<I', k, ENT_WEAPON)[0] & 0xFF),
+                               distance_m=round(math.dist((kx, ky, kz), (vx, vy, vz)) / 65536.0, 1))
+                    raw = struct.unpack('<%di' % COUNTERS,
+                                        m.read(base + killer * jo_players.SLOT_STRIDE + STATS, 4 * COUNTERS))
+                    named = mmr_core.NAMED
+                    row.update(killer_kills_raw=raw[named['kills'] - 1], killer_headshots_raw=raw[named['headshots'] - 1],
+                               killer_multi_raw=raw[named['multi_kills'] - 1], killer_knife_raw=raw[named['knife_kills'] - 1])
+                except OSError:
+                    pass
+                # DM, KOTH and Flag Me put everybody on team 1: only game types with 0x10000 have teams (recorder.py)
+                same = game & 0x10000 and row['victim_team'] and row.get('killer_team') == row['victim_team']
+                row['how'] = 'teamkill' if same else 'kill'
+            elif attacker:                          # not a player: AI, or something else with a name
+                try:
+                    row['killer'] = cstr(m.read(attacker + ENT_NAME, 32)) or 'AI'
+                except OSError:
+                    row['killer'] = 'AI'
+                row['how'] = 'ai'
+            out.append(row)
+        return out
+
+
+def _admin_port() -> int:
+    """The admin port of the server WolfRAT is connected to (0 = not known)."""
+    ends = server_process.endpoint()
+    return int(ends[3]) if ends else 0
+
+
+def load_salt(folder):
+    path = os.path.join(folder, SALT_FILE)
+    if not os.path.exists(path):
+        with open(path, 'wb') as f:
+            f.write(os.urandom(32))
+    with open(path, 'rb') as f:
+        return f.read()
+
+
+def only_one(db_path):
+    """Two collectors on one database would count every round twice: hold a lock file, or None."""
+    lock = open(db_path + '.lock', 'a+')
+    try:
+        import msvcrt
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+    except ImportError:                    # not Windows (tests): nothing to share the folder with
+        return lock
+    except OSError:
+        lock.close()
+        return None
+    return lock
+
+
+class MatchCollector:
+    """The collector thread.  ``status`` always says, in plain words, what it is doing or why it
+    is not doing it (the Players tab shows it)."""
+
+    def __init__(self, folder: str, log: Callable[[str], None] = lambda _text: None,
+                 quiet: Callable[[], bool] = lambda: False, players=None,
+                 clock: Callable[[], float] = time.time) -> None:
+        self._folder = folder
+        self._db_path = os.path.join(folder, DATABASE_FILE)
+        self._log = log
+        self._quiet = quiet
+        self._players = players
+        self._clock = clock
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._db = self._tracker = self._reader = self._lock = None
+        self._rounds_kept: Optional[int] = None
+        self._counted_at = 0.0
+        self.enabled = True
+        self.status = "Not started."
+
+    @property
+    def database_path(self) -> str:
+        return self._db_path
+
+    # ---- life --------------------------------------------------------------------------------------
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="wolfrat-match-records", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout=3.0)
+        self._thread = None
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            wait = ERROR_RETRY
+            try:
+                if self._open():
+                    self._loop()
+                else:
+                    wait = OPEN_RETRY
+            except Exception as exc:                     # never let the thread die
+                self._say('match records stopped by an error, trying again in %d s: %r' % (ERROR_RETRY, exc))
+            finally:
+                self._close()
+            self._stop.wait(wait)
+
+    def _say(self, text: str) -> None:
+        self.status = text[:1].upper() + text[1:]
+        try:
+            self._log(text)
+        except Exception:
+            pass
+
+    def _open(self) -> bool:
+        self._lock = only_one(self._db_path)
+        if self._lock is None:
+            self.status = "Another WolfRAT is already keeping the match records in this folder."
+            return False
+        self._db = mmr_core.open_db(self._db_path)
+        self._tracker = mmr_core.Tracker(self._db, self._log)
+        self._reader = Reader(load_salt(self._folder), players=self._players, log=self._log)
+        self._rounds_kept, self._counted_at = None, 0.0
+        return True
+
+    def _close(self) -> None:
+        tracker = self._tracker
+        if tracker is not None and tracker.round is not None and tracker.last_t is not None:
+            try:
+                if tracker.round['spans']:               # a restart within two minutes carries the round on
+                    tracker._save(tracker.last_t)
+                else:                                    # nobody played: leave no empty round behind
+                    tracker._close(tracker.last_t, 'collector_stopped')
+            except Exception:
+                pass
+        if self._reader is not None:
+            try:
+                self._reader.detach("WolfRAT is closing.")
+            except Exception:
+                pass
+        if self._db is not None:
+            try:
+                self._db.commit()
+                self._db.close()
+            except Exception:
+                pass
+        if self._lock is not None:
+            try:
+                self._lock.close()
+            except Exception:
+                pass
+        self._db = self._tracker = self._reader = self._lock = None
+
+    # ---- the loop (tests drive step() directly) -------------------------------------------------
+    def _loop(self) -> None:
+        state = {'next_full': 0.0, 'game': 0}
+        errors = 0
+        while not self._stop.is_set():
+            began = self._clock()
+            try:
+                self.step(began, state)
+                errors = 0
+            except OSError:
+                self._reader.detach()
+            except Exception as exc:
+                errors += 1
+                if errors >= ERRORS_BEFORE_REOPEN:
+                    raise
+                self._say('match records: a look at the server failed (%r), carrying on' % (exc,))
+                self._stop.wait(2.0)
+            every = FAST_EVERY if self._reader.mem is not None else IDLE_EVERY
+            self._stop.wait(max(0.0, every - (self._clock() - began)))
+
+    def step(self, now: float, state: dict) -> None:
+        """One turn of the loop: the full look when it is due, then the deaths."""
+        wanted = self.enabled and not self._quiet()
+        reader, tracker = self._reader, self._tracker
+        if now >= state['next_full']:
+            state['next_full'] = now + FULL_EVERY
+            if wanted:
+                frame = reader.frame(now)
+            else:
+                frame = None
+                if reader.mem is not None:
+                    reader.detach("Match records are off.")
+            state['game'] = frame.game if frame else 0
+            tracker.step(frame, now)
+            self._describe(frame, now)
+        if wanted:
+            rows = reader.deaths(now, state['game'])
+            for row in rows:
+                tracker.kill(row)
+            if rows:
+                self._db.commit()
+
+    def _describe(self, frame, now: float) -> None:
+        if not self.enabled:
+            self.status = "Off: no match records are being kept."
+            return
+        if self._quiet():
+            self.status = "Not collecting: this WolfRAT is in Manual mode (or waiting for your answer)."
+            return
+        if frame is None:
+            self.status = "Not collecting: " + (self._reader.why or "no server to read.")
+            return
+        if self._rounds_kept is None or now - self._counted_at >= COUNT_EVERY:
+            self._counted_at = now
+            self._rounds_kept = self._db.execute(
+                'SELECT COUNT(*) FROM rounds WHERE ended IS NOT NULL'
+                ' AND EXISTS (SELECT 1 FROM round_spans s WHERE s.round_id = rounds.id)').fetchone()[0]
+        current = self._tracker.round
+        playing = sum(1 for p in frame.players if p.state == mmr_core.IN_MATCH)
+        if current is not None:
+            doing = "round on %s, %d playing" % (frame.mission or "?", playing)
+        elif frame.over:
+            doing = "between rounds"
+        else:
+            doing = "waiting for a round"
+        self.status = "Collecting: %s. %d round%s kept so far." % (
+            doing, self._rounds_kept, "" if self._rounds_kept == 1 else "s")
+
+
+__all__ = ["MatchCollector", "Reader", "DATABASE_FILE", "SALT_FILE", "load_salt", "only_one",
+           "mission_name", "metres"]
