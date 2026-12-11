@@ -415,6 +415,7 @@ def test_unticking_forgets_and_stops(server, keeper):
     keeper.tick(server)
     keeper.enabled = False
     keeper.keep_on_team_change = False
+    keeper.hand_over_hung = False
     keeper.tick(server)
     assert keeper.saved == {} and keeper.tracking == 0
     server.join(2, "Gone")
@@ -576,9 +577,12 @@ def test_the_box_starts_ticked_and_remembers_being_unticked(panel_class, tmp_pat
     panel.save_box.setChecked(False)
     assert panel.wants_write()                    # still needed for team changes
     panel.team_box.setChecked(False)
+    assert panel.wants_write()                    # still needed for a hung copy
+    panel.hung_box.setChecked(False)
     assert not panel.wants_write()
     assert json.loads((tmp_path / "wolfrat_keep_stats.json").read_text()) == {"enabled": False,
-                                                                               "team_change": False}
+                                                                               "team_change": False,
+                                                                               "hung_copy": False}
     again = panel_class(str(tmp_path))
     assert not again.save_box.isChecked() and not again.keeper.enabled
     assert not again.team_box.isChecked() and not again.keeper.keep_on_team_change

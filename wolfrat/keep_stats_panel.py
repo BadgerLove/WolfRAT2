@@ -33,6 +33,7 @@ class KeepStatsPanel(QGroupBox):
         settings = self._load()
         self.keeper.enabled = settings.get("enabled", True) is not False
         self.keeper.keep_on_team_change = settings.get("team_change", True) is not False
+        self.keeper.hand_over_hung = settings.get("hung_copy", True) is not False
         self._log = log
         self._memory = None
         self._reader = None                       # the same handle, writable or not
@@ -54,7 +55,8 @@ class KeepStatsPanel(QGroupBox):
         try:
             with open(self._path, "w") as f:
                 json.dump({"enabled": self.keeper.enabled,
-                           "team_change": self.keeper.keep_on_team_change}, f, indent=2)
+                           "team_change": self.keeper.keep_on_team_change,
+                           "hung_copy": self.keeper.hand_over_hung}, f, indent=2)
         except OSError:
             pass
 
@@ -78,6 +80,16 @@ class KeepStatsPanel(QGroupBox):
             "An admin's Zero Score still zeroes them.")
         self.team_box.toggled.connect(self._team_toggled)
         layout.addWidget(self.team_box)
+        self.hung_box = QCheckBox("Rejoin while the old connection hangs")
+        self.hung_box.setChecked(self.keeper.hand_over_hung)
+        self.hung_box.setToolTip(
+            "When a player's game hangs, the server keeps their old copy for up to 2 minutes,\n"
+            "so a quick rejoin starts at zero with their name on the list twice.\n"
+            "With this ticked the old copy's kills, deaths and exp points move to the new\n"
+            "one as soon as they are back in the match. Only when the name AND the\n"
+            "IP address match, so two different players with one name are never touched.")
+        self.hung_box.toggled.connect(self._hung_toggled)
+        layout.addWidget(self.hung_box)
         self.status_lbl = QLabel()
         self.status_lbl.setWordWrap(True)
         layout.addWidget(self.status_lbl)
@@ -92,6 +104,11 @@ class KeepStatsPanel(QGroupBox):
 
     def _team_toggled(self, checked: bool) -> None:
         self.keeper.keep_on_team_change = checked
+        self._save()
+        self.refresh_status()
+
+    def _hung_toggled(self, checked: bool) -> None:
+        self.keeper.hand_over_hung = checked
         self._save()
         self.refresh_status()
 

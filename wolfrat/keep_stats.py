@@ -28,6 +28,15 @@ What is written and why (kong.c):
   byte changed since the last look and whose counts went down gets the counters
   it had a second ago put back (the hill score is left alone, the game kept it).
   A wipe with no team change is an admin's Zero Score and stays.
+- Back while the old copy hangs (Dale 2026-12-11): a hung player's slot stays until the
+  server's receive timeout, 120 s (CNapiNetwork_Init @0x4CA4A0; OpenNova docs
+  net/novaworld-net-re.md, the receive reap), and server_PlayerAdd (kong.c 271507) gives
+  the rejoin a second slot with the same name.  The admin port cannot drop the old one:
+  PLAYER PUNT only sends the player's game a leave message (kong.c 39025 ->
+  Server_SendValidatedChatToPlayer @0x50A210, channel 33), which a hung game never reads.
+  So when a newer slot with the same name AND the same IP (netplayer+196, as jo_players)
+  is in the match, the old slot's counters and hill score are moved onto it and the old
+  slot is zeroed.  Different IPs = different people: never touched.
 - A rejoining player can pick a team just after the stats go back, so for a while
   after a restore a wipe that comes with a team change is undone even with Keep
   stats on team change unticked (the guard below).
@@ -42,7 +51,8 @@ import time
 from dataclasses import dataclass, replace
 from typing import Callable, Optional
 
-from wolfrat.jo_players import CAPACITY_VA, MAX_CAPACITY, NAME_LEN, NAME_OFFSET, NETPLAYER_OFFSET, SLOT_STRIDE, SLOTPTR_VA
+from wolfrat.jo_players import (CAPACITY_VA, IP_OFFSET, MAX_CAPACITY, NAME_LEN, NAME_OFFSET, NETPLAYER_OFFSET,
+                                SLOT_STRIDE, SLOTPTR_VA)
 from wolfrat.map_weapons import ROUND_OVER_FLAG
 
 FRIENDLY_KILL_LIMIT_VA = 0x24D2244      # numallowablefriendlykills, negative = no limit
@@ -74,6 +84,7 @@ class Slot:
     joined: int
     counters: tuple
     hill: int
+    ip: int = 0                          # the network player's IPv4 as read (0 = not known)
 
     @property
     def key(self) -> tuple:
@@ -129,6 +140,7 @@ class StatsKeeper:
         self._restored = restored
         self.enabled = True                      # Restore disconnected stats
         self.keep_on_team_change = True          # Keep stats on team change
+        self.hand_over_hung = True               # Back while the old copy hangs
         self.linked = False
         self.watch: Optional[Callable[[list, frozenset], None]] = None   # career.CareerTracker.observe
         self._handle = None
@@ -140,7 +152,7 @@ class StatsKeeper:
     # ---- what the panel shows --------------------------------------------------------
     @property
     def active(self) -> bool:
-        return self.enabled or self.keep_on_team_change
+        return self.enabled or self.keep_on_team_change or self.hand_over_hung
 
     @property
     def tracking(self) -> int:
@@ -217,20 +229,27 @@ class StatsKeeper:
             head = mem.read(address, HEAD_SIZE)
             if not head[ACTIVE_OFFSET] or head[LOCAL_OFFSET]:
                 continue
-            if not struct.unpack_from("<I", head, NETPLAYER_OFFSET)[0]:   # the host and bots have no network player
+            netplayer = struct.unpack_from("<I", head, NETPLAYER_OFFSET)[0]
+            if not netplayer:                    # the host and bots have no network player
                 continue
             name = head[NAME_OFFSET:NAME_OFFSET + NAME_LEN].split(b"\0", 1)[0].decode("latin-1", "replace")
             if not name:
                 continue
             hill, joined = struct.unpack("<iI", mem.read(address + HILL_OFFSET, 8))
+            try:
+                ip = struct.unpack("<I", mem.read(netplayer + IP_OFFSET, 4))[0]
+            except Exception:                    # no IP = never matched to another slot
+                ip = 0
             found.append(Slot(index, address, name, struct.unpack_from("<i", head, STATE_OFFSET)[0],
                               head[TEAM_OFFSET], joined,
-                              struct.unpack_from(f"<{COUNTER_COUNT}i", head, COUNTERS_OFFSET), hill))
+                              struct.unpack_from(f"<{COUNTER_COUNT}i", head, COUNTERS_OFFSET), hill, ip))
         return found
 
     def _step(self, mem, live: list, limit: int) -> None:
         now = self._clock()
         self._rebased = set()
+        if not self.enabled:                     # Restore disconnected stats unticked: nobody waits to rejoin
+            self._saved.clear()
         by_key = {slot.key: slot for slot in live}
         switched = {key for key, slot in by_key.items()
                     if key in self._tracked and self._tracked[key].team != slot.team}
@@ -240,6 +259,8 @@ class StatsKeeper:
             if key not in by_key:
                 self._save(self._tracked.pop(key), limit)
                 self._guards.pop(key, None)
+        if self.hand_over_hung:
+            live = self._hand_over_hung(mem, live, limit)
         for slot in live:
             try:
                 if slot.key in switched and self.keep_on_team_change:
@@ -270,6 +291,56 @@ class StatsKeeper:
         self._restored(slot.name, slot.kills, slot.deaths)
         return slot
 
+    def _hand_over_hung(self, mem, live: list, limit: int) -> list:
+        """A player came back while their old slot still hangs: same name, same IP, two
+        slots.  Once the newest is in the match, the older ones' scores move onto it."""
+        groups: dict = {}
+        for slot in live:
+            if slot.ip:
+                groups.setdefault((slot.name, slot.ip), []).append(slot)
+        out = {slot.key: slot for slot in live}
+        for (name, _ip), slots in groups.items():
+            if len(slots) < 2:
+                continue
+            first = slots[0].joined
+            newest = max(slots, key=lambda s: (s.joined - first + 0x80000000) & 0xFFFFFFFF)
+            if newest.state not in IN_MATCH:
+                continue
+            for old in slots:
+                if old is newest or not _has_stats(old.counters, old.hill):
+                    continue
+                if _over_limit(old.counters, limit):
+                    continue                     # the game would punt the new slot for them
+                target = out[newest.key]
+                try:
+                    moved = self._put_back(mem, target, Saved(old.counters, old.hill))
+                    try:
+                        emptied = self._clear(mem, old)
+                    except Exception:
+                        self._write(mem, target)     # never leave the score on both
+                        raise
+                except Exception as exc:         # try again next second
+                    self._log(f"could not move {name}'s stats from the hung copy: {exc}")
+                    continue
+                out[newest.key], out[old.key] = moved, emptied
+                self._rebased.update((newest.key, old.key))
+                self._log(f"{name} came back while the old connection still hangs: "
+                          f"stats moved to the new one ({moved.kills} kills, {moved.deaths} deaths)")
+                self._restored(name, moved.kills, moved.deaths)
+        return [out[slot.key] for slot in live]
+
+    @staticmethod
+    def _write(mem, slot: Slot) -> None:
+        mem.write(slot.address + COUNTERS_OFFSET, struct.pack(f"<{COUNTER_COUNT}i", *slot.counters))
+        mem.write(slot.address + HILL_OFFSET, struct.pack("<i", slot.hill))
+
+    @classmethod
+    def _clear(cls, mem, slot: Slot) -> Slot:
+        counters = tuple(v if i == NOT_A_COUNT - 1 else 0 for i, v in enumerate(slot.counters))
+        emptied = replace(slot, counters=counters, hill=0)
+        cls._write(mem, emptied)
+        return emptied
+
     def _everyone_wiped(self, by_key: dict, switched: set = frozenset()) -> bool:
         """A backstop for a new round the latch didn't show: every score still here just went to zero.
         A player who changed team was wiped by the game for that, not by a new round."""
@@ -287,8 +358,7 @@ class StatsKeeper:
     def _save(self, last: Slot, limit: int) -> None:
         if not self.enabled or not _has_stats(last.counters, last.hill):   # Restore disconnected stats unticked
             return
-        friendly = last.counters[FRIENDLY_KILLS - 1]
-        if (limit >= 0 and friendly > limit) or last.counters[SUICIDES - 1] > SUICIDE_LIMIT:
+        if _over_limit(last.counters, limit):
             self._log(f"{last.name} left over the friendly-kill or suicide limit: stats not saved")
             return
         self._saved[last.name] = Saved(last.counters, last.hill)
@@ -326,6 +396,12 @@ class StatsKeeper:
         return replace(slot, counters=counters, hill=total)
 
 
+def _over_limit(counters: tuple, limit: int) -> bool:
+    """Over the friendly-kill or suicide limit: Server_CheckPlayerViolations @0x51ABD0 punts."""
+    friendly = counters[FRIENDLY_KILLS - 1]
+    return (limit >= 0 and friendly > limit) or counters[SUICIDES - 1] > SUICIDE_LIMIT
+
+
 def _wiped(before: tuple, after: tuple) -> bool:
     """The record went back to zero between two looks: a count that only goes up went
     down, or (nothing but points so far) the points went to nothing."""
@@ -346,6 +422,8 @@ def status_text(keeper: StatsKeeper) -> str:
         parts.append("a player who disconnects gets this round's stats back when they rejoin")
     if keeper.keep_on_team_change:
         parts.append("a player who changes team or is balanced keeps their stats")
+    if keeper.hand_over_hung:
+        parts.append("a player back while their old connection still hangs gets its score at once")
     text = f"On - {'; '.join(parts)}. Watching {count} player{'' if count == 1 else 's'}."
     if saved:
         names = ", ".join(f"{name} ({s.kills}/{s.deaths})" for name, s in sorted(saved.items()))

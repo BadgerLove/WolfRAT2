@@ -6662,6 +6662,19 @@ class SpreeTab(QWidget):
                 for stat in self._player_stats.values():
                     stat['kills'] = stat['deaths'] = stat['streak'] = 0
 
+        # Lifetime K/D: one update per NAME per list, its rows added up.  A hung
+        # player who rejoins is on the list twice for up to 2 minutes (old copy
+        # with the score, new one at 0); one update per row made every list a
+        # 'map reset' and counted the old copy's kills again (xresonance
+        # 2026-12-10: +204 kills in 75 s).
+        kd_rows = {}
+
+        def kd_add(name, kills, deaths, streak):
+            row = kd_rows.setdefault(name.lower(), [name, 0, 0, 0])
+            row[1] += kills
+            row[2] += deaths
+            row[3] = max(row[3], streak)
+
         for p in players:
             name = p.get('name', '').strip()
             pid = p.get('id', '')
@@ -6685,8 +6698,7 @@ class SpreeTab(QWidget):
 
             if pid not in self._player_stats:
                 self._player_stats[pid] = {'kills': kills, 'deaths': deaths, 'streak': 0, 'name': name}
-                if kd_enabled and getattr(self.messages_tab, 'stats_store', None):
-                    self.messages_tab.stats_store.update_player(name, kills, deaths, 0)
+                kd_add(name, kills, deaths, 0)
                 continue
 
             prev = self._player_stats[pid]
@@ -6726,10 +6738,14 @@ class SpreeTab(QWidget):
             prev['kills'] = kills
             prev['deaths'] = deaths
 
-            if kd_enabled and getattr(self.messages_tab, 'stats_store', None):
-                streak_now = (self._mem_streaks.get(name.lower(), 0) if feed_live
-                              else prev.get('streak', 0))
-                self.messages_tab.stats_store.update_player(name, kills, deaths, streak_now)
+            streak_now = (self._mem_streaks.get(name.lower(), 0) if feed_live
+                          else prev.get('streak', 0))
+            kd_add(name, kills, deaths, streak_now)
+
+        store = getattr(self.messages_tab, 'stats_store', None)
+        if kd_enabled and store:
+            for name, kills, deaths, streak in kd_rows.values():
+                store.update_player(name, kills, deaths, streak)
 
     def _announce_spree(self, name, old_streak, new_streak):
         """The streak went from ``old_streak`` to ``new_streak``: say the highest
@@ -11198,7 +11214,7 @@ class MainWindow(QMainWindow):
         self._sync_led_timer = QTimer(self)
         self._sync_led_timer.setSingleShot(True)
         self._sync_led_timer.timeout.connect(self._clear_sync_led)
-        self.setWindowTitle("WolfRAT 2.10.40 - Joint Operations Server Admin")
+        self.setWindowTitle("WolfRAT 2.10.40 hungcopy TEST - Joint Operations Server Admin")
 
         # Set Window Icon
         icon_path = os.path.join(os.path.dirname(__file__), 'icon.ico')
@@ -11313,7 +11329,7 @@ class MainWindow(QMainWindow):
         self.signals.connected_signal.connect(self.phone_bridge.schedule_publish)
         self.signals.connected_signal.connect(lambda: sounds.play("connect"))
         self.signals.disconnected_signal.connect(lambda: self.set_connected(False, 'Disconnected'))
-        self.signals.disconnected_signal.connect(lambda: self.setWindowTitle("WolfRAT 2.10.40 - Joint Operations Server Admin"))
+        self.signals.disconnected_signal.connect(lambda: self.setWindowTitle("WolfRAT 2.10.40 hungcopy TEST - Joint Operations Server Admin"))
         self.signals.disconnected_signal.connect(self.phone_bridge.schedule_publish)
         self.signals.disconnected_signal.connect(lambda: self.server_tab.handle_disconnect_ui())
         self.signals.disconnected_signal.connect(lambda: self.mods_tab.entrance_panel.on_disconnected())
@@ -11348,9 +11364,9 @@ class MainWindow(QMainWindow):
     def _update_title(self, server_name=""):
         """Update window title with server name when connected."""
         if server_name:
-            self.setWindowTitle(f"WolfRAT 2.10.40 \u2014 {server_name}")
+            self.setWindowTitle(f"WolfRAT 2.10.40 hungcopy TEST \u2014 {server_name}")
         else:
-            self.setWindowTitle("WolfRAT 2.10.40 - Joint Operations Server Admin")
+            self.setWindowTitle("WolfRAT 2.10.40 hungcopy TEST - Joint Operations Server Admin")
 
     def _build_ui(self):
         central = QWidget()
@@ -11358,7 +11374,7 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(central)
 
         # Header
-        header = QLabel("WolfRAT 2.10.40")
+        header = QLabel("WolfRAT 2.10.40 - hungcopy TEST")
         header.setStyleSheet("font-size: 22pt; font-weight: bold; color: #e8c840; padding: 12px; letter-spacing: 4px;")
         header.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(header)
@@ -11800,7 +11816,7 @@ class MainWindow(QMainWindow):
 
         status_bar.addSpacing(10)
 
-        ver_label = QLabel("v2.10.40 · Built by BadgerLove · FMJ Squad")
+        ver_label = QLabel("v2.10.40 hungcopy TEST · Built by BadgerLove · FMJ Squad")
         ver_label.setStyleSheet("font-size: 9pt; color: #444;")
         status_bar.addWidget(ver_label)
 
@@ -12404,7 +12420,7 @@ def main(argv=None, runtime: DesktopRuntime | None = None):
         print(f"WolfRAT startup error: {error}")
         return 2
     runtime = runtime or launch.runtime
-    wire_log("=== WolfRAT 2.10.40 STARTED ===")
+    wire_log("=== WolfRAT 2.10.40 hungcopy TEST STARTED ===")
 
     # Catch-all exception handler for debugging
     import traceback
