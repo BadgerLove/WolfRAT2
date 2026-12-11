@@ -425,7 +425,11 @@ def test_the_ratings_are_there_at_once_and_worked_out_again_after_each_round(tmp
     assert collector.rating_text("Alpha") == "NEW"
 
     collector.step(1000.0, {'next_full': 0.0, 'game': 0})
-    assert collector.ratings is first                         # nothing closed: not worked out again
+    seen_joining = collector.ratings
+    assert seen_joining is not first                          # two names joined: looked at again (linked names)
+    collector.step(1001.0, {'next_full': 0.0, 'game': 0})
+    assert collector.ratings is seen_joining                  # nothing new, nothing closed: not worked out again
+    first = seen_joining
 
     play_a_round(collector, server, start=1001.0)
 
@@ -456,10 +460,10 @@ def test_a_fit_that_fails_keeps_the_last_ratings(tmp_path, monkeypatch):
     collector, lines = collector_for(tmp_path, FakeServer())
     before = collector.ratings
 
-    def broken(db, before=None):
+    def broken(duels, before=None, main=None):
         raise sqlite3.OperationalError("disk I/O error")
 
-    monkeypatch.setattr(mc.Ratings, "from_db", staticmethod(broken))
+    monkeypatch.setattr(mc.Ratings, "from_duels", staticmethod(broken))
     collector._rate()
 
     assert collector.ratings is before

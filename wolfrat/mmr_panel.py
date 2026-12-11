@@ -12,7 +12,7 @@ import os
 from typing import Callable
 
 from PyQt6.QtCore import QTimer
-from PyQt6.QtWidgets import QCheckBox, QGroupBox, QLabel, QVBoxLayout
+from PyQt6.QtWidgets import QCheckBox, QGroupBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 
 from wolfrat.mmr_collector import DATABASE_FILE, MatchCollector
 
@@ -64,7 +64,21 @@ class MatchRecordsPanel(QGroupBox):
         self.status_lbl = QLabel()
         self.status_lbl.setWordWrap(True)
         layout.addWidget(self.status_lbl)
+        row = QHBoxLayout()
+        self.links_btn = QPushButton("Linked names...")
+        self.links_btn.setToolTip(
+            "Names that have joined from the same network are rated as one player, so a new\n"
+            "account does not start again as NEW. Here you can see them, separate two people\n"
+            "who share a network, and link an alt yourself.")
+        self.links_btn.clicked.connect(self._open_links)
+        row.addWidget(self.links_btn)
+        row.addStretch(1)
+        layout.addLayout(row)
         self.refresh_status()
+
+    def _open_links(self) -> None:
+        from wolfrat.mmr_alts_dialog import LinkedNamesDialog
+        LinkedNamesDialog(self.collector, self).exec()
 
     def _toggled(self, checked: bool) -> None:
         self.collector.enabled = checked
@@ -80,6 +94,9 @@ class MatchRecordsPanel(QGroupBox):
         if ratings is not None:
             known = ratings.known()
             text += "\nRatings (MMR): %d player%s rated." % (known, "" if known == 1 else "s")
+            linked = ratings.linked()
+            if linked:
+                text += " %d with linked names." % linked
         self.status_lbl.setText(text)
 
     def rating_text(self, name: str):

@@ -38,7 +38,7 @@ import threading
 import time
 from typing import Callable, Optional
 
-from wolfrat import jo_players, mmr_core, server_process
+from wolfrat import jo_players, mmr_alts, mmr_core, mmr_rating, server_process
 from wolfrat.mmr_rating import Ratings
 from wolfrat.memory_feed import chat_code_matches
 from wolfrat.mmr_core import COUNTERS, Frame, Player
@@ -401,6 +401,12 @@ class MatchCollector:
         self._counted_at = 0.0
         self._rated_round = None      # tracker.closed at the last fit
         self.ratings: Optional[Ratings] = None     # the last fit, None until the records are open
+        # Linked names (mmr_alts.py): the owner's word, and the grouping of the last fit.
+        self.alts = mmr_alts.AltBook(os.path.join(folder, mmr_alts.SETTINGS_FILE))
+        self.links: Optional[mmr_alts.Links] = None
+        self.names: dict = {}         # name_lower -> the name as the player writes it (last fit)
+        self._alts_version = -1
+        self._ip_rows = -1
         self.enabled = True
         self.status = "Not started."
 
@@ -460,10 +466,29 @@ class MatchCollector:
         """Work the ratings out again from every duel kept (mmr_rating.py).  Done when the
         records open and after each round that closes; a failure keeps the last ones."""
         self._rated_round = self._tracker.closed
+        self._alts_version = self.alts.version
         try:
-            self.ratings = Ratings.from_db(self._db, before=self.ratings)
+            self._ip_rows = self._count_ip_rows()
+            duels = mmr_rating.load_duels(self._db)
+            links = mmr_alts.from_db(self._db, self.alts, mmr_rating.duel_counts(duels), self._clock())
+            ratings = Ratings.from_duels(duels, before=self.ratings, main=links.main)
+            names = dict(self._db.execute('SELECT name_lower, name FROM players'))
+            self.names, self.links, self.ratings = names, links, ratings
         except Exception as exc:
             self._say('match records: the ratings could not be worked out (%r)' % (exc,))
+
+    def _count_ip_rows(self) -> int:
+        return self._db.execute('SELECT COUNT(*) FROM player_ips').fetchone()[0]
+
+    def _rating_is_stale(self) -> bool:
+        """A round has just been kept, the owner has changed a link, or a name has joined from a
+        network not seen with it before (a new account, perhaps: it gets its player's rating now)."""
+        if self._tracker.closed is not self._rated_round or self.alts.version != self._alts_version:
+            return True
+        try:
+            return self._count_ip_rows() != self._ip_rows
+        except Exception:
+            return False
 
     def rating_text(self, name: str) -> Optional[str]:
         """What to show beside a player's name: the number, "NEW", or None when there are no
@@ -550,7 +575,7 @@ class MatchCollector:
                     reader.detach("Match records are off.")
             state['game'] = frame.game if frame else 0
             tracker.step(frame, now)
-            if tracker.closed is not self._rated_round:      # a round has just been kept
+            if self._rating_is_stale():
                 self._rate()
             self._describe(frame, now)
         if wanted:

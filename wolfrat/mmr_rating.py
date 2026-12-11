@@ -21,8 +21,12 @@ used.  Leaving out kills on players who had been alive under 3 s changed nothing
 the text is "NEW".  The same idea as the "provisional" ratings other games use: the number is
 there, but not sure enough to show or to rank by.
 
-Not in it yet (the next steps, see the vault page Systems/Match Records.md): round wins, one
-rating for a player's linked names, a rating that can drift as a player gets better.
+**Linked names.**  A player's names are rated as one (mmr_alts.py says which names belong
+together): every name's duels are counted for the group's main name, and every name shows the
+group's rating.  So a new account has its player's rating at once, not an hour as NEW.
+
+Not in it yet (the next steps, see the vault page Systems/Match Records.md): round wins, a
+rating that can drift as a player gets better.
 
 No Windows calls and no Qt here, so it is tested on its own.
 """
@@ -58,6 +62,30 @@ DUELS_SQL = ("SELECT killer_lower, victim_lower, COUNT(*) FROM kills"
 def load_duels(db) -> dict:
     """{(killer, victim): how many times} from the match records (names in lower case)."""
     return {(killer, victim): int(count) for killer, victim, count in db.execute(DUELS_SQL)}
+
+
+def duel_counts(duels: Mapping) -> dict:
+    """{name: duels fought} for ``duels`` = {(winner, loser): count}."""
+    out: dict = {}
+    for (winner, loser), n in duels.items():
+        if n > 0 and winner != loser:
+            out[winner] = out.get(winner, 0) + n
+            out[loser] = out.get(loser, 0) + n
+    return out
+
+
+def group_duels(duels: Mapping, main: Optional[Mapping]) -> dict:
+    """``duels`` with every name replaced by its player's main name (``main``: name -> main
+    name, names not in it stand for themselves).  A duel between two names of one player
+    cannot be: it is dropped."""
+    if not main:
+        return dict(duels)
+    out: dict = {}
+    for (winner, loser), n in duels.items():
+        winner, loser = main.get(winner, winner), main.get(loser, loser)
+        if winner != loser:
+            out[(winner, loser)] = out.get((winner, loser), 0) + n
+    return out
 
 
 def fit(duels: Mapping, start: Optional[Mapping] = None, prior: float = PRIOR,
@@ -108,20 +136,32 @@ class Ratings:
     """One finished fit.  Never changed after it is made, so any thread may read it."""
 
     def __init__(self, strength: Optional[Mapping] = None, duels: Optional[Mapping] = None,
-                 min_duels: int = MIN_DUELS) -> None:
+                 min_duels: int = MIN_DUELS, main: Optional[Mapping] = None) -> None:
         self._strength = dict(strength or {})
         self._duels = dict(duels or {})
         self._min = min_duels
+        self._main = dict(main or {})       # name -> its player's main name (linked names)
         self._points = {name: points(value) for name, value in self._strength.items()}
 
     @classmethod
-    def from_db(cls, db, before: Optional["Ratings"] = None) -> "Ratings":
-        strength, duels = fit(load_duels(db), start=before._strength if before is not None else None)
-        return cls(strength, duels)
+    def from_duels(cls, duels: Mapping, before: Optional["Ratings"] = None,
+                   main: Optional[Mapping] = None) -> "Ratings":
+        """Fitted on ``duels`` (as ``load_duels`` gives them), linked names rated as one."""
+        strength, count = fit(group_duels(duels, main),
+                              start=before._strength if before is not None else None)
+        return cls(strength, count, main=main)
 
-    @staticmethod
-    def key(name: str) -> str:
-        return str(name).lower()            # mmr_core's key (name_lower)
+    @classmethod
+    def from_db(cls, db, before: Optional["Ratings"] = None, main: Optional[Mapping] = None) -> "Ratings":
+        return cls.from_duels(load_duels(db), before=before, main=main)
+
+    def key(self, name: str) -> str:
+        name = str(name).lower()            # mmr_core's key (name_lower)
+        return self._main.get(name, name)
+
+    def linked(self) -> int:
+        """How many players have more than one name."""
+        return len(set(self._main.values()))
 
     def duels(self, name: str) -> int:
         return self._duels.get(self.key(name), 0)
@@ -159,5 +199,5 @@ class Ratings:
                       key=lambda row: (-row[0], row[1]))
 
 
-__all__ = ["Ratings", "fit", "points", "win_chance", "load_duels", "PRIOR", "MIN_DUELS", "NEW_TEXT",
-           "NEW_MARGIN"]
+__all__ = ["Ratings", "fit", "points", "win_chance", "load_duels", "duel_counts", "group_duels", "PRIOR",
+           "MIN_DUELS", "NEW_TEXT", "NEW_MARGIN"]
