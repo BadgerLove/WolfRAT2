@@ -230,6 +230,22 @@ class Ratings:
         value = self.value(name)
         return NEW_TEXT if value is None else str(value)
 
+    @property
+    def min_duels(self) -> int:
+        """Duels a player needs before the number is shown."""
+        return self._min
+
+    def place(self, name: str):
+        """(place, rated players) for a rated player, best = 1, else None."""
+        if not self.rated(name):
+            return None
+        key = self.key(name)
+        table = self.table()
+        for index, (_points, player, _duels) in enumerate(table, 1):
+            if player == key:
+                return index, len(table)
+        return None
+
     def players(self) -> list:
         """Every player with a duel (main names), rated or not."""
         return list(self._duels)

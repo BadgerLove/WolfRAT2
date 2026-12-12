@@ -44,6 +44,7 @@ PLAYER_VOTES = "00ff00"                 # !vote !yes !skip, the team switch
 # What anyone may type, in the order the answer lists them.  The vote / skip /
 # team switch commands are added by the caller only when this server has them on.
 PLAYER_COMMANDS = ("!stats", "!rank", "!ping", "!list", "!mycomp", "!mycmd")
+MMR_COMMAND = "!mmr"                    # listed after !rank when this server has ratings (mmr_reply.py)
 
 _CODE = re.compile(r"<c[0-9a-fA-F]{6}>|<co>")
 
@@ -73,9 +74,11 @@ def _rank_words(rank: mod_ranks.Rank) -> list:
 
 
 def player_commands(vote: bool = True, skip: bool = True,
-                    switch: Optional[str] = "!switch") -> list:
+                    switch: Optional[str] = "!switch", mmr: bool = False) -> list:
     """The player commands this server answers, given what it has switched on."""
     out = list(PLAYER_COMMANDS[:4])
+    if mmr:
+        out.insert(2, MMR_COMMAND)
     if vote:
         out += ["!vote", "!yes"]
     if skip:
@@ -87,7 +90,7 @@ def player_commands(vote: bool = True, skip: bool = True,
 
 
 def _player_colour(word: str) -> str:
-    return PLAYER_INFO if word in PLAYER_COMMANDS else PLAYER_VOTES
+    return PLAYER_INFO if word in PLAYER_COMMANDS or word == MMR_COMMAND else PLAYER_VOTES
 
 
 def wrap(head: tuple, words: Iterable[tuple], limit: int = LINE_LIMIT) -> list:

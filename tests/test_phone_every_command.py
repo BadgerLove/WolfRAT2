@@ -233,7 +233,7 @@ PHONE = {
 }
 
 # about the player typing them: refused on the phone, with the reason
-PLAYERS_ONLY = ("!switch", "!mycomp", "!mycmd", "!yes", "!ping", "!1", "!2", "!3", "!4", "!5")
+PLAYERS_ONLY = ("!switch", "!mycomp", "!mycmd", "!mmr", "!yes", "!ping", "!1", "!2", "!3", "!4", "!5")
 
 
 def phone_commands():

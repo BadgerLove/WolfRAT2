@@ -156,6 +156,18 @@ class MatchRecordsPanel(QGroupBox):
         """The number, "NEW", or None when there are no ratings (the web admin shows it)."""
         return self.collector.rating_text(name)
 
+    def mmr_reply(self, name: str):
+        """The !mmr answer for ``name`` (a list of coloured lines), or None when there are no
+        ratings on this PC."""
+        ratings = getattr(self.collector, "ratings", None)
+        if ratings is None:
+            return None
+        from wolfrat import mmr_reply
+        return mmr_reply.reply(ratings, name)
+
+    def has_ratings(self) -> bool:
+        return getattr(self.collector, "ratings", None) is not None
+
     def rating_parts(self, name: str):
         """"combat 1103, team play +52" or None (the web admin's player sheet shows it)."""
         ratings = getattr(self.collector, "ratings", None)

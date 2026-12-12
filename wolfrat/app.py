@@ -41,6 +41,7 @@ from wolfrat import map_weapons
 from wolfrat import lag_comp
 from wolfrat import rank_tone
 from wolfrat import mycmd
+from wolfrat import mmr_reply
 from wolfrat import single_instance
 from wolfrat import window_size
 from wolfrat.weather_tab import WeatherTab, scroll_column
@@ -7136,6 +7137,8 @@ class ModsTab(QWidget):
         self.lag_comp_panel = None  # set by MainWindow cross-tab wiring (!mycomp)
         self._mycomp_last = {}  # lowercase player name -> time of their last !mycomp
         self._mycmd_last = {}  # lowercase player name -> time of their last !mycmd
+        self._mmr_last = {}    # lowercase player name -> time of their last !mmr
+        self.match_records_panel = None   # set by the main window: the ratings behind !mmr
         # !mycmd: (name, line) -> True when the line went to that player only
         # (MainWindow points it at the rank-sound helper), and the player
         # commands this server answers.  None = nothing private can be sent.
@@ -7220,11 +7223,11 @@ class ModsTab(QWidget):
     # Chat commands any player may use (answered before the mod check).
     PLAYER_COMMANDS = frozenset({
         '!stats', '!rank', '!kd', '!ping', '!mycomp', '!mycmd', '!list',
-        '!vote', '!skip', '!yes', '!switch',
+        '!vote', '!skip', '!yes', '!switch', '!mmr',
     })
     # Typed on the phone these mean nothing: they are about the player typing.
     PLAYER_ONLY_COMMANDS = frozenset({
-        '!switch', '!mycomp', '!mycmd', '!yes', '!ping',
+        '!switch', '!mycomp', '!mycmd', '!yes', '!ping', '!mmr',
         '!1', '!2', '!3', '!4', '!5',
     })
 
@@ -7618,6 +7621,9 @@ class ModsTab(QWidget):
              "it says too few shots yet, a small difference about even. Once per 30 s each", False),
             ("!mycmd", "The commands you may use (your rank's, or the player ones), sent to you "
              "only - nobody else sees it. Needs the server on this PC", False),
+            ("!mmr", "Your own rating (MMR) and what it is made of, or how many duels you still "
+             "need for one, sent to you only - nobody else sees it. Needs the match records "
+             "(the server on this PC)", False),
         )),
     )
 
@@ -8105,6 +8111,33 @@ class ModsTab(QWidget):
                          f" ({rank.name if rank else 'no rank'})")
             else:
                 wire_log(f"[MODS] !mycmd: no private chat for {sender} - nothing said")
+            return
+
+        # !mmr - a player's own rating, to that player only (mmr_reply.py).  Never
+        # public, never about somebody else (Dale 2026-12-12: "send it privately").
+        if cmd == '!mmr':
+            if sender == 'web_admin':
+                return
+            now_s = time.time()
+            if now_s - self._mmr_last.get(sender, 0) < mmr_reply.COOLDOWN:
+                wire_log(f"[MODS] !mmr: {sender} on cooldown")
+                return
+            self._mmr_last[sender] = now_s
+            records = self.match_records_panel
+            lines = records.mmr_reply(sender) if records is not None else None
+            to_player = self.private_line
+            if lines is None:
+                wire_log(f"[MODS] !mmr: no ratings on this PC - nothing said to {sender}")
+                return
+            sent = 0
+            for line in lines:
+                if to_player is None or not to_player(sender, line):
+                    break
+                sent += 1
+            if sent:
+                wire_log(f"[MODS] !mmr: {sent} private line(s) to {sender}")
+            else:
+                wire_log(f"[MODS] !mmr: no private chat for {sender} - nothing said")
             return
 
         # !list - available to ALL players, shows current map rotation
@@ -11713,6 +11746,8 @@ class MainWindow(QMainWindow):
             vote=self.mods_tab._vote_enabled,
             skip=self.mods_tab._skip_enabled,
             switch=self.chatbot_tab.swap_trigger if self.chatbot_tab.auto_swap_enabled else None,
+            mmr=bool(getattr(self, "match_records_panel", None) is not None
+                     and self.match_records_panel.has_ratings()),
         )
         self.players_tab.stats_layout.addWidget(self.career_panel)
 
@@ -11726,6 +11761,7 @@ class MainWindow(QMainWindow):
             quiet=manual_mode.quiet,
         )
         self.players_tab.stats_layout.addWidget(self.match_records_panel)
+        self.mods_tab.match_records_panel = self.match_records_panel      # !mmr
         self.players_tab.stats_layout.addStretch(1)
         self.keep_stats_panel.set_watcher(self.career_panel.observe)
         self.mods_tab.career_panel = self.career_panel
