@@ -181,6 +181,11 @@ class MatchRecordsPanel(QGroupBox):
         """When the player was first seen on the server, or None."""
         return self.collector.arrived(name)
 
+    def joining(self, name: str):
+        """(seconds since they took their slot, playing yet, slot key, slot state) for a player
+        who joined in the last minute, else None."""
+        return self.collector.joining(name)
+
     def round_state(self):
         """((kills, kills), (zones, zones)) by side for the round being kept, or None."""
         return self.collector.round_state()

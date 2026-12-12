@@ -53,6 +53,8 @@ OPEN_RETRY = 60.0                  # the database could not be opened / another 
 ERROR_RETRY = 30.0
 ERRORS_BEFORE_REOPEN = 5
 ZONES_EVERY = 5.0                  # how often the zones held are read for the team balance
+JOIN_KEEP = 60.0                   # how long a player counts as having just joined (joining())
+JOIN_GAP = 5.0                     # no look at the server for this long: who is on then did not just join
 COUNT_EVERY = 30.0                 # how often the "rounds kept" number in the status is counted again
 
 SLOT_HEAD = 0x1A4                  # up to and including the team byte
@@ -416,6 +418,10 @@ class MatchCollector:
         self._live: Optional[tuple] = None
         self._zones, self._zones_at, self._zones_round = (0, 0), 0.0, None
         self._arrived: dict = {}      # name_lower -> when first seen on the server (this WolfRAT run)
+        # Players who took a slot in the last JOIN_KEEP seconds, for the team balance (joining()).
+        self._joins: dict = {}        # name_lower -> (when the slot was first seen, slot key, slot state)
+        self._join_keys: set = set()  # every slot key seen on this server process
+        self._join_server, self._join_looked = None, 0.0
         self._rated_settings = -1
         self.team_stats: dict = {}    # main name -> [seconds, revives, captures] (last fit)
         self.map_kills: dict = {}     # map file name -> kills kept on it (last fit; for the Maps window)
@@ -540,6 +546,7 @@ class MatchCollector:
             for name in present:
                 arrived.setdefault(name, now)
             self._arrived = arrived
+            self._note_joins(frame, now)
         current = self._tracker.round if frame is not None else None
         if current is None:
             self._live = None
@@ -559,6 +566,44 @@ class MatchCollector:
             if team in ('1', '2'):
                 kills[int(team) - 1] += span['kills']
         self._live = (current['id'], (kills[0], kills[1]), self._zones)
+
+    def _note_joins(self, frame, now: float) -> None:
+        """Who has taken a slot since the last look.  A slot's key is its number and the tick the
+        server stamped on it in Server_PlayerAdd (keep_stats.JOINED_OFFSET: a new value = a new
+        player), so a slot that drops out of one look, or a map loading, is not a join.  The
+        players on when WolfRAT starts looking at a server process, or comes back to it after
+        a gap, did not just join either: they are only written down."""
+        keys = {p.key for p in frame.players}
+        if frame.server != self._join_server or now - self._join_looked > JOIN_GAP:
+            self._join_server, self._join_keys, self._joins = frame.server, keys, {}
+            self._join_looked = now
+            return
+        self._join_looked = now
+        joins = {}
+        for p in frame.players:
+            lower = p.name.lower()
+            if p.key not in self._join_keys:
+                joins[lower] = (now, p.key, p.state)
+                continue
+            was = self._joins.get(lower)
+            if was is not None and was[1] == p.key and now - was[0] <= JOIN_KEEP:
+                joins[lower] = (was[0], p.key, p.state)
+        self._join_keys |= keys
+        if len(self._join_keys) > 4096:
+            self._join_keys = keys
+        self._joins = joins                             # a new dict each look: safe to read from the window's thread
+
+    def joining(self, name: str) -> Optional[tuple]:
+        """(seconds since the player took their slot, True once they are playing, the slot's
+        key, the slot's state) for a player who joined in the last JOIN_KEEP seconds, else
+        None.  Playing = the slot state the server itself counts as in the match (6, or 7 on
+        the end board: Game_CountAlivePlayersPerTeam @0x5001C0, vault Memory Map); anything
+        else is a player still loading in.  For the team balance (auto_balance.join_side)."""
+        seen = self._joins.get(str(name).lower())
+        if seen is None:
+            return None
+        when, key, state = seen
+        return (max(0.0, self._clock() - when), state in (mmr_core.IN_MATCH, mmr_core.ON_BOARD), key, state)
 
     def arrived(self, name: str) -> Optional[float]:
         """When the player was first seen on the server by this WolfRAT (a rejoin counts as

@@ -25,7 +25,7 @@ from wolfrat import coop_guard
 from wolfrat import manual_mode
 from wolfrat.auto_balance import (DEFAULT_GAP, DEFAULT_TRIGGER, FAIR_SCORE, MODE_JOINTOPS, MODE_LABELS,
                                   MODE_OFF, MODE_WOLFRAT, START_HOLD_SECONDS, TEAM_NAMES, VOLUNTEER,
-                                  Balancer, Move, Say, Tell, is_team_game, teams)
+                                  Balancer, Move, Note, Place, Say, Tell, is_team_game, teams)
 
 TRIGGER_RANGE = (FAIR_SCORE, 100)
 
@@ -35,10 +35,15 @@ SETTINGS_FILE = "wolfrat_balance.json"
 class AutoBalancePanel(QWidget):
     def __init__(self, folder: str, say: Callable[[str], None],
                  move: Callable[[dict, int], None], set_jo_balance: Callable[[bool], None],
-                 clock: Callable[[], float] = time.time, rng=None, parent=None) -> None:
+                 clock: Callable[[], float] = time.time, rng=None, parent=None,
+                 place: Optional[Callable[[dict, int], None]] = None,
+                 log: Callable[[str], None] = lambda _text: None) -> None:
         super().__init__(parent)
         self._path = os.path.join(folder, SETTINGS_FILE)
         self._say, self._move, self._set_jo_balance = say, move, set_jo_balance
+        # A joining player: the plain team swap (no kill), and a line for WolfRAT's own log.
+        # No ``place`` = the feature cannot run (nobody is ever moved the ordinary way for it).
+        self._place, self._log = place, log
         cfg = self._load()
         self.mode = cfg.get("mode", MODE_OFF) if cfg.get("mode") in MODE_LABELS else MODE_OFF
         # What "!autobalance on" goes back to: the kind of balance the owner last had on.
@@ -48,6 +53,8 @@ class AutoBalancePanel(QWidget):
             self.last_on = self.mode
         self.balancer = Balancer(gap=int(cfg.get("gap", DEFAULT_GAP)), clock=clock, rng=rng)
         self.balancer.skill_on = cfg.get("skill", True) is not False
+        self.balancer.place_on = place is not None and cfg.get("place", True) is not False
+        self._place_wanted = cfg.get("place", True) is not False
         try:
             trigger = int(cfg.get("trigger", DEFAULT_TRIGGER))
         except (TypeError, ValueError):
@@ -60,6 +67,7 @@ class AutoBalancePanel(QWidget):
         self.round_state_source: Callable[[], Optional[tuple]] = lambda: None
         self.arrived_source: Callable[[str], Optional[float]] = lambda _name: None
         self.score_kept_source: Callable[[], bool] = lambda: False
+        self.joining_source: Callable[[str], Optional[tuple]] = lambda _name: None
         # Coloured lines through the chat helper, set by the main window: one player only /
         # everybody (the second needs the name of any player on the server).  None = no helper.
         self.private_source: Optional[Callable[[str, str], bool]] = None
@@ -70,6 +78,7 @@ class AutoBalancePanel(QWidget):
         self.balancer.round_state = lambda: self.round_state_source()
         self.balancer.arrived_at = lambda name: self.arrived_source(name)
         self.balancer.score_kept = lambda: self.score_kept_source()
+        self.balancer.joining = lambda name: self.joining_source(name)
         self.game_type_source: Callable[[], Optional[int]] = lambda: None
         self.current_map_source: Callable[[], Optional[str]] = lambda: None
         self.vote_active_source: Callable[[], bool] = lambda: False
@@ -94,7 +103,7 @@ class AutoBalancePanel(QWidget):
             with open(self._path, "w") as f:
                 json.dump({"mode": self.mode, "gap": self.balancer.gap,
                            "skill": self.balancer.skill_on, "trigger": self.balancer.trigger,
-                           "last_on": self.last_on}, f, indent=2)
+                           "place": self._place_wanted, "last_on": self.last_on}, f, indent=2)
         except OSError:
             pass
 
@@ -151,6 +160,19 @@ class AutoBalancePanel(QWidget):
         self.trigger_spin.valueChanged.connect(self._trigger_changed)
         skill_row.addWidget(self.trigger_spin)
         layout.addLayout(skill_row)
+        self.place_box = QCheckBox("Put a joining player on the side that needs them, while they load in")
+        self.place_box.setChecked(self._place_wanted)
+        self.place_box.setToolTip(
+            "Needs the balance by rating above. The server gives a joining player a side on\n"
+            "numbers alone: with level teams it is always the Rebels. While the player is still\n"
+            "loading in, WolfRAT works out the score with them on each side and, when the other\n"
+            "side is the fairer one, swaps them across. They have not spawned yet, so nobody is\n"
+            "killed, nothing is said in chat and the player lands on their side as normal.\n"
+            "With the two sides about the same, they go to the side that is losing the round.\n"
+            "With uneven numbers the server has already put them on the short side: left alone.\n"
+            "Never once they are in the game. WolfRAT's log says what was done with each join.")
+        self.place_box.toggled.connect(self._place_toggled)
+        layout.addWidget(self.place_box)
         self._follow_mode()
         self.status_lbl = QLabel()
         self.status_lbl.setWordWrap(True)
@@ -177,6 +199,13 @@ class AutoBalancePanel(QWidget):
         on = self.mode == MODE_WOLFRAT
         self.skill_box.setEnabled(on)
         self.trigger_spin.setEnabled(on and self.balancer.skill_on)
+        self.place_box.setEnabled(on and self.balancer.skill_on and self._place is not None)
+
+    def _place_toggled(self, checked: bool) -> None:
+        self._place_wanted = checked
+        self.balancer.place_on = checked and self._place is not None
+        self._save()
+        self.refresh_status()
 
     def _skill_toggled(self, checked: bool) -> None:
         self.balancer.skill_on = checked
@@ -273,6 +302,14 @@ class AutoBalancePanel(QWidget):
         for action in actions:
             if isinstance(action, Move):
                 self._move(action.player, action.to_team)
+            elif isinstance(action, Place):
+                if self._place is not None:
+                    self._place(action.player, action.to_team)
+            elif isinstance(action, Note):
+                try:
+                    self._log(action.text)
+                except Exception:
+                    pass
             elif isinstance(action, Tell):
                 self._tell(action.name, action.text)
             elif isinstance(action, Say):
@@ -355,7 +392,10 @@ class AutoBalancePanel(QWidget):
         text += f" (acts at {balancer.trigger})"
         if balancer.held and balancer.state in ("idle", "countdown"):
             text += f" - {balancer.held}"
-        return text + "."
+        text += "."
+        if balancer.place_on and balancer.last_join:
+            text += f" Last join: {balancer.last_join}."
+        return text
 
     def refresh_status(self) -> None:
         self.status_lbl.setText(self.status_text())

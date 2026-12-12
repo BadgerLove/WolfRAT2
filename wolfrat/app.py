@@ -11627,6 +11627,24 @@ class MainWindow(QMainWindow):
                 context=f"Auto-balance {player_target.name}",
             )
 
+        def _balance_place(player, to_team):
+            # A player still loading in: the server's plain team swap.  No kill (there is
+            # no body yet, so no death on their card) and nothing said to anybody.
+            try:
+                player_target = player_entry_from_legacy(player)
+            except (TypeError, ValueError) as error:
+                wire_log(f"[BALANCE] cannot target {player.get('name')!r}: {error}")
+                return
+            submit_admin(
+                self.players_tab,
+                lambda: self.server.swap_player(player_target),
+                context=f"Auto-balance, joining player {player_target.name}",
+            )
+
+        def _balance_log(text):
+            wire_log(f"[BALANCE] {text}")
+            self.server._log(f"Auto-balance: {text}")
+
         self.auto_balance_panel = AutoBalancePanel(
             os.path.dirname(str(self.runtime.path("wolfrat_balance.json"))),
             say=lambda text: submit_admin(
@@ -11641,6 +11659,8 @@ class MainWindow(QMainWindow):
                 lambda: self.server.set_setting("AutoBalanceOnRecycle", on),
                 context="Joint Ops auto-balance on map start",
             ),
+            place=_balance_place,
+            log=_balance_log,
         )
         self.auto_balance_panel.game_type_source = self.bans_tab.game_type_now
         self.auto_balance_panel.current_map_source = lambda: self.map_voting_tab._current_map
@@ -11656,6 +11676,7 @@ class MainWindow(QMainWindow):
         self.auto_balance_panel.round_source = lambda: _balance_records("round_now")
         self.auto_balance_panel.round_state_source = lambda: _balance_records("round_state")
         self.auto_balance_panel.arrived_source = lambda name: _balance_records("arrived", name)
+        self.auto_balance_panel.joining_source = lambda name: _balance_records("joining", name)
 
         def _balance_score_kept():
             keeper = getattr(getattr(self, "keep_stats_panel", None), "keeper", None)

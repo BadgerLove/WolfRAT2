@@ -74,6 +74,27 @@ swap, and !1 does nothing:
 
 With balancing by rating off, or no ratings (WolfRAT on another PC; a co-op server never
 balances at all), it is the old way exactly: the !1 ask, volunteers first, then at random.
+
+A player who is joining is put on the side that needs them (Dale 2026-12-12: "Balancing new
+player inbound, switching over, do it silently ... just like an auto balance joined right
+after they started").  The server gives a joining player a side on numbers alone
+(Server_AssignPlayerTeam @0x4FE310, kong.c 243877: ``(team 1 count > team 2 count) + 1`` over
+every slot but theirs, the host's included - so with level teams it is always the Rebels),
+and it does so the moment they take a slot, some 20 seconds before they are in the game.
+While they are still loading (``Balancer.joining``, from the match records: a new slot, not
+yet playing) WolfRAT works out the score with them on each side, with the same rating the
+balance uses for everybody (``join_side``):
+
+* numbers level before they came: they go where the score ends nearest zero; when the two
+  are within JOIN_CLOSE of each other, to the side that is losing the round, and when
+  nobody is clearly losing they stay where the server put them;
+* numbers not level: the server has put them on the short side, and there they stay;
+* the move is the server's plain team swap, with no kill (they have no body yet) and no
+  line to anybody (``Place``); WolfRAT's log says what was done and why (``Note``);
+* they count as moved for the round, so no later pick moves them again;
+* never once they are playing, never later than JOIN_WINDOW seconds after they took the
+  slot, and never when more than JOIN_MAX_AT_ONCE players appear in one look (that is a
+  map loading, not people joining).
 """
 
 from __future__ import annotations
@@ -125,6 +146,12 @@ PROTECT_BIG_SIDE = 6       # on a side of this many or more ...
 PROTECT_TOP_BIG = 2        # ... its top two players are never moved;
 PROTECT_TOP_SMALL = 1      # on a smaller side, its top one
 CLOSE_POINTS = 5.0         # picks this near the best one count as equal: the latest arrival goes
+# A player who is joining (still loading in) is put on the side that needs them.
+JOIN_MIN_AGE = 2.0         # seconds after the slot is taken before deciding (a linked name gets its rating)
+JOIN_WINDOW = 15.0         # ... and never later than this: they may be in the game by then
+JOIN_CLOSE = 10.0          # the two sides this near on score: the side losing the round gets them
+JOIN_MAX_AT_ONCE = 2       # more new players than this in one look = a map loading, nobody is placed
+JOIN_FORGET = 180.0        # how long a decided join is remembered (longer than the records report it)
 NOTICE_COLOUR, MOVED_COLOUR = "ff8000", "00ff00"                     # orange warnings, green "Moved to"
 TELL_HEAD, TELL_MOVE, TELL_QUIET = "ffff00", "00ff00", "c0c0c0"      # the private line
 _NAME_CODE = re.compile(r"<c[0-9A-Fa-f]{3,6}>|</>")
@@ -148,6 +175,20 @@ class Move:
 class Tell:
     """One line to one player only (already in colour)."""
     name: str
+    text: str
+
+
+@dataclass(frozen=True)
+class Place:
+    """A player who is still loading in goes to this side: the plain team swap, no kill, and
+    nothing is said to anybody."""
+    player: dict
+    to_team: int
+
+
+@dataclass(frozen=True)
+class Note:
+    """A line for WolfRAT's own log only."""
     text: str
 
 
@@ -255,6 +296,22 @@ def round_leader(state) -> int:
         zone_lead = 1 if z1 > z2 else 2
         return zone_lead if kill_lead in (0, zone_lead) else 0
     return kill_lead
+
+
+def join_side(ratings: dict, newcomer: float, on: int, leader: int = 0) -> tuple:
+    """Where a player who has just joined should play: (side, scores).  ``ratings`` = the two
+    sides WITHOUT them, ``newcomer`` = their rating, ``on`` = the side the server put them on,
+    ``leader`` = the side winning the round (0 = nobody clearly).  ``scores`` = {1: the score
+    with them on Joint Ops, 2: with them on the Rebels}, or None when there is nothing to
+    weigh: the numbers were not level (the server has put them on the short side) or nobody
+    else is on."""
+    one, two = list(ratings[1]), list(ratings[2])
+    if len(one) != len(two) or not one:
+        return on, None
+    scores = {1: score_of(one + [float(newcomer)], two), 2: score_of(one, two + [float(newcomer)])}
+    if abs(abs(scores[1]) - abs(scores[2])) <= JOIN_CLOSE:
+        return (3 - leader if leader in (1, 2) else on), scores
+    return (1 if abs(scores[1]) < abs(scores[2]) else 2), scores
 
 
 def protected(side: list) -> set:
@@ -374,7 +431,11 @@ class Balancer:
     ``minutes_left()`` -> minutes left in the round, None = no timer / not known;
     ``round_state()`` -> ((kills, kills), (zones, zones)) by side, None = not known;
     ``arrived_at(name)`` -> when the player was first seen on the server, None = not known;
-    ``score_kept()`` -> True when a moved player keeps their score (Keep stats on team change).
+    ``score_kept()`` -> True when a moved player keeps their score (Keep stats on team change);
+    ``joining(name)`` -> (seconds since they took their slot, True once they are playing,
+    the slot's key, the slot's state) for a player who joined in the last minute, else None.
+
+    ``place_on``: a joining player is put on the side that needs them (only with ``auto``).
 
     ``auto`` (set by every tick) = balancing by rating is on AND there are ratings: WolfRAT
     picks who moves and nobody is asked to volunteer.  Otherwise it is the old way."""
@@ -390,6 +451,10 @@ class Balancer:
         self.round_state: Callable[[], Optional[tuple]] = lambda: None
         self.arrived_at: Callable[[str], Optional[float]] = lambda _name: None
         self.score_kept: Callable[[], bool] = lambda: False
+        self.joining: Callable[[str], Optional[tuple]] = lambda _name: None
+        self.place_on = True
+        self.last_join = ""                  # what was done with the last player who joined
+        self._join_done: dict = {}           # slot key -> when it was decided
         self._clock = clock
         self._rng = rng or random.Random()
         self._round_key = None
@@ -495,6 +560,62 @@ class Balancer:
             return False
         return True
 
+    # ---- a player who is joining ----------------------------------------------------
+    def _place_joiners(self, sides, ratings, now) -> list:
+        """Place and Note actions for the players who are still loading in (the module
+        docstring has the rule).  One move a look at most: the next one is weighed against
+        the teams as that move leaves them."""
+        self._join_done = {key: when for key, when in self._join_done.items() if now - when < JOIN_FORGET}
+        fresh = []
+        for team in (1, 2):
+            for index, player in enumerate(sides[team]):
+                try:
+                    info = self.joining(_name(player))
+                except Exception:
+                    info = None
+                if info and info[2] not in self._join_done:
+                    fresh.append((team, index, player, info))
+        if not fresh:
+            return []
+        if len(fresh) > JOIN_MAX_AT_ONCE:              # a map loading, not people joining
+            for _team, _index, _player, info in fresh:
+                self._join_done[info[2]] = now
+            return [Note(f"Join: {len(fresh)} players appeared at once - nobody placed")]
+        actions = []
+        fresh.sort(key=lambda item: -item[3][0])       # the one who has waited longest first
+        for team, index, player, info in fresh:
+            age, playing, key = float(info[0]), bool(info[1]), info[2]
+            state = info[3] if len(info) > 3 else "?"
+            if age < JOIN_MIN_AGE:
+                continue                               # the next look
+            self._join_done[key] = now
+            rest = {1: list(ratings[1]), 2: list(ratings[2])}
+            mine = rest[team].pop(index)
+            who = f"{shown(_name(player))} (rating {mine:.0f}, {age:.0f}s after joining, state {state})"
+            numbers = f"{len(rest[1])} v {len(rest[2])}"
+            if playing or age > JOIN_WINDOW:
+                why = "already in the game" if playing else "seen too late"
+                self.last_join = f"{shown(_name(player))} left on {TEAM_NAMES[team]} ({why})"
+                actions.append(Note(f"Join: {who} not placed, {why} - left on {TEAM_NAMES[team]}"))
+                continue
+            side, scores = join_side(rest, mine, team, self._leader())
+            if scores is None:
+                self.last_join = f"{shown(_name(player))} left on {TEAM_NAMES[team]} (numbers were {numbers})"
+                actions.append(Note(f"Join: {who} left on {TEAM_NAMES[team]} - the numbers were {numbers}"))
+                continue
+            both = (f"score {scores[team]:+.0f} on {TEAM_NAMES[team]}, "
+                    f"{scores[3 - team]:+.0f} on {TEAM_NAMES[3 - team]}")
+            if side == team:
+                self.last_join = f"{shown(_name(player))} left on {TEAM_NAMES[team]} (the fairer side)"
+                actions.append(Note(f"Join: {who} stays on {TEAM_NAMES[team]} - {both}"))
+                continue
+            self._moved.add(_name(player).lower())
+            self.last_join = f"{shown(_name(player))} put on {TEAM_NAMES[side]} while loading in"
+            actions.append(Place(player, side))
+            actions.append(Note(f"Join: {who} put on {TEAM_NAMES[side]} while loading - {both}"))
+            break                                      # the others at the next look, against the new teams
+        return actions
+
     def _say(self, lines) -> list:
         """Lines for everybody: in colour when WolfRAT is picking (the old way's lines stay
         as they were)."""
@@ -516,7 +637,13 @@ class Balancer:
         ratings = side_ratings(sides, self.rating_of) if self.skill_on else None
         self.auto = ratings is not None
         self.score = score_of(ratings[1], ratings[2]) if ratings is not None else None
+        placed = self._place_joiners(sides, ratings, now) if self.auto and self.place_on else []
+        if any(isinstance(action, Place) for action in placed):
+            return placed                               # the teams are changing: look again at the next poll
+        return placed + self._watch(sides, ratings, info, now, gap, bigger, uneven)
 
+    def _watch(self, sides, ratings, info, now, gap, bigger, uneven) -> list:
+        """The balance of the players already on: settle, warn, move."""
         if self.state == "cooldown":
             if now < self._cooldown_until:
                 return []
