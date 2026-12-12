@@ -707,7 +707,8 @@ def test_panel_rating_balance_is_on_by_default_at_50_and_only_live_with_wolfrats
     panel.skill_box.setChecked(True)
     panel.trigger_spin.setValue(45)
 
-    assert rig.saved() == {"mode": "wolfrat", "gap": 2, "skill": True, "trigger": 45, "last_on": "wolfrat"}
+    assert rig.saved() == {"mode": "wolfrat", "gap": 2, "skill": True, "trigger": 45, "place": True,
+                           "last_on": "wolfrat"}
     again = rig.build()
     assert again.balancer.trigger == 45 and again.skill_box.isChecked() and again.mode == ab.MODE_WOLFRAT
 

@@ -11639,6 +11639,11 @@ class MainWindow(QMainWindow):
                 self.players_tab,
                 lambda: self.server.swap_player(player_target),
                 context=f"Auto-balance, joining player {player_target.name}",
+                on_success=lambda _result: _balance_log(
+                    f"Join: {player_target.name} is on {'Joint Ops' if to_team == 1 else 'Rebels'} "
+                    "(the server's player list agrees)"),
+                on_failure=lambda message: _balance_log(
+                    f"Join: the swap of {player_target.name} was not confirmed - {message}"),
             )
 
         def _balance_log(text):
