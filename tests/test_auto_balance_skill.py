@@ -61,9 +61,12 @@ WEAK = {"Eve": 1010, "Fay": 980, "Gus": 950, "Hal": 900}            # average 96
 # ---- the arithmetic ---------------------------------------------------------------------------
 
 def test_the_lines_fit_the_chat_limit():
-    for line in ab.skill_warning_lines():
+    for line in ab.skill_warning_lines() + ab.auto_warning_lines(1, 2) + ab.auto_warning_lines(2, 6):
         assert len(line) <= ab.CHAT_LIMIT, line
-    assert ab.skill_warning_lines()[1] == "Swapping one player each way in 30s - !1 to volunteer"
+    assert ab.skill_warning_lines()[1] == "Swapping one player each way in 30s, picked by rating"
+    assert ab.auto_warning_lines(1, 2) == ["Auto-balance: Joint Ops have 2 more players than Rebels",
+                                           "Evening the teams in 30s - players are picked by rating"]
+    assert "!1" not in " ".join(ab.skill_warning_lines() + ab.auto_warning_lines(1, 2))      # nobody is asked
 
 
 def test_the_score_is_the_gap_in_averages_plus_50_a_head():
@@ -298,7 +301,7 @@ def test_the_numbers_going_uneven_during_the_warning_becomes_a_head_count_balanc
 
     moved = rig.moved(done)
     assert list(moved.values()) == [2] and rig.balancer.why == "count"   # one player, bigger side to smaller
-    assert list(moved) == ["Ace"]                                        # and the one who leaves it fairest
+    assert list(moved) == ["Cal"]        # who leaves it fairest, the top two of a side of six left where they are
 
 
 def test_no_swap_is_announced_when_none_would_help():
@@ -421,27 +424,175 @@ def test_a_source_that_fails_never_breaks_the_balance():
 
 # ---- volunteers -------------------------------------------------------------------------------
 
-def test_a_volunteer_from_either_side_goes_when_that_makes_it_fair():
+def test_with_ratings_nobody_is_asked_and_typing_1_does_nothing():
     rig = Rig(STRONG, WEAK)
-    rig.to_warning()
+    warning = rig.to_warning()
+    assert rig.balancer.auto is True and "!1" not in " ".join(says(warning))
 
-    assert says(rig.balancer.volunteer("gus")) == ["Gus volunteered to join Joint Ops"]
-    assert says(rig.balancer.volunteer("Ace")) == ["Ace volunteered to join Rebels"]
-    assert rig.balancer.volunteer("Ace") == [] and rig.balancer.volunteer("Nobody") == []
-    done = rig.tick(ab.COUNTDOWN_SECONDS)
-
-    # 180 apart: the score lands on 15, fair enough, so the two volunteers go (Ace for Hal would be 10)
-    assert rig.moved(done) == {"Ace": 2, "Gus": 1}
-
-
-def test_a_volunteer_who_would_not_fix_it_is_not_used():
-    rig = Rig(STRONG, WEAK)
-    rig.to_warning()
-    rig.balancer.volunteer("Dee")                                        # 1000: swapping Dee for anyone leaves it far off
-
+    assert rig.balancer.volunteer("gus") == [] and rig.balancer.volunteer("Ace") == []
+    assert rig.balancer.volunteers == {}
     moved = rig.moved(rig.tick(ab.COUNTDOWN_SECONDS))
 
-    assert "Dee" not in moved and moved["Hal"] == 1
+    assert moved == {"Bob": 2, "Hal": 1}                                 # the pick, whoever typed !1
+
+
+# ---- who WolfRAT never picks ----------------------------------------------------------------------
+
+def test_the_top_players_of_a_side_are_protected():
+    assert ab.protected([1000]) == set() and ab.protected([]) == set()
+    assert ab.protected([900, 1100]) == {1}
+    assert ab.protected([1000, 1100, 1050, 900, 950]) == {1}             # five a side: the top one
+    assert ab.protected([1000, 1100, 1050, 900, 950, 980]) == {1, 2}     # six a side: the top two
+    assert ab.protected([1000, 1000, 1000]) == {0}                       # level: the first of them
+
+
+def test_a_rating_swap_never_moves_a_sides_top_player():
+    """The first night: Nikolay, then jiaho twice - each time their side's best player."""
+    rig = Rig(STRONG, WEAK)                              # Ace for Hal would leave -10, Bob for Hal +10
+    moved = rig.moved(rig.to_deadline())
+
+    assert "Ace" not in moved and "Eve" not in moved and moved == {"Bob": 2, "Hal": 1}
+
+
+def test_when_only_a_top_player_could_fix_it_nothing_is_done():
+    one = {"Star": 1300, "B": 1000, "C": 1000}
+    two = {"D": 1000, "E": 1000, "F": 1000}              # score 100, and only moving Star would help
+    rig = Rig(one, two)
+    for _ in range(10):
+        assert rig.tick(10) == []
+    assert rig.balancer.held == "no swap would make it fairer"
+
+
+def test_nobody_is_moved_twice_in_a_round_and_the_next_round_starts_afresh():
+    one = {"A": 1150, "B": 1050, "C": 1000, "D": 1000, "E": 1000}        # 5 v 3 (the test leaves the teams as they were)
+    two = {"F": 1000, "G": 1000, "H": 1000}
+    rig = Rig(one, two)
+    first = list(rig.moved(rig.to_deadline()))
+    assert rig.tick(ab.COOLDOWN_SECONDS) == []
+    rig.tick(ab.SETTLE_SECONDS)
+    second = list(rig.moved(rig.tick(ab.COUNTDOWN_SECONDS)))
+    assert rig.tick(ab.COOLDOWN_SECONDS) == []
+    rig.tick(ab.SETTLE_SECONDS)
+    third = list(rig.moved(rig.tick(ab.COUNTDOWN_SECONDS)))
+
+    assert len({first[0], second[0], third[0]}) == 3 and "A" not in (first + second + third)
+
+    rig.round_id, rig.started = 8, rig.clock.now - 200
+    assert rig.tick(ab.COOLDOWN_SECONDS) == []
+    rig.tick(ab.SETTLE_SECONDS)
+    assert list(rig.moved(rig.tick(ab.COUNTDOWN_SECONDS))) == first      # a new round: the best pick again
+
+
+def test_when_everybody_else_has_been_moved_the_numbers_are_still_evened():
+    rig = Rig({"A": 1100, "B": 1000, "C": 1010}, {"D": 1000})
+    rig.tick()                                                           # (the round is seen: the list is this round's)
+    rig.balancer._moved = {"b", "c"}
+    moved = rig.moved(rig.to_deadline())
+
+    assert list(moved) == ["B"]                                          # somebody already moved before the top player
+
+
+def test_of_two_equal_picks_the_latest_arrival_goes():
+    one = {"A": 1150, "B": 1000, "C": 1000, "D": 1000, "E": 1000}
+    two = {"F": 1000, "G": 1000, "H": 1000}
+    rig = Rig(one, two)
+    rig.balancer.arrived_at = {"B": 100.0, "C": 300.0, "D": 900.0, "E": 500.0}.get
+    assert list(rig.moved(rig.to_deadline())) == ["D"]
+
+    swap = Rig({"Top": 1200, "X": 1100, "Y": 1100, "Z": 1000}, {"T": 1000, "P": 900, "Q": 900, "R": 900})
+    swap.balancer.arrived_at = {"Y": 800.0, "Q": 700.0, "X": 10.0}.get
+    assert swap.moved(swap.to_deadline()) == {"Y": 2, "Q": 1}
+
+
+def test_a_later_arrival_does_not_beat_a_clearly_better_pick():
+    one = {"A": 1150, "B": 1050, "C": 1000, "D": 900, "E": 900}          # moving C or B leaves 12.5; D or E 37.5
+    two = {"F": 1000, "G": 1000, "H": 1000}
+    rig = Rig(one, two)
+    rig.balancer.arrived_at = {"E": 900.0}.get
+
+    assert list(rig.moved(rig.to_deadline())) in (["C"], ["B"])
+
+
+def test_when_the_bigger_side_is_losing_its_lowest_rated_player_goes():
+    one = {"A": 1150, "B": 1050, "C": 1000, "D": 950, "E": 900}
+    two = {"F": 1000, "G": 1000, "H": 1000}
+    rig = Rig(one, two)
+    rig.balancer.round_state = lambda: ((20, 45), (1, 3))                # Rebels, the smaller side, are winning
+    assert list(rig.moved(rig.to_deadline())) == ["E"]
+
+
+# ---- what the players are told ------------------------------------------------------------------------
+
+def tells(actions):
+    return {a.name: a.text for a in actions if isinstance(a, ab.Tell)}
+
+
+def test_each_moved_player_is_told_why_in_a_private_coloured_line():
+    rig = Rig(STRONG, WEAK)
+    rig.balancer.score_kept = lambda: True
+    told = tells(rig.to_deadline())
+
+    assert told == {
+        "Bob": "<cffff00>Auto-balance: <c00ff00>you were moved to Rebels <cc0c0c0>to even the teams on skill."
+               " Your score is kept.",
+        "Hal": "<cffff00>Auto-balance: <c00ff00>you were moved to Joint Ops <cc0c0c0>to even the teams on skill."
+               " Your score is kept."}
+    assert all(len(text) <= 118 for text in told.values())
+
+    count = Rig({"A": 1150, "B": 1050, "C": 1000, "D": 950, "E": 900}, {"F": 1000, "G": 1000, "H": 1000})
+    told = tells(count.to_deadline())
+    assert len(told) == 1
+    assert list(told.values())[0].endswith("<cc0c0c0>to even the numbers.")           # score not kept: not promised
+
+
+def test_the_lines_for_everybody_are_in_colour_when_wolfrat_picks():
+    rig = Rig(STRONG, WEAK)
+    warning = rig.to_warning()
+    done = rig.tick(ab.COUNTDOWN_SECONDS)
+
+    assert [a.colour for a in warning] == [ab.NOTICE_COLOUR, ab.NOTICE_COLOUR]
+    assert [(a.text, a.colour) for a in done if isinstance(a, Say)] == [
+        ("Moved to Rebels: Bob", ab.MOVED_COLOUR), ("Moved to Joint Ops: Hal", ab.MOVED_COLOUR)]
+    rig = Rig(STRONG, WEAK)
+    rig.to_warning()
+    rig.table.update({"Ace": 980, "Bob": 970, "Cal": 960})
+    assert rig.tick(5) == [Say(ab.CANCEL_LINE, ab.NOTICE_COLOUR)]
+
+
+def test_a_name_with_colour_codes_is_shown_plain_and_told_by_its_real_name():
+    assert ab.shown("<cFF69B4>Rr</>") == "Rr" and ab.shown("a<b>c") == "a(b)c" and ab.shown("Plain") == "Plain"
+    one = {"Ace": 1130, "<cFF69B4>Rr</>": 1090, "Cal": 1040, "Dee": 1000}
+    rig = Rig(one, WEAK)
+    done = rig.to_deadline()
+
+    assert "Moved to Rebels: Rr" in says(done)
+    assert "<cFF69B4>Rr</>" in tells(done)                               # the helper finds the slot by the real name
+
+
+# ---- with balancing by rating off, or no ratings: the old way exactly --------------------------------------
+
+def test_with_rating_balance_off_it_asks_for_volunteers_and_picks_at_random_as_before():
+    one = {"A": 1150, "B": 1050, "C": 1000, "D": 950, "E": 900}
+    two = {"F": 1000, "G": 1000, "H": 1000}
+    rig = Rig(one, two)
+    rig.balancer.skill_on = False
+
+    warning = rig.to_warning()
+    assert rig.balancer.auto is False and rig.balancer.score is None
+    assert warning == [Say(line) for line in ab.warning_lines(1, 2)]     # the !1 ask, no colour
+    assert says(rig.balancer.volunteer("A")) == ["A volunteered to join Rebels"]
+    done = rig.tick(ab.COUNTDOWN_SECONDS)
+
+    assert rig.moved(done) == {"A": 2}                                   # the volunteer goes, top player or not
+    assert done[1:] == [Say("Moved to Rebels: A")] and tells(done) == {}
+
+
+def test_with_no_ratings_it_is_the_old_way_too():
+    rig = Rig({"A": 1, "B": 1, "C": 1, "D": 1}, {"E": 1, "F": 1})
+    rig.balancer.rating_of = None
+    assert rig.to_warning() == [Say(line) for line in ab.warning_lines(1, 2)]
+    assert says(rig.balancer.volunteer("c")) == ["C volunteered to join Rebels"]
+    assert rig.moved(rig.tick(ab.COUNTDOWN_SECONDS)) == {"C": 2}
 
 
 # ---- the head-count balance picks by rating --------------------------------------------------------
@@ -452,50 +603,11 @@ def test_a_head_count_balance_moves_whoever_leaves_it_fairest():
     rig = Rig(one, two)
 
     warning = rig.to_warning()
-    assert says(warning) == ab.warning_lines(1, 2)
+    assert says(warning) == ab.auto_warning_lines(1, 2)
     done = rig.tick(ab.COUNTDOWN_SECONDS)
 
     # after one move it is 4 v 4: moving C (1000) leaves 1012.5 v 1000 = 12.5; moving B leaves 1000 v 1012.5
     assert list(rig.moved(done)) in (["C"], ["B"]) and "Moved to Rebels: " in says(done)[0]
-
-
-def test_volunteers_still_go_first_in_a_head_count_balance():
-    one = {"A": 1150, "B": 1050, "C": 1000, "D": 950, "E": 900}
-    two = {"F": 1000, "G": 1000, "H": 1000}
-    rig = Rig(one, two)
-    rig.to_warning()
-    rig.balancer.volunteer("E")
-
-    done = rig.tick(ab.COUNTDOWN_SECONDS)
-
-    assert list(rig.moved(done)) == ["E"]          # the only volunteer goes, though C would leave it fairer
-
-
-def test_with_more_volunteers_than_needed_the_one_who_leaves_it_fairest_goes():
-    one = {"A": 1150, "B": 1050, "C": 1000, "D": 950, "E": 900}
-    two = {"F": 1000, "G": 1000, "H": 1000}
-    rig = Rig(one, two)
-    rig.to_warning()
-    rig.balancer.volunteer("E")
-    rig.balancer.volunteer("B")
-
-    done = rig.tick(ab.COUNTDOWN_SECONDS)
-
-    assert list(rig.moved(done)) == ["B"]          # B leaves it 12.5 apart, E 62.5
-
-
-def test_one_volunteer_and_two_needed_the_second_is_picked_by_rating():
-    one = {"A": 1150, "B": 1050, "C": 1000, "D": 950, "E": 900, "X": 1000}   # 6 v 2
-    two = {"F": 1000, "G": 1000}
-    rig = Rig(one, two)
-    rig.to_warning()
-    rig.balancer.volunteer("E")
-
-    moved = rig.moved(rig.tick(ab.COUNTDOWN_SECONDS))
-
-    assert len(moved) == 2 and moved["E"] == 2
-    # E (900) goes; with A the sides are 1000 v 1012.5, the nearest to level there is
-    assert set(moved) == {"E", "A"}
 
 
 def test_a_very_full_server_still_picks(monkeypatch):
@@ -692,11 +804,76 @@ def test_panel_runs_a_rating_swap_from_polls_and_says_where_the_score_stands(tmp
                                    " Rating: Joint Ops ahead by 105 (acts at 50).")
     rig.poll(ab.SETTLE_SECONDS)
     assert rig.said == ab.skill_warning_lines()
-    assert panel.status_text().startswith("Swapping one player each way in 30s - 0 volunteers")
+    assert panel.status_text().startswith("Swapping one player each way in 30s - players picked by rating (")
     rig.poll(ab.COUNTDOWN_SECONDS)
 
     assert sorted(team for _name, team in rig.moved) == [1, 2] and ("Hal", 1) in rig.moved
     assert panel.status_text().startswith("Just balanced (Joint Ops 4 v Rebels 4)")
+
+
+def test_panel_sends_the_private_line_and_the_coloured_lines_through_the_helper(tmp_path):
+    rig = PanelRig(tmp_path)
+    panel = rig.panel
+    private, public = [], []
+    panel.private_source = lambda name, text: private.append((name, text)) or True
+    panel.broadcast_source = lambda anchor, text: public.append((anchor, text)) or True
+    panel.score_kept_source = lambda: True
+    panel.arrived_source = lambda name: None
+    panel.mode_combo.setCurrentIndex(panel.mode_combo.findData(ab.MODE_WOLFRAT))
+    rig.poll()
+    rig.poll(ab.SETTLE_SECONDS)
+    rig.poll(ab.COUNTDOWN_SECONDS)
+
+    assert rig.said == []                                                # nothing the plain way
+    assert [text for _anchor, text in public] == [
+        "<cff8000>Auto-balance: teams are uneven on skill",
+        "<cff8000>Swapping one player each way in 30s, picked by rating",
+        "<c00ff00>Moved to Rebels: Bob", "<c00ff00>Moved to Joint Ops: Hal"]
+    assert {anchor for anchor, _text in public} == {"Ace"}               # any player on the server carries it
+    assert [name for name, _text in private] == ["Bob", "Hal"]
+    assert all(text.endswith("Your score is kept.") for _name, text in private)
+    assert sorted(rig.moved) == [("Bob", 2), ("Hal", 1)]
+
+
+def test_panel_falls_back_to_the_plain_lines_when_the_helper_is_not_there(tmp_path):
+    rig = PanelRig(tmp_path)
+    panel = rig.panel
+    tried = []
+    panel.broadcast_source = lambda anchor, text: tried.append(anchor) and False
+    panel.private_source = lambda name, text: 1 / 0                      # a helper that breaks
+    panel.mode_combo.setCurrentIndex(panel.mode_combo.findData(ab.MODE_WOLFRAT))
+    rig.poll()
+    rig.poll(ab.SETTLE_SECONDS)
+    rig.poll(ab.COUNTDOWN_SECONDS)
+
+    assert tried[:3] == ["Ace", "Bob", "Cal"]                            # three names tried, then the plain way
+    assert rig.said == ab.skill_warning_lines() + ["Moved to Rebels: Bob", "Moved to Joint Ops: Hal"]
+    assert sorted(rig.moved) == [("Bob", 2), ("Hal", 1)]
+
+
+def test_the_collector_knows_who_arrived_when(tmp_path):
+    from tests.test_mmr_collector import FakePlayers, FakeServer
+    from wolfrat import mmr_collector as mc
+    server = FakeServer()
+    server.join(1, "Early", team=1)
+    clock = Clock()
+    collector = mc.MatchCollector(str(tmp_path), players=FakePlayers(server), clock=clock)
+    assert collector.arrived("Early") is None
+    assert collector._open()
+    state = {'next_full': 0.0, 'game': 0}
+    t0 = clock.now
+    collector.step(t0, state)
+    server.join(2, "Late", team=2)
+    collector.step(t0 + 60.0, state)
+
+    assert collector.arrived("early") == t0 and collector.arrived("LATE") == t0 + 60.0
+    server.put(server.slot(1) + mc.ACTIVE, b"\x00")                      # Early leaves ...
+    collector.step(t0 + 120.0, state)
+    assert collector.arrived("Early") is None
+    server.join(1, "Early", team=1)                                      # ... and a rejoin is a new arrival
+    collector.step(t0 + 180.0, state)
+    assert collector.arrived("Early") == t0 + 180.0 > collector.arrived("Late")
+    collector._close()
 
 
 def test_panel_status_without_ratings_and_when_level(tmp_path):

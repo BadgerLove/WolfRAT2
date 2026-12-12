@@ -25,7 +25,7 @@ from wolfrat import coop_guard
 from wolfrat import manual_mode
 from wolfrat.auto_balance import (DEFAULT_GAP, DEFAULT_TRIGGER, FAIR_SCORE, MODE_JOINTOPS, MODE_LABELS,
                                   MODE_OFF, MODE_WOLFRAT, START_HOLD_SECONDS, TEAM_NAMES, VOLUNTEER,
-                                  Balancer, Move, Say, is_team_game, teams)
+                                  Balancer, Move, Say, Tell, is_team_game, teams)
 
 TRIGGER_RANGE = (FAIR_SCORE, 100)
 
@@ -58,10 +58,18 @@ class AutoBalancePanel(QWidget):
         self.round_source: Callable[[], Optional[tuple]] = lambda: None
         self.minutes_left_source: Callable[[], Optional[float]] = lambda: None
         self.round_state_source: Callable[[], Optional[tuple]] = lambda: None
+        self.arrived_source: Callable[[str], Optional[float]] = lambda _name: None
+        self.score_kept_source: Callable[[], bool] = lambda: False
+        # Coloured lines through the chat helper, set by the main window: one player only /
+        # everybody (the second needs the name of any player on the server).  None = no helper.
+        self.private_source: Optional[Callable[[str, str], bool]] = None
+        self.broadcast_source: Optional[Callable[[str, str], bool]] = None
         self.balancer.rating_of = lambda name: self.rating_source(name)
         self.balancer.round_now = lambda: self.round_source()
         self.balancer.minutes_left = lambda: self.minutes_left_source()
         self.balancer.round_state = lambda: self.round_state_source()
+        self.balancer.arrived_at = lambda name: self.arrived_source(name)
+        self.balancer.score_kept = lambda: self.score_kept_source()
         self.game_type_source: Callable[[], Optional[int]] = lambda: None
         self.current_map_source: Callable[[], Optional[str]] = lambda: None
         self.vote_active_source: Callable[[], bool] = lambda: False
@@ -122,8 +130,10 @@ class AutoBalancePanel(QWidget):
             "server's PC). WolfRAT works out one score for the teams: the gap between the two\n"
             "sides' average rating, plus up to 50 for each player one side has more (the full\n"
             "50 on small teams, about 25 at nine a side).\n"
-            "When the head count is balanced, the players who move are picked by rating\n"
-            "(volunteers still go first). With the numbers level and the score at the figure\n"
+            "With this ticked nobody is asked to volunteer: WolfRAT picks who moves, by rating,\n"
+            "and tells each moved player why in a private line. A side's top players are never\n"
+            "moved (the top two on a side of six or more) and nobody is moved twice in a round.\n"
+            "With the numbers level and the score at the figure\n"
             "on the right or more, WolfRAT warns 30 s ahead and swaps one player each way.\n"
             "A difference in numbers alone never starts a swap: the ratings must be apart too.\n"
             "The side that is winning the round is never made stronger. Once a round, and once\n"
@@ -263,8 +273,33 @@ class AutoBalancePanel(QWidget):
         for action in actions:
             if isinstance(action, Move):
                 self._move(action.player, action.to_team)
+            elif isinstance(action, Tell):
+                self._tell(action.name, action.text)
             elif isinstance(action, Say):
-                self._say(action.text)
+                if not (action.colour and self._broadcast(f"<c{action.colour}>{action.text}")):
+                    self._say(action.text)
+
+    def _tell(self, name: str, text: str) -> bool:
+        """One coloured line to one player.  No helper = nothing (the line for everybody
+        already says who was moved)."""
+        if self.private_source is None:
+            return False
+        try:
+            return bool(self.private_source(name, text))
+        except Exception:
+            return False
+
+    def _broadcast(self, text: str) -> bool:
+        """One coloured line to everybody through the helper; False = say it the plain way."""
+        if self.broadcast_source is None:
+            return False
+        for player in [p for p in self._players if str(p.get("id", "")) != "0"][:3]:
+            try:
+                if self.broadcast_source(str(player.get("name", "")), text):
+                    return True
+            except Exception:
+                pass
+        return False
 
     # ---- status line ----------------------------------------------------------------
     def status_text(self) -> str:
@@ -289,6 +324,9 @@ class AutoBalancePanel(QWidget):
         if state == "countdown":
             n = len(self.balancer.volunteers)
             what = "Swapping one player each way" if skill else "Balancing"
+            if self.balancer.auto:
+                return (f"{what} in {self.balancer.seconds_left()}s - "
+                        f"players picked by rating ({score}).{rating}")
             return (f"{what} in {self.balancer.seconds_left()}s - "
                     f"{n} volunteer{'s' if n != 1 else ''} ({score}).{rating}")
         if state == "settling":

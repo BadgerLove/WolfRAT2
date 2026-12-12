@@ -11655,6 +11655,20 @@ class MainWindow(QMainWindow):
         self.auto_balance_panel.rating_source = lambda name: _balance_records("balance_rating", name)
         self.auto_balance_panel.round_source = lambda: _balance_records("round_now")
         self.auto_balance_panel.round_state_source = lambda: _balance_records("round_state")
+        self.auto_balance_panel.arrived_source = lambda name: _balance_records("arrived", name)
+
+        def _balance_score_kept():
+            keeper = getattr(getattr(self, "keep_stats_panel", None), "keeper", None)
+            return bool(keeper is not None and keeper.keep_on_team_change)
+
+        def _balance_helper_line(name, text, everyone):
+            helper = getattr(self, "rank_tone", None)
+            return bool(helper is not None and helper.queue_line(name, text, tone=-1, everyone=everyone))
+
+        self.auto_balance_panel.score_kept_source = _balance_score_kept
+        # Coloured lines through the chat helper: to the moved player only, and to everybody.
+        self.auto_balance_panel.private_source = lambda name, text: _balance_helper_line(name, text, False)
+        self.auto_balance_panel.broadcast_source = lambda name, text: _balance_helper_line(name, text, True)
         self.auto_balance_panel.minutes_left_source = lambda: web_state.parse_gametime(
             (getattr(self.server, "game_settings", None) or {}).get("gametime"))[0]
         self.players_tab.balance_layout.addWidget(self.auto_balance_panel)

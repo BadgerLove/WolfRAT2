@@ -415,6 +415,7 @@ class MatchCollector:
         # How the round being kept stands, for the team balance: (round id, kills by side, zones by side).
         self._live: Optional[tuple] = None
         self._zones, self._zones_at, self._zones_round = (0, 0), 0.0, None
+        self._arrived: dict = {}      # name_lower -> when first seen on the server (this WolfRAT run)
         self._rated_settings = -1
         self.team_stats: dict = {}    # main name -> [seconds, revives, captures] (last fit)
         self.map_kills: dict = {}     # map file name -> kills kept on it (last fit; for the Maps window)
@@ -533,6 +534,12 @@ class MatchCollector:
     def _publish_live(self, frame, now: float) -> None:
         """Kills made by each side in the round so far (from the tracker's own spans) and the
         zones each side holds (read every ZONES_EVERY seconds)."""
+        if frame is not None:                       # who is on, and since when (a new dict each look)
+            present = {p.name.lower() for p in frame.players}
+            arrived = {name: when for name, when in self._arrived.items() if name in present}
+            for name in present:
+                arrived.setdefault(name, now)
+            self._arrived = arrived
         current = self._tracker.round if frame is not None else None
         if current is None:
             self._live = None
@@ -552,6 +559,12 @@ class MatchCollector:
             if team in ('1', '2'):
                 kills[int(team) - 1] += span['kills']
         self._live = (current['id'], (kills[0], kills[1]), self._zones)
+
+    def arrived(self, name: str) -> Optional[float]:
+        """When the player was first seen on the server by this WolfRAT (a rejoin counts as
+        arriving again), or None.  For the team balance: of two equal picks the later arrival
+        is moved."""
+        return self._arrived.get(str(name).lower())
 
     def round_state(self) -> Optional[tuple]:
         """((kills by Joint Ops, by Rebels), (zones held by Joint Ops, by Rebels)) for the round

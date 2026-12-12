@@ -177,6 +177,10 @@ class MatchRecordsPanel(QGroupBox):
         """The rating the team balance uses, None with no ratings (auto_balance.py)."""
         return self.collector.balance_rating(name)
 
+    def arrived(self, name: str):
+        """When the player was first seen on the server, or None."""
+        return self.collector.arrived(name)
+
     def round_state(self):
         """((kills, kills), (zones, zones)) by side for the round being kept, or None."""
         return self.collector.round_state()
