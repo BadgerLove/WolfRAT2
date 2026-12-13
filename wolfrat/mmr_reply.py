@@ -6,6 +6,8 @@ slot, no sound), so nobody else sees the number.  In colour, never plain white. 
 lines skip the admin chat path's 59 cut, so the limit is the client's line (mycmd.LINE_LIMIT).
 
 * rated:  "Your MMR: 1099 (combat 1108, team play -9) - 5th of 35 rated players"
+  The bracket is there whenever team play is on, "team play +0" included (Dale 2026-12-13: with
+  his team play at 0 the bracket vanished and the line looked broken).
 * NEW:    "Your MMR: NEW - 68 of 100 duels fought. Your number shows at 100."
 
 Linked names share one rating, so a player sees the same answer on any of their names.
@@ -34,6 +36,14 @@ def ordinal(n: int) -> str:
     return str(n) + {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
 
 
+def parts_text(ratings, name: str):
+    """"combat 1106, team play +0": shown whenever the ratings carry a team play part at all (team play
+    switched on), even when this player's part is 0.  None when team play is off."""
+    if not getattr(ratings, "_team", None):
+        return None
+    return "combat %d, team play %+d" % (ratings.combat(name), ratings.team(name))
+
+
 def reply(ratings, name: str, limit: int = LINE_LIMIT) -> list:
     """The line(s) for ``name``.  ``ratings`` = mmr_rating.Ratings (the last fit)."""
     value = ratings.value(name)
@@ -44,7 +54,7 @@ def reply(ratings, name: str, limit: int = LINE_LIMIT) -> list:
                 + _c(QUIET, f"- {have} of {need} duels fought. Your number shows at {need}."))
         return [line[:limit]]
     head = _c(HEADING, "Your MMR: ") + _c(NUMBER, str(value))
-    parts = ratings.parts_text(name)
+    parts = parts_text(ratings, name)
     middle = _c(PARTS, f" ({parts})") if parts else ""
     place = ratings.place(name)
     tail = _c(QUIET, f" - {ordinal(place[0])} of {place[1]} rated players") if place else ""

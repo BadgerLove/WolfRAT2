@@ -42,8 +42,17 @@ def test_a_linked_name_gets_its_players_rating():
     assert mmr_reply.reply(r, "ALT") == mmr_reply.reply(r, "ace")
 
 
-def test_with_no_team_play_part_only_the_number_and_the_place_are_said():
+def test_a_team_play_part_of_zero_is_still_shown():
+    # Dale 2026-12-13: with his team play at 0 the bracket vanished and the line looked broken.
     r = ratings()
+    assert plain(mmr_reply.reply(r, "low")[0]) == "Your MMR: %d (combat %d, team play +0) - 3rd of 3 rated players" % (
+        r.value("low"), r.combat("low"))
+
+
+def test_with_team_play_switched_off_only_the_number_and_the_place_are_said():
+    raw = {("ace", "mid"): 160, ("mid", "ace"): 80, ("mid", "low"): 150, ("low", "mid"): 90}
+    strength, duels = fit(raw)
+    r = Ratings(strength, duels)
     assert plain(mmr_reply.reply(r, "low")[0]) == "Your MMR: %d - 3rd of 3 rated players" % r.value("low")
 
 
