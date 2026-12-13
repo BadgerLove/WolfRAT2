@@ -107,7 +107,9 @@ class LinkedNamesDialog(QDialog):
         self.tree.clear()
         self.apart_list.clear()
         self.history_list.clear()
-        for when, what, a, b in self._collector.alts.history():
+        central = self._central()
+        history = getattr(self._collector, "link_history", None)
+        for when, what, a, b in (history() if history is not None else self._collector.alts.history()):
             stamp = time.strftime("%d %b %Y %H:%M", time.localtime(when))
             self.history_list.addItem(f"{stamp}   {self._show_name(a)}  and  {self._show_name(b)}:  {what}")
         if links is None or ratings is None:
@@ -140,9 +142,16 @@ class LinkedNamesDialog(QDialog):
                 combo.addItem(self._show_name(name), name)
             combo.setEditText(typed)
             combo.blockSignals(False)
-        self.note_lbl.setText(
-            "%d player%s with more than one name." % (len(links.groups), "" if len(links.groups) == 1 else "s"))
+        text = "%d player%s with more than one name." % (len(links.groups), "" if len(links.groups) == 1 else "s")
+        if central:
+            text += (" These are the global TAC hub's links, the same on every server using it: links are "
+                     "managed centrally by the hub owner, so nothing can be changed here.")
+        self.note_lbl.setText(text)
         self._sync()
+
+    def _central(self) -> bool:
+        """True while 'Use global TAC MMR' is on: the hub's links, shown read-only."""
+        return bool(getattr(self._collector, "links_managed_centrally", False))
 
     def _apart_row(self, a: str, b: str, why: str) -> None:
         item = QListWidgetItem(f"{self._show_name(a)}   and   {self._show_name(b)}   -   {why}")
@@ -164,15 +173,16 @@ class LinkedNamesDialog(QDialog):
         return text.lower() if text.lower() in self._collector.names else None
 
     def _sync(self) -> None:
-        self.separate_btn.setEnabled(self._picked_name() is not None)
-        self.join_btn.setEnabled(self.apart_list.currentItem() is not None)
+        central = self._central()
+        self.separate_btn.setEnabled(self._picked_name() is not None and not central)
+        self.join_btn.setEnabled(self.apart_list.currentItem() is not None and not central)
         first, second = self._typed(self.first_combo), self._typed(self.second_combo)
-        self.link_btn.setEnabled(bool(first and second and first != second))
+        self.link_btn.setEnabled(bool(first and second and first != second) and not central)
 
     # ---- the owner's word ----------------------------------------------------------------------
     def _separate(self) -> None:
         picked = self._picked_name()
-        if picked is None:
+        if picked is None or self._central():
             return
         name, group = picked
         for other in group:
@@ -182,7 +192,7 @@ class LinkedNamesDialog(QDialog):
 
     def _join_selected(self) -> None:
         item = self.apart_list.currentItem()
-        if item is None:
+        if item is None or self._central():
             return
         a, b = item.data(ROLE)
         # One player again means one with ALL the names on either side: take away every
@@ -198,7 +208,7 @@ class LinkedNamesDialog(QDialog):
 
     def _link_typed(self) -> None:
         first, second = self._typed(self.first_combo), self._typed(self.second_combo)
-        if not first or not second or first == second:
+        if not first or not second or first == second or self._central():
             return
         self._collector.alts.link(first, second)
         self.first_combo.setEditText("")

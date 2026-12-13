@@ -148,7 +148,10 @@ class MatchRecordsPanel(QGroupBox):
             linked = ratings.linked()
             if linked:
                 text += " %d with linked names." % linked
-        if self.maps_out:
+        if getattr(self.collector, "links_managed_centrally", False):
+            text += ("\nUsing the global TAC MMR: the numbers, the maps left out, team play and linked names are "
+                     "the hub's. The settings here count again when the box is off.")
+        elif self.maps_out:
             text += "\nLeft out of the rating: %s." % ", ".join(self.maps_out)
         self.status_lbl.setText(text)
 

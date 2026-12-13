@@ -83,6 +83,7 @@ from wolfrat.keep_stats_panel import KeepStatsPanel
 from wolfrat.scoreboard_time_panel import ScoreboardTimePanel
 from wolfrat.career_panel import CareerPanel
 from wolfrat.mmr_panel import MatchRecordsPanel
+from wolfrat.global_panel import GlobalStatsPanel
 from wolfrat.server_link_panel import ServerLinkPanel
 from wolfrat.server_patches_panel import ServerPatchesPanel
 from wolfrat.server_patcher_panel import ServerPatcherPanel
@@ -11802,6 +11803,26 @@ class MainWindow(QMainWindow):
         )
         self.players_tab.stats_layout.addWidget(self.match_records_panel)
         self.mods_tab.match_records_panel = self.match_records_panel      # !mmr
+
+        # Global TAC MMR, stats and ranks (global_stats.py): two tick boxes and the hub key.
+        def _global_log(text):
+            wire_log(f"[GLOBAL] {text}")
+
+        _collector = self.match_records_panel.collector
+
+        def _server_pid():
+            reader = getattr(_collector, "_reader", None)
+            return getattr(reader, "pid", None) if reader is not None and reader.mem is not None else None
+
+        self.global_stats_panel = GlobalStatsPanel(
+            os.path.dirname(str(self.runtime.path("wolfrat_global.json"))),
+            _collector.database_path,
+            log=_global_log,
+            server_pid=_server_pid,
+        )
+        _collector.global_link = self.global_stats_panel.link
+        self.career_panel.global_link = self.global_stats_panel.link
+        self.players_tab.stats_layout.addWidget(self.global_stats_panel)
         self.players_tab.stats_layout.addStretch(1)
         self.keep_stats_panel.set_watcher(self.career_panel.observe)
         self.mods_tab.career_panel = self.career_panel
@@ -11957,6 +11978,7 @@ class MainWindow(QMainWindow):
         self._web_led_timer.start(100)
         self.memory_feed.start()
         self.match_records_panel.start()
+        self.global_stats_panel.start()
         if self.runtime.web_autostart_enabled:
             self.web_admin_tab.start_configured_server()
         if self.runtime.auto_connect_enabled:
@@ -12355,6 +12377,7 @@ class MainWindow(QMainWindow):
             timer.stop()
 
         cleanups = [
+            ("global TAC numbers", self.global_stats_panel.shutdown),
             ("match records", self.match_records_panel.shutdown),
             ("server memory feed", self.memory_feed.stop),
             ("retail connection", self.server_tab.shutdown),

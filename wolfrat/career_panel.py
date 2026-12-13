@@ -111,9 +111,16 @@ class CareerPanel(QGroupBox):
         self._observed_at: Optional[float] = None
         self.store: Optional[CareerStore] = None
         self.tracker: Optional[CareerTracker] = None
+        # Global TAC stats and ranks (global_stats.GlobalLink): with the box ticked, !stats, !rank,
+        # !kd, rank ups and the web admin read the hub's totals and ladder.  This PC's totals are
+        # still counted, so unticking falls back at once.
+        self.global_link = None
+        self._offsets: dict = {}          # name_lower -> (table version, XP beyond this PC's total)
+        self._announced: dict = {}        # name_lower -> highest rank announced (global mode, this run)
         try:
             self.store = CareerStore(os.path.join(folder, DATABASE_FILE))
-            self.tracker = CareerTracker(self.store, ranks=lambda: self._ranks, ranked_up=self._ranked_up)
+            self.tracker = CareerTracker(self.store, ranks=self.ranks, ranked_up=self._ranked_up,
+                                         xp_offset=self._xp_offset)
         except Exception as exc:                 # a locked or broken file: the rest of WolfRAT still runs
             self._log(f"could not open {DATABASE_FILE}: {exc}")
         self._build()
@@ -145,7 +152,39 @@ class CareerPanel(QGroupBox):
         return bool(self._settings["track"]) and self.tracker is not None
 
     def ranks(self) -> tuple:
-        return self._ranks
+        view = self._global()
+        return view.ranks if view is not None else self._ranks
+
+    def _global(self):
+        link = getattr(self, "global_link", None)
+        if link is None:
+            return None
+        try:
+            return link.view_stats()
+        except Exception:
+            return None
+
+    def _xp_offset(self, name: str) -> int:
+        """Global XP beyond this PC's total, worked out once per hub table (0 with the box off)."""
+        view = self._global()
+        if view is None:
+            return 0
+        key = name.strip().lower()
+        known = self._offsets.get(key)
+        if known is not None and known[0] == view.version:
+            return known[1]
+        global_xp = view.xp(name)
+        local = self.store.peek(name) if self.store is not None else None
+        offset = 0 if global_xp is None else global_xp - (local.xp if local is not None else 0)
+        self._offsets[key] = (view.version, offset)
+        return offset
+
+    def peek(self, name: str):
+        """A player's totals for showing (web admin): the hub's with global stats on, else this PC's."""
+        view = self._global()
+        if view is not None:
+            return view.career(name)
+        return self.store.peek(name) if self.store is not None else None
 
     def observe(self, slots, rebased) -> None:
         """Every player in the server, once a second (keep_stats.StatsKeeper.watch)."""
@@ -166,15 +205,19 @@ class CareerPanel(QGroupBox):
         switched off, or this WolfRAT has never read a server (not on the server's PC)."""
         if not self.tracking or not self._settings.get(command.lstrip("!"), False):
             return None
-        if not self.tracker.seen and self.store.count() == 0:
-            return None
-        found = self.store.find(target)
+        view = self._global()
+        if view is not None:
+            found = view.find(target)
+        else:
+            if not self.tracker.seen and self.store.count() == 0:
+                return None
+            found = self.store.find(target)
         if found is None:
             line = f"No stats yet for {career.chat_safe(target)}"
             return [line if career.fits(line, limit) else "No stats yet for that player"]
         if command == "!rank":
-            place, players = self.store.position(found.xp)
-            return [career.rank_line(found.name, place, players, found.xp, self._ranks, limit, self._colour())]
+            place, players = view.position(found.xp) if view is not None else self.store.position(found.xp)
+            return [career.rank_line(found.name, place, players, found.xp, self.ranks(), limit, self._colour())]
         return career.stats_lines(found, limit, self._colour())
 
     def shutdown(self) -> None:
@@ -184,9 +227,16 @@ class CareerPanel(QGroupBox):
 
     # ---- rank ups ---------------------------------------------------------------
     def _ranked_up(self, name: str, rank: Rank) -> None:
+        if self._global() is not None:
+            # a new hub table can move the global XP back a little (rounds still on their way):
+            # a rank is announced once per run, never again on the way back up
+            key = name.strip().lower()
+            if rank.number <= self._announced.get(key, 0):
+                return
+            self._announced[key] = rank.number
         self._log(f"{name} reached rank {rank.number} {rank.name}")
         if self._settings["announce"] and self._settings["rank"] and rank.number >= int(self._settings["announce_from"]):
-            line = career.rank_up_line(name, rank, self._chat_limit(), self._colour(), self._ranks)
+            line = career.rank_up_line(name, rank, self._chat_limit(), self._colour(), self.ranks())
             # The sound for the promoted player only, the same line for everyone else;
             # the normal chat line when the sound cannot go out.
             if self._settings["tone"] and self._tone(name, line):
@@ -281,7 +331,12 @@ class CareerPanel(QGroupBox):
         return f"On - counting {count} player{'' if count == 1 else 's'}. {table}"
 
     def refresh_status(self) -> None:
-        self.status_lbl.setText(self.status_text())
+        text = self.status_text()
+        view = self._global()
+        if view is not None:
+            text += ("\nShowing the global TAC numbers: %d players, the hub's %d ranks (this PC keeps counting "
+                     "its own as well)." % (view.count(), len(view.ranks)))
+        self.status_lbl.setText(text)
 
     def _flush(self) -> None:
         try:

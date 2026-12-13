@@ -275,11 +275,15 @@ class CareerTracker:
 
     def __init__(self, store: CareerStore, clock: Callable[[], float] = time.monotonic,
                  ranks: Callable[[], Sequence[Rank]] = lambda: build_ranks(),
-                 ranked_up: Callable[[str, Rank], None] = lambda _name, _rank: None) -> None:
+                 ranked_up: Callable[[str, Rank], None] = lambda _name, _rank: None,
+                 xp_offset: Callable[[str], int] = lambda _name: 0) -> None:
         self.store = store
         self._clock = clock
         self._ranks = ranks
         self._ranked_up = ranked_up
+        # With the global TAC stats on (global_stats.py): XP the player has beyond this PC's total,
+        # so a rank up is the GLOBAL XP crossing a rank through play on this server.
+        self._xp_offset = xp_offset
         self._last: dict = {}            # slot key -> counters at the last look
         self._streak: dict = {}
         self._looked_at: Optional[float] = None
@@ -325,7 +329,11 @@ class CareerTracker:
         if not any(gained.values()) and not (playing and gap):
             return
         career = self.store.hold(slot.name)
-        rank_before = rank_for(career.xp, ranks)
+        try:
+            offset = int(self._xp_offset(slot.name) or 0)
+        except Exception:
+            offset = 0
+        rank_before = rank_for(career.xp + offset, ranks)
         for column, amount in gained.items():
             setattr(career, column, max(0, getattr(career, column) + amount))
         streak = 0 if (wiped or gained["deaths"]) else self._streak.get(slot.key, 0) + gained["kills"]
@@ -335,7 +343,7 @@ class CareerTracker:
             career.seconds += gap
         career.last_seen = _stamp()
         self.store.touched(slot.name)
-        rank_now = rank_for(career.xp, ranks)
+        rank_now = rank_for(career.xp + offset, ranks)
         if rank_now.number > rank_before.number:
             self._ranked_up(career.name, rank_now)
 

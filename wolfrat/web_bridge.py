@@ -932,10 +932,12 @@ class PhoneBridge(QObject):
             return {}                          # no career database: rank and xp stay None
         from wolfrat import career
         ranks = panel.ranks()
+        # the hub's totals with 'Use global TAC stats and ranks' on (CareerPanel.peek), else this PC's
+        peek = getattr(panel, "peek", None) or store.peek
         out = {}
         for name in names:
             try:
-                found = store.peek(name)
+                found = peek(name)
             except Exception:
                 found = None
             xp = int(found.xp) if found is not None else 0

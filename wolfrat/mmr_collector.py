@@ -120,6 +120,9 @@ class Reader:
 
     def __init__(self, salt, players=None, port: Optional[Callable[[], int]] = None, log=lambda _text: None):
         self.salt = salt
+        # Global TAC numbers (global_stats.py): told a new session's name, raw address and scrambled
+        # address once, when the slot is first read.  The raw address is never kept here.
+        self.on_address: Optional[Callable] = None
         self._players = players if players is not None else jo_players.LocalServerPlayers()
         self._port = port if port is not None else _admin_port
         self._log = log
@@ -220,9 +223,17 @@ class Reader:
             key = '%d:%d' % (index, joined)
             if key not in self.ips:
                 try:
-                    self.ips[key] = mmr_core.ip_hash(m.read(netplayer + IP, 4), self.salt)
+                    raw_ip = m.read(netplayer + IP, 4)
+                    self.ips[key] = mmr_core.ip_hash(raw_ip, self.salt)
                 except OSError:
+                    raw_ip = None
                     self.ips[key] = ''
+                if raw_ip is not None and self.on_address is not None and self.ips[key]:
+                    try:
+                        self.on_address(name, bytes(raw_ip), self.ips[key])
+                    except Exception:
+                        pass
+                raw_ip = None
             players.append(Player(index, name, struct.unpack_from('<i', head, STATE)[0], head[TEAM], joined,
                                   struct.unpack_from('<%di' % COUNTERS, head, STATS), hill, ping, self.ips[key],
                                   1 if spectator else 0))
@@ -427,6 +438,76 @@ class MatchCollector:
         self.map_kills: dict = {}     # map file name -> kills kept on it (last fit; for the Maps window)
         self.enabled = True
         self.status = "Not started."
+        # Global TAC numbers (global_stats.GlobalLink): with 'Use global TAC MMR' ticked, ratings,
+        # links, names, team_stats and map_kills read the hub's numbers; the local ones are still
+        # worked out (local_ratings ...) so unticking falls back at once.
+        self.global_link = None
+        self._playing_keys: dict = {}       # slot key -> name (lower case) at the last look
+
+    # ---- the numbers the features read (the hub's with global MMR on, else this PC's) ----------
+    def _global_view(self):
+        link = getattr(self, "global_link", None)
+        if link is None:
+            return None
+        try:
+            return link.view_mmr()
+        except Exception:
+            return None
+
+    @property
+    def ratings(self) -> Optional[Ratings]:
+        view = self._global_view()
+        return view.ratings if view is not None else self.local_ratings
+
+    @ratings.setter
+    def ratings(self, value) -> None:
+        self.local_ratings = value
+
+    @property
+    def links(self):
+        view = self._global_view()
+        return view.links if view is not None else self.local_links
+
+    @links.setter
+    def links(self, value) -> None:
+        self.local_links = value
+
+    @property
+    def names(self) -> dict:
+        view = self._global_view()
+        return view.names if view is not None else self.local_names
+
+    @names.setter
+    def names(self, value) -> None:
+        self.local_names = value
+
+    @property
+    def team_stats(self) -> dict:
+        view = self._global_view()
+        return view.team_stats if view is not None else self.local_team_stats
+
+    @team_stats.setter
+    def team_stats(self, value) -> None:
+        self.local_team_stats = value
+
+    @property
+    def map_kills(self) -> dict:
+        view = self._global_view()
+        return view.map_kills if view is not None else self.local_map_kills
+
+    @map_kills.setter
+    def map_kills(self, value) -> None:
+        self.local_map_kills = value
+
+    @property
+    def links_managed_centrally(self) -> bool:
+        """True while the Linked names window shows the hub's links (read-only)."""
+        return self._global_view() is not None
+
+    def link_history(self) -> list:
+        """[(when, what, name, other name)], newest first: the hub's with global MMR on."""
+        view = self._global_view()
+        return list(view.link_history) if view is not None else self.alts.history()
 
     @property
     def database_path(self) -> str:
@@ -476,6 +557,7 @@ class MatchCollector:
         self._db = mmr_core.open_db(self._db_path)
         self._tracker = mmr_core.Tracker(self._db, self._log)
         self._reader = Reader(load_salt(self._folder), players=self._players, log=self._log)
+        self._reader.on_address = self._address
         self._rounds_kept, self._counted_at = None, 0.0
         self._rate()
         return True
@@ -493,7 +575,7 @@ class MatchCollector:
             links = mmr_alts.from_db(self._db, self.alts, mmr_rating.duel_counts(duels), self._clock())
             stats = mmr_teamplay.load(self._db, links.main, maps_out)
             team = mmr_teamplay.points(stats) if team_play else None
-            ratings = Ratings.from_duels(duels, before=self.ratings, main=links.main, team=team)
+            ratings = Ratings.from_duels(duels, before=self.local_ratings, main=links.main, team=team)
             names = dict(self._db.execute('SELECT name_lower, name FROM players'))
             map_kills = dict(self._db.execute(
                 "SELECT r.mission, COUNT(*) FROM kills k JOIN rounds r ON r.id = k.round_id"
@@ -503,6 +585,28 @@ class MatchCollector:
             self.alts.note(links)
         except Exception as exc:
             self._say('match records: the ratings could not be worked out (%r)' % (exc,))
+
+    def _address(self, name: str, raw_ip: bytes, local_hash: str) -> None:
+        """A new session's address, from the reader (collector thread): to the hub, once."""
+        link = self.global_link
+        if link is not None:
+            link.on_address(name, raw_ip, local_hash)
+
+    def _leavers(self, frame) -> None:
+        """A player who has played in the open round and is gone now: the round so far goes to the
+        hub at once (global_stats.GlobalLink.on_leave), so his numbers are current if he joins
+        another server.  The round's final upload replaces it."""
+        tracker = self._tracker
+        current = tracker.round if tracker is not None else None
+        now_keys = {p.key: p.name.lower() for p in frame.players} if frame is not None else {}
+        gone = {name for key, name in self._playing_keys.items() if key not in now_keys}
+        self._playing_keys = now_keys
+        link = self.global_link
+        if not gone or link is None or current is None or frame is None:
+            return
+        played = {k.rsplit('|', 1)[0] for k in current['spans']}
+        if gone & played:
+            link.on_leave(current, self._db)
 
     def configure(self, team_play: Optional[bool] = None, maps_out=None) -> None:
         """What goes into the rating; the ratings are worked out again within a second or two."""
@@ -584,6 +688,12 @@ class MatchCollector:
             lower = p.name.lower()
             if p.key not in self._join_keys:
                 joins[lower] = (now, p.key, p.state)
+                link = self.global_link
+                if link is not None:            # not in the hub's table yet: one quick lookup, never waited for
+                    try:
+                        link.lookup(p.name)
+                    except Exception:
+                        pass
                 continue
             was = self._joins.get(lower)
             if was is not None and was[1] == p.key and now - was[0] <= JOIN_KEEP:
@@ -691,6 +801,7 @@ class MatchCollector:
                     reader.detach("Match records are off.")
             state['game'] = frame.game if frame else 0
             tracker.step(frame, now)
+            self._leavers(frame)
             if self._rating_is_stale():
                 self._rate()
             self._publish_live(frame, now)
