@@ -135,6 +135,7 @@ class Reader:
         self.weapons = {}
         self.ips = {}              # player key -> hash
         self.info = {}             # slot index -> (name, key, ping) from the last full look
+        self.bodies = {}           # player key -> True when the slot has a body (its first dword)
         self.alive, self.pending, self.spawned = {}, {}, {}
 
     def attach(self):
@@ -202,13 +203,17 @@ class Reader:
         except OSError:
             self.detach()
             return None
-        players, info = [], {}
+        players, info, bodies = [], {}, {}
         for index in range(1, capacity):            # slot 0 is the host itself
             slot = base + index * jo_players.SLOT_STRIDE
             try:
                 head = m.read(slot, SLOT_HEAD)
                 if not head[ACTIVE] or head[LOCAL]:
                     continue
+                # The slot's body (entity) pointer: its first dword (Server_PlayerAdd, kong.c
+                # 271777-271778), from the bytes already read.  For the team balance: nobody is
+                # placed before it is there (review 2026-12-15 04-players 5 / B14).
+                body = struct.unpack_from('<I', head, 0)[0] != 0
                 netplayer = struct.unpack_from('<I', head, NETPLAYER)[0]
                 if not netplayer:                   # bots have no network player (keep_stats.py)
                     continue
@@ -238,7 +243,8 @@ class Reader:
                                   struct.unpack_from('<%di' % COUNTERS, head, STATS), hill, ping, self.ips[key],
                                   1 if spectator else 0))
             info[index] = (name, key, ping)
-        self.info = info
+            bodies[key] = body
+        self.info, self.bodies = info, bodies
         if len(self.ips) > 512:
             self.ips = {p.key: p.ip for p in players}
         return Frame(now, '%d:%d' % (self._port(), self.pid), mission, game, 1 if over else 0, players, winner,
@@ -689,11 +695,14 @@ class MatchCollector:
             self._join_looked = now
             return
         self._join_looked = now
+        reader = self._reader
+        bodies = getattr(reader, 'bodies', None) or {}
         joins = {}
         for p in frame.players:
             lower = p.name.lower()
+            body = bodies.get(p.key)                    # None = not known
             if p.key not in self._join_keys:
-                joins[lower] = (now, p.key, p.state)
+                joins[lower] = (now, p.key, p.state, body)
                 link = self.global_link
                 if link is not None:            # not in the hub's table yet: one quick lookup, never waited for
                     try:
@@ -703,7 +712,7 @@ class MatchCollector:
                 continue
             was = self._joins.get(lower)
             if was is not None and was[1] == p.key and now - was[0] <= JOIN_KEEP:
-                joins[lower] = (was[0], p.key, p.state)
+                joins[lower] = (was[0], p.key, p.state, body)
         self._join_keys |= keys
         if len(self._join_keys) > 4096:
             self._join_keys = keys
@@ -711,15 +720,17 @@ class MatchCollector:
 
     def joining(self, name: str) -> Optional[tuple]:
         """(seconds since the player took their slot, True once they are playing, the slot's
-        key, the slot's state) for a player who joined in the last JOIN_KEEP seconds, else
-        None.  Playing = the slot state the server itself counts as in the match (6, or 7 on
+        key, the slot's state, True once the slot has a body / None when not known) for a
+        player who joined in the last JOIN_KEEP seconds, else None.  Playing = the slot state the server itself counts as in the match (6, or 7 on
         the end board: Game_CountAlivePlayersPerTeam @0x5001C0, vault Memory Map); anything
         else is a player still loading in.  For the team balance (auto_balance.join_side)."""
         seen = self._joins.get(str(name).lower())
         if seen is None:
             return None
-        when, key, state = seen
-        return (max(0.0, self._clock() - when), state in (mmr_core.IN_MATCH, mmr_core.ON_BOARD), key, state)
+        when, key, state = seen[:3]
+        body = seen[3] if len(seen) > 3 else None
+        return (max(0.0, self._clock() - when), state in (mmr_core.IN_MATCH, mmr_core.ON_BOARD), key, state,
+                body)
 
     def arrived(self, name: str) -> Optional[float]:
         """When the player was first seen on the server by this WolfRAT (a rejoin counts as

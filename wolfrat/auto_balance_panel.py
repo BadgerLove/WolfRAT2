@@ -22,12 +22,13 @@ from typing import Callable, Optional
 from PyQt6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QLabel, QSpinBox, QVBoxLayout, QWidget
 
 from wolfrat import coop_guard
+from wolfrat import game_modes
 from wolfrat import manual_mode
 from wolfrat import chat_speaker
 from wolfrat import safe_store
 from wolfrat.auto_balance import (DEFAULT_GAP, DEFAULT_TRIGGER, FAIR_SCORE, MODE_JOINTOPS, MODE_LABELS,
                                   MODE_OFF, MODE_WOLFRAT, START_HOLD_SECONDS, TEAM_NAMES, VOLUNTEER,
-                                  Balancer, Move, Note, Place, Say, Tell, is_team_game, teams)
+                                  Balancer, Move, Note, Place, Say, Tell, extra_teams, is_team_game, teams)
 
 TRIGGER_RANGE = (FAIR_SCORE, 100)
 
@@ -64,6 +65,9 @@ class AutoBalancePanel(QWidget):
         self.balancer.trigger = min(max(trigger, TRIGGER_RANGE[0]), TRIGGER_RANGE[1])
         # Balance by rating: set by the main window (the Match records box, the server's GameTime).
         self.rating_source: Callable[[str], Optional[float]] = lambda _name: None
+        # False = the match records have no player with a duel yet (or no records at all): the
+        # balance is then the old way, volunteers and random picks (review 2026-12-15 R3/B1).
+        self.has_ratings_source: Callable[[], bool] = lambda: True
         self.round_source: Callable[[], Optional[tuple]] = lambda: None
         self.minutes_left_source: Callable[[], Optional[float]] = lambda: None
         self.round_state_source: Callable[[], Optional[tuple]] = lambda: None
@@ -74,7 +78,9 @@ class AutoBalancePanel(QWidget):
         # everybody (the second needs the name of any player on the server).  None = no helper.
         self.private_source: Optional[Callable[[str, str], bool]] = None
         self.broadcast_source: Optional[Callable[[str, str], bool]] = None
-        self.balancer.rating_of = lambda name: self.rating_source(name)
+        self.balancer.rating_of = self._rating_of
+        self.balancer.start_delay = lambda: self._start_delay
+        self._start_delay: Optional[float] = None
         self.balancer.round_now = lambda: self.round_source()
         self.balancer.minutes_left = lambda: self.minutes_left_source()
         self.balancer.round_state = lambda: self.round_state_source()
@@ -123,8 +129,11 @@ class AutoBalancePanel(QWidget):
         self.mode_combo.setCurrentIndex(self.mode_combo.findData(self.mode))
         self.mode_combo.setToolTip(
             "Joint Ops' own balance only runs as a new map starts.\n"
-            f"WolfRAT's warns 30 s ahead, lets players volunteer with {VOLUNTEER},\n"
-            "then moves volunteers first and random players after that.")
+            "WolfRAT's runs during the round and warns 30 s before it moves anybody.\n"
+            "With 'Also balance by player rating' ticked and ratings on this PC, WolfRAT\n"
+            "picks who moves by rating and nobody is asked to volunteer.\n"
+            f"Without (box unticked, or no ratings yet), players can volunteer with {VOLUNTEER};\n"
+            "volunteers move first, then players picked at random.")
         self.mode_combo.currentIndexChanged.connect(self._mode_changed)
         row.addWidget(self.mode_combo, 1)
         row.addWidget(QLabel("when a team has"))
@@ -201,6 +210,7 @@ class AutoBalancePanel(QWidget):
     def _follow_mode(self) -> None:
         """The rating row only means something with WolfRAT's own balance chosen."""
         on = self.mode == MODE_WOLFRAT
+        self.gap_spin.setEnabled(on)                   # the gap means nothing with Off or Joint Ops' own
         self.skill_box.setEnabled(on)
         self.trigger_spin.setEnabled(on and self.balancer.skill_on)
         self.place_box.setEnabled(on and self.balancer.skill_on and self._place is not None)
@@ -261,9 +271,23 @@ class AutoBalancePanel(QWidget):
     def _team_game(self) -> bool:
         return is_team_game(self.game_type_source(), self.current_map_source())
 
+    def _rating_of(self, name: str) -> Optional[float]:
+        try:
+            if not self.has_ratings_source():
+                return None
+        except Exception:
+            return None
+        return self.rating_source(name)
+
+    def manual_moved(self, names) -> None:
+        """Balance Teams / Mix Teams has just moved these players (review 2026-12-15 B11)."""
+        self.balancer.manual_moves(names)
+        self.refresh_status()
+
     def on_players(self, players) -> None:
         self._players = list(players or [])
         allowed = (self.mode == MODE_WOLFRAT and self._team_game()
+                   and not extra_teams(self._players)
                    and not self.vote_active_source()
                    and not manual_mode.quiet())
         self._do(self.balancer.tick(self._players, allowed))
@@ -286,12 +310,22 @@ class AutoBalancePanel(QWidget):
             self.refresh_status()
 
     def reset_chat(self) -> None:
-        """Nothing to reset: which chat lines are new is the server manager's job."""
+        """Called on every new admin connection (app.py connects it to connected_signal).
+        Which chat lines are new is the server manager's job; the balancer starts afresh:
+        a warning or a move left over from before the map change is dropped, and with the
+        round's start unknown nobody is moved in the first seconds (review 2026-12-15 B2)."""
+        self.balancer.new_connection()
+        self.refresh_status()
 
     def on_settings(self, settings: dict) -> None:
         lower = {str(k).lower(): v for k, v in (settings or {}).items()}
         value = lower.get("autobalanceonrecycle")
         self._server_jo_balance = None if value is None else str(value).lower() in ("1", "true", "on")
+        delay = lower.get("startdelay")
+        try:
+            self._start_delay = float(str(delay).strip().rstrip("s")) if delay is not None else None
+        except ValueError:
+            self._start_delay = None
         self.refresh_status()
 
     def _do(self, actions) -> None:
@@ -346,12 +380,30 @@ class AutoBalancePanel(QWidget):
         if game_type is not None and coop_guard.is_coop(game_type):
             return "Paused - co-op map."
         if not self._team_game():
+            if game_type is not None and game_modes.has_teams(game_type):
+                # King of the Hill (0x00001) is two teams (Dale 2026-12-15); whether the automatic
+                # balance should run on it is not decided yet: it does not, as before.
+                return "Paused - WolfRAT's automatic balance does not run on King of the Hill."
+            if game_type is None:
+                return ("Paused - not a team game, going by the map's name "
+                        f"({self.current_map_source() or 'no map yet'}). WolfRAT can only read the "
+                        "game type with the server on this PC.")
             return "Paused - not a team game."
+        if extra_teams(self._players):
+            return ("Off for this game - it has more than two teams, and WolfRAT and the "
+                    "server's swap only know Joint Ops and Rebels.")
         if self.vote_active_source():
             return "Paused - map vote running."
         sides = teams(self._players)
         score = f"{TEAM_NAMES[1]} {len(sides[1])} v {TEAM_NAMES[2]} {len(sides[2])}"
         rating = self._rating_text()
+        if game_type is None:
+            rating += (" Team game going by the map's name: WolfRAT can only read the game "
+                       "type with the server on this PC.")
+        if self._server_jo_balance:
+            rating += " Joint Ops' own balance is also ON on the server."
+        if self.balancer.pending():
+            return f"Moving players - waiting for the server to show the move ({score}).{rating}"
         state = self.balancer.state
         skill = self.balancer.why == "skill"
         if state == "countdown":
@@ -366,7 +418,8 @@ class AutoBalancePanel(QWidget):
             what = "Teams uneven on rating" if skill else "Teams uneven"
             return f"{what} ({score}) - warning the players shortly.{rating}"
         if state == "cooldown":
-            return f"Just balanced ({score}) - watching again in a moment.{rating}"
+            done = f": {self.balancer.last_result}" if self.balancer.last_result else ""
+            return f"Just balanced{done} ({score}) - watching again in a moment.{rating}"
         return f"Watching: {score}.{rating}"
 
     def _rating_text(self) -> str:
@@ -378,7 +431,9 @@ class AutoBalancePanel(QWidget):
             sides = teams(self._players)
             if not sides[1] or not sides[2]:
                 return ""
-            return " Rating: no ratings here (needs the match records, WolfRAT on the server's PC)."
+            return (" Rating: no ratings here yet (needs the match records on the server's PC and "
+                    f"players with duels in them) - players can volunteer with {VOLUNTEER}, the rest are "
+                    "picked at random.")
         value = int(round(abs(balancer.score)))
         if value == 0:
             text = " Rating: level"

@@ -634,13 +634,14 @@ def submit_admin(
     )
 
 
-def submit_team_workflow(owner, operation, on_success, context):
+def submit_team_workflow(owner, operation, on_success, context, on_failure=None):
     """Submit one facade-owned multi-player workflow."""
 
     return _admin_dispatcher(owner).submit_workflow(
         operation,
         context=context,
         on_success=on_success,
+        on_failure=on_failure,
     )
 
 
@@ -1861,23 +1862,23 @@ class PlayersTab(QWidget):
         submit_team_workflow(
             self,
             self.server.mix_teams,
-            self._log_team_results,
+            lambda results: self._team_moves_done("Balance Teams", results),
             "Balance teams",
+            on_failure=lambda message: self._team_moves_failed("Balance Teams", message),
         )
 
     def _shuffle_teams(self):
         """Randomly shuffle all players across both teams."""
         if self._refuse_team_moves_on_coop("Mix Teams"):
             return
-        players = self.server.players
+        # Only players on a side count (a spectator is on no team), and with too few the
+        # owner is told here, not the game's chat (review 2026-12-15 B17).
+        players = [p for p in (self.server.players or [])
+                   if str(p.get('id', '')) != '0' and str(p.get('team', '')) in ('1', '2')]
         if len(players) < 2:
-            submit_admin(
-                self,
-                lambda: self.server.send_chat(
-                    "Need at least 2 players to mix!"
-                ),
-                context="Send team mix requirement",
-            )
+            QMessageBox.information(
+                self, "Mix Teams",
+                "Need at least 2 players on Joint Ops and Rebels to mix the teams.")
             return
 
         reply = QMessageBox.question(
@@ -1892,27 +1893,68 @@ class PlayersTab(QWidget):
         submit_team_workflow(
             self,
             self.server.shuffle_teams,
-            self._log_team_results,
+            lambda results: self._team_moves_done("Mix Teams", results),
             "Mix teams",
+            on_failure=lambda message: self._team_moves_failed("Mix Teams", message),
         )
 
     def _log_team_results(self, results):
         for line in results:
             self.server._log(line)
 
+    def _team_moves_done(self, title, results):
+        """Balance / Mix finished (review 2026-12-15 B11, B17): logged as before; the
+        automatic balance is told who was moved, so it does not move them again or warn
+        straight after; when nothing was moved the owner is told why."""
+        self._log_team_results(results)
+        moved = [line[len("Swapping "):] for line in results if line.startswith("Swapping ")]
+        if moved:
+            panel = self.findChild(AutoBalancePanel)
+            if panel is not None:
+                panel.manual_moved(moved)
+        elif results:
+            QMessageBox.information(self, title, str(results[0]))
+
+    def _team_moves_failed(self, title, message):
+        QMessageBox.information(self, title, f"The teams were not changed: {message}")
+
+    def _balance_summary(self, players):
+        """(text, uneven) for the line above Balance Teams / Mix Teams (review 2026-12-15 B15):
+        uneven = the numbers differ by 2 or more (kills alone never make a game 'unbalanced');
+        an empty server, co-op, a game without teams and a four-team game say so."""
+        from wolfrat import game_modes
+        on = [p for p in players if str(p.get('id', '')) != '0']
+        if not on:
+            return "No players", False
+        count = f"{len(on)} player{'s' if len(on) != 1 else ''}"
+        panel = self.findChild(AutoBalancePanel)
+        game_type, team_game = None, True
+        if panel is not None:
+            try:
+                game_type = panel.game_type_source()
+                team_game = (game_modes.has_teams(game_type) if game_type is not None
+                             else panel._team_game())
+            except Exception:
+                game_type, team_game = None, True
+        if game_type is not None and coop_guard.is_coop(game_type):
+            return f"Co-op map: {count} against the bots", False
+        if not team_game:
+            return f"Not a team game: {count}", False
+        sides = {t: [p for p in on if str(p.get('team', '')) == t] for t in '1234'}
+        kills = {t: sum(int(p.get('kills', '0')) for p in sides[t]) for t in '1234'}
+        text = (f"Joint Ops: {len(sides['1'])} players ({kills['1']} kills)  |  "
+                f"Rebels: {len(sides['2'])} players ({kills['2']} kills)")
+        if sides['3'] or sides['4']:
+            return (text + f"  |  Team 3: {len(sides['3'])}  |  Team 4: {len(sides['4'])}"
+                    "  (four teams: not balanced)"), False
+        return text, abs(len(sides['1']) - len(sides['2'])) > 1
+
     def update_players(self, players: list):
         # Update team balance display
         try:
-            team_a = [p for p in players if p.get('team') == '1']
-            team_b = [p for p in players if p.get('team') == '2']
-            score_a = sum(int(p.get('kills', '0')) for p in team_a)
-            score_b = sum(int(p.get('kills', '0')) for p in team_b)
-            diff = abs(score_a - score_b)
-            count_diff = abs(len(team_a) - len(team_b))
-
-            balance_text = f"Joint Ops: {len(team_a)} players ({score_a} kills)  |  Rebels: {len(team_b)} players ({score_b} kills)"
-            if count_diff > 1 or diff > 10:
-                balance_text += "  ⚠ UNBALANCED"
+            balance_text, uneven = self._balance_summary(players)
+            if uneven:
+                balance_text += "  ⚠ UNEVEN NUMBERS"
                 self.balance_label.setStyleSheet("font-size: 11pt; color: #ff6040; font-weight: bold;")
             else:
                 self.balance_label.setStyleSheet("font-size: 11pt; color: #a89830;")
@@ -12290,6 +12332,7 @@ class MainWindow(QMainWindow):
             return getattr(panel, method)(*args) if panel is not None else None
 
         self.auto_balance_panel.rating_source = lambda name: _balance_records("balance_rating", name)
+        self.auto_balance_panel.has_ratings_source = lambda: bool(_balance_records("has_ratings"))
         self.auto_balance_panel.round_source = lambda: _balance_records("round_now")
         self.auto_balance_panel.round_state_source = lambda: _balance_records("round_state")
         self.auto_balance_panel.arrived_source = lambda name: _balance_records("arrived", name)
