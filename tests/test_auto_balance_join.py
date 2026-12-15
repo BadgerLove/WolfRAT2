@@ -36,9 +36,14 @@ class Rig:
         self.balancer.joining = lambda name: self.joins.get(name)
 
     def join(self, name, rating, team, age=4.0, playing=False, key=None, state=LOADING):
-        self.players.append({"id": str(80 + len(self.players)), "name": name, "team": str(team)})
+        row = str(80 + len(self.players))
+        self.players.append({"id": row, "name": name, "team": str(team)})
         self.table[name] = rating
-        self.joins[name] = (age, playing, key or f"9:{name}", 6 if playing else state)
+        # The records' slot key starts with the slot number = the player list's # (auto_balance.slot_of).
+        self.joins[name] = (age, playing, key or f"{row}:{name}", 6 if playing else state)
+
+    def slot(self, name):
+        return next(p["id"] for p in self.players if p["name"] == name)
 
     def tick(self, seconds=0):
         self.clock.now += seconds
@@ -122,7 +127,7 @@ def test_each_join_is_decided_once():
     rig.join("Newman", 1100, team=2)
     assert placed(rig.tick()) == {"Newman": 1}
     assert rig.tick(5) == []                                     # still on the Rebels in the list (the swap failed, say)
-    rig.joins["Newman"] = (9.0, False, "9:rejoined", LOADING)    # the same name in a new slot is a new join
+    rig.joins["Newman"] = (9.0, False, rig.slot("Newman") + ":rejoined", LOADING)    # the same name in a new slot is a new join
     assert placed(rig.tick(5)) == {"Newman": 1}
 
 
@@ -143,7 +148,7 @@ def test_a_join_seen_in_its_first_moments_waits_for_the_next_look():
     rig = Rig(JO, REBELS)
     rig.join("Newman", 1100, team=2, age=0.4)
     assert rig.tick() == []
-    rig.joins["Newman"] = (5.4, False, "9:Newman", LOADING)
+    rig.joins["Newman"] = (5.4, False, rig.slot("Newman") + ":Newman", LOADING)
     assert placed(rig.tick(5)) == {"Newman": 1}
 
 
@@ -180,11 +185,11 @@ def test_two_joining_together_are_placed_one_look_apart():
 
 def test_a_move_ends_the_look_and_the_others_are_weighed_against_the_new_teams():
     rig = Rig(JO, REBELS)
-    rig.join("First", 1100, team=2, age=6.0, key="9:first")
+    rig.join("First", 1100, team=2, age=6.0)
     actions = rig.tick()
     assert placed(actions) == {"First": 1}
     rig.move("First", 1)
-    rig.join("Second", 1100, team=2, age=3.0, key="10:second")   # 3 v 2 now: the Rebels are short, left there
+    rig.join("Second", 1100, team=2, age=3.0)   # 3 v 2 now: the Rebels are short, left there
     actions = rig.tick(5)
     assert placed(actions) == {} and "the numbers were 3 v 2" in notes(actions)[0]
 
@@ -254,7 +259,7 @@ class PanelRig:
     def join(self, name, rating, team):
         self.players.append({"id": "90", "name": name, "team": str(team)})
         self.table[name] = rating
-        self.joins[name] = (4.0, False, "9:123", LOADING)
+        self.joins[name] = (4.0, False, "90:123", LOADING)
 
     def poll(self, seconds=5):
         self.clock.now += seconds

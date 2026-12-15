@@ -114,7 +114,7 @@ MODE_OFF, MODE_JOINTOPS, MODE_WOLFRAT = "off", "jointops", "wolfrat"
 MODE_LABELS = {
     MODE_OFF: "Off",
     MODE_JOINTOPS: "Joint Ops' own (only as each new map starts)",
-    MODE_WOLFRAT: "WolfRAT (during the round, asks for volunteers)",
+    MODE_WOLFRAT: "WolfRAT (during the round)",
 }
 TEAM_NAMES = {1: "Joint Ops", 2: "Rebels"}
 VOLUNTEER = "!1"
@@ -138,6 +138,8 @@ CANCEL_MARGIN = 10         # during the warning the score must fall this far und
 MIN_GAIN = 10              # a swap must bring the score at least this much nearer zero
 MIN_SIDE = 2               # players a side needs before a rating swap
 START_HOLD_SECONDS = 45    # nobody is moved this early in a round (spawn at the wrong base)
+START_MARGIN = 15          # ... or the server's Start Delay plus this, when that is longer (review 2026-12-15 B8)
+CONFIRM_SECONDS = 20       # a move the server's player list has not shown by then has failed (B5)
 END_HOLD_MINUTES = 5       # no rating swap is started with less than this left
 MAX_SETS = 3000            # more ways to pick the movers than this: pick them one at a time
 SKILL_WARNING = "Auto-balance: teams are uneven on skill"
@@ -198,6 +200,22 @@ def is_team_game(game_type: Optional[int], map_filename: Optional[str]) -> bool:
     if game_type is not None:
         return bool(game_type & 0x10000) and not coop_guard.is_coop(game_type)
     return vote_rules.game_mode(map_filename) in TEAM_FAMILIES
+
+
+def extra_teams(players) -> int:
+    """How many players are on team 3 or 4.  The engine runs four teams in Team Deathmatch,
+    Team King of the Hill and Flagball when its team count setting is 4
+    (Server_AssignPlayerTeam @0x4FE310, kong.c 243910-243914); the admin swap only flips
+    between teams 1 and 2 (kong.c 39047-39048), so WolfRAT never balances such a game."""
+    return sum(1 for player in players or []
+               if str(player.get("id", "")) != "0" and str(player.get("team", "")) in ("3", "4"))
+
+
+def slot_of(key) -> Optional[int]:
+    """The slot number in a match-records slot key ('slot:join tick', mmr_collector._note_joins),
+    or None when the key does not carry one."""
+    head = str(key).split(":", 1)[0] if key is not None else ""
+    return int(head) if head.isdigit() else None
 
 
 def teams(players) -> dict:
@@ -433,7 +451,15 @@ class Balancer:
     ``arrived_at(name)`` -> when the player was first seen on the server, None = not known;
     ``score_kept()`` -> True when a moved player keeps their score (Keep stats on team change);
     ``joining(name)`` -> (seconds since they took their slot, True once they are playing,
-    the slot's key, the slot's state) for a player who joined in the last minute, else None.
+    the slot's key, the slot's state[, True once the slot has a body]) for a player who joined
+    in the last minute, else None;
+    ``start_delay()`` -> the server's Start Delay in seconds, None = not known.
+
+    A move is said ("Moved to ...", the private line) and a rating swap counted only once the
+    server's player list shows the player on the new side (review 2026-12-15 B5).  A move the
+    list has not shown after CONFIRM_SECONDS is tried once more; if that fails too it is
+    written to the log, the player may be picked again, and the balance looks again at once
+    (a half-made swap is then evened out by the head-count rule, with its warning).
 
     ``place_on``: a joining player is put on the side that needs them (only with ``auto``).
 
@@ -452,6 +478,7 @@ class Balancer:
         self.arrived_at: Callable[[str], Optional[float]] = lambda _name: None
         self.score_kept: Callable[[], bool] = lambda: False
         self.joining: Callable[[str], Optional[tuple]] = lambda _name: None
+        self.start_delay: Callable[[], Optional[float]] = lambda: None
         self.place_on = True
         self.last_join = ""                  # what was done with the last player who joined
         self._join_done: dict = {}           # slot key -> when it was decided
@@ -460,6 +487,10 @@ class Balancer:
         self._round_key = None
         self._swaps = 0                      # rating swaps made this round
         self._moved: set = set()             # lower names moved by an automatic pick this round
+        self._pending: list = []             # moves asked for, not yet seen in the player list
+        self._batch: Optional[dict] = None   # the balance those moves belong to
+        self._connected_at: Optional[float] = None    # the last new connection (the round is not known)
+        self.last_result = ""                # what came of the last balance, for the status line
         self.auto = False
         self.reset()
 
@@ -474,6 +505,122 @@ class Balancer:
         self.bigger: Optional[int] = None
         self.score: Optional[float] = None  # the last score worked out (None = no ratings)
         self.held = ""                      # why a wanted rating swap is not being made
+
+    # ---- connection, hold, manual moves (review 2026-12-15 B2, B8, B11) ---------------
+    def new_connection(self) -> None:
+        """A new admin connection (WolfRAT reconnects after every map change): a warning or a
+        move still waiting from before it is dropped, and while the round's start is not known
+        nobody is moved for ``hold_seconds()`` after it."""
+        self.reset()
+        self._pending, self._batch = [], None
+        self._connected_at = self._clock()
+
+    def hold_seconds(self) -> float:
+        """How long into a round nobody is moved: START_HOLD_SECONDS, or the server's Start Delay
+        plus START_MARGIN when that is longer (a player moved while the game still counts down
+        spawns at the wrong base)."""
+        try:
+            delay = self.start_delay()
+            delay = float(delay) if delay is not None else None
+        except (TypeError, ValueError, Exception):
+            delay = None
+        if delay is None or not math.isfinite(delay) or delay < 0:
+            return float(START_HOLD_SECONDS)
+        return max(float(START_HOLD_SECONDS), delay + START_MARGIN)
+
+    def _held_early(self, info, now) -> bool:
+        """True while it is too early in the round to move anybody.  The round known: its age.
+        Not known (another PC, no records, between rounds): the time since the connection."""
+        hold = self.hold_seconds()
+        if info is not None:
+            early = info[1] < hold
+        else:
+            early = self._connected_at is not None and now - self._connected_at < hold
+        if early:
+            self.held = "waiting for the round's first seconds to pass"
+        return early
+
+    def manual_moves(self, names) -> None:
+        """The owner (or a moderator) has just moved these players with Balance Teams / Mix
+        Teams: they count as moved this round, a warning still running is dropped, and the
+        balance waits COOLDOWN_SECONDS before it looks again."""
+        names = [str(name).lower() for name in names or [] if str(name).strip()]
+        if not names:
+            return
+        self._moved |= set(names)
+        self.state, self.volunteers = "cooldown", {}
+        self._cooldown_until = self._clock() + COOLDOWN_SECONDS
+        self.last_result = f"{len(names)} moved by hand"
+
+    def pending(self) -> int:
+        return len(self._pending)
+
+    # ---- confirmation of the moves asked for (review 2026-12-15 B5) ------------------
+    def _where(self, wanted) -> Optional[int]:
+        """The team the same player (same id and name) is on now, or None when he has gone."""
+        key = (str(wanted.get("id", "")), _name(wanted).lower())
+        for player in self._players:
+            if (str(player.get("id", "")), _name(player).lower()) == key:
+                try:
+                    return int(str(player.get("team", "")))
+                except ValueError:
+                    return 0
+        return None
+
+    def _check_pending(self, now) -> list:
+        if not self._pending:
+            return []
+        actions, confirmed, keep = [], [], []
+        batch = self._batch or {"why": "count", "ok": 0, "failed": 0}
+        for item in self._pending:
+            player, to_team = item["player"], item["to"]
+            team = self._where(player)
+            who = shown(_name(player))
+            if team == to_team:
+                confirmed.append(item)
+                batch["ok"] += 1
+            elif team is None:
+                batch["failed"] += 1
+                actions.append(Note(f"Move of {who} not made: he has left the server"))
+            elif now < item["deadline"]:
+                keep.append(item)
+            elif not item["retried"]:
+                item["retried"], item["deadline"] = True, now + CONFIRM_SECONDS
+                keep.append(item)
+                actions.append(Move(player, to_team))
+                actions.append(Note(f"Move of {who} to {TEAM_NAMES[to_team]} not seen yet - trying once more"))
+            else:
+                batch["failed"] += 1
+                self._moved.discard(_name(player).lower())
+                actions.append(Note(f"Move of {who} to {TEAM_NAMES[to_team]} failed - "
+                                    "the player list still shows him on his old side"))
+        if confirmed:
+            auto = confirmed[0]["auto"]
+            colour = MOVED_COLOUR if auto else None
+            for team in (2, 1):
+                names = [shown(_name(i["player"])) if i["auto"] else _name(i["player"])
+                         for i in confirmed if i["to"] == team]
+                actions += [Say(line, colour) for line in moved_lines(names, team)]
+            if any(i["auto"] for i in confirmed):
+                try:
+                    kept = bool(self.score_kept())
+                except Exception:
+                    kept = False
+                for item in confirmed:
+                    if item["auto"]:
+                        actions.append(Tell(_name(item["player"]),
+                                            moved_private_line(item["to"], item["why"], kept)))
+        self._pending = keep
+        if not keep:
+            if batch["why"] == "skill" and batch["failed"] == 0 and batch["ok"] > 0:
+                self._swaps += 1                        # counted once both halves are on their new side
+            if batch["failed"]:
+                self._cooldown_until = now              # look again at once: the teams may be uneven now
+                self.last_result = f"{batch['failed']} move(s) failed"
+            elif batch["ok"]:
+                self.last_result = f"{batch['ok']} moved"
+            self._batch = None
+        return actions
 
     # ---- the rating side ---------------------------------------------------------
     def _round(self) -> Optional[tuple]:
@@ -566,28 +713,59 @@ class Balancer:
         docstring has the rule).  One move a look at most: the next one is weighed against
         the teams as that move leaves them."""
         self._join_done = {key: when for key, when in self._join_done.items() if now - when < JOIN_FORGET}
-        fresh = []
+        same_name: dict = {}
+        for player in self._players:
+            if str(player.get("id", "")) != "0":
+                lower = _name(player).lower()
+                same_name[lower] = same_name.get(lower, 0) + 1
+        fresh, actions = [], []
         for team in (1, 2):
             for index, player in enumerate(sides[team]):
                 try:
                     info = self.joining(_name(player))
                 except Exception:
                     info = None
-                if info and info[2] not in self._join_done:
-                    fresh.append((team, index, player, info))
+                if not info or info[2] in self._join_done:
+                    continue
+                # The joiner by slot number, not by name (review 2026-12-15 B7): the match
+                # records' key starts with the slot, the player list's # is the slot's own id
+                # (kong.c 38948 prints slot dword 5; PLAYER n looks it up, kong.c 39003; on our
+                # wire logs and records of 13-14 Dec every name/# pair matched its slot, 65 of 65).
+                slot = slot_of(info[2])
+                row = str(player.get("id", ""))
+                if slot is not None and row.isdigit():
+                    if int(row) != slot:
+                        continue                       # another row with this name: not the joiner
+                elif same_name.get(_name(player).lower(), 0) > 1:
+                    self._join_done[info[2]] = now     # two rows, no slot to tell them apart: leave both
+                    actions.append(Note(f"Join: two players called {shown(_name(player))} - nobody placed"))
+                    continue
+                fresh.append((team, index, player, info))
         if not fresh:
-            return []
+            return actions
         if len(fresh) > JOIN_MAX_AT_ONCE:              # a map loading, not people joining
             for _team, _index, _player, info in fresh:
                 self._join_done[info[2]] = now
-            return [Note(f"Join: {len(fresh)} players appeared at once - nobody placed")]
-        actions = []
+            return actions + [Note(f"Join: {len(fresh)} players appeared at once - nobody placed")]
         fresh.sort(key=lambda item: -item[3][0])       # the one who has waited longest first
         for team, index, player, info in fresh:
             age, playing, key = float(info[0]), bool(info[1]), info[2]
             state = info[3] if len(info) > 3 else "?"
+            body = info[4] if len(info) > 4 else None    # None = the records do not say
             if age < JOIN_MIN_AGE:
                 continue                               # the next look
+            if body is False and not playing:
+                # The server's PLAYER SWAPTEAM / KILL read the slot's body with no check
+                # (kong.c 39047-39048, 39071) and Server_PlayerAdd gives a slot its body only
+                # under a condition (kong.c 271775-271793): nobody is placed without one
+                # (review 2026-12-15 B14; a crash there is unverified, this removes the question).
+                if age <= JOIN_WINDOW:
+                    continue                           # the next look
+                self._join_done[key] = now
+                self.last_join = f"{shown(_name(player))} left on {TEAM_NAMES[team]} (not in the game yet)"
+                actions.append(Note(f"Join: {shown(_name(player))} not placed - the slot had no body "
+                                    f"by {JOIN_WINDOW:.0f}s - left on {TEAM_NAMES[team]}"))
+                continue
             self._join_done[key] = now
             rest = {1: list(ratings[1]), 2: list(ratings[2])}
             mine = rest[team].pop(index)
@@ -628,7 +806,11 @@ class Balancer:
         if not allowed:
             if self.state != "cooldown":
                 self.state, self.volunteers = "idle", {}
+            if self._pending:                           # moves already made: nothing more is said now
+                self._pending, self._batch = [], None
+                return [Note("Balance paused before the moves were confirmed - nothing said about them")]
             return []
+        confirmed = self._check_pending(now)
         sides = teams(self._players)
         gap = abs(len(sides[1]) - len(sides[2]))
         bigger = 1 if len(sides[1]) > len(sides[2]) else 2
@@ -636,11 +818,21 @@ class Balancer:
         info = self._round()
         ratings = side_ratings(sides, self.rating_of) if self.skill_on else None
         self.auto = ratings is not None
+        if self.auto:
+            # Ties go at random, not by the player list's order (review 2026-12-15 R3/B1): the
+            # picks and the "top players" below take the first of equals.
+            for team in (1, 2):
+                order = list(range(len(sides[team])))
+                self._rng.shuffle(order)
+                sides[team] = [sides[team][i] for i in order]
+                ratings[team] = [ratings[team][i] for i in order]
         self.score = score_of(ratings[1], ratings[2]) if ratings is not None else None
+        if self._pending:
+            return confirmed                            # moves still on their way: look again after them
         placed = self._place_joiners(sides, ratings, now) if self.auto and self.place_on else []
         if any(isinstance(action, Place) for action in placed):
-            return placed                               # the teams are changing: look again at the next poll
-        return placed + self._watch(sides, ratings, info, now, gap, bigger, uneven)
+            return confirmed + placed                   # the teams are changing: look again at the next poll
+        return confirmed + placed + self._watch(sides, ratings, info, now, gap, bigger, uneven)
 
     def _watch(self, sides, ratings, info, now, gap, bigger, uneven) -> list:
         """The balance of the players already on: settle, warn, move."""
@@ -684,30 +876,24 @@ class Balancer:
         self.bigger = bigger
         if now < self.deadline:
             return []
-        if info is not None and info[1] < START_HOLD_SECONDS:
-            self.held = "waiting for the round's first seconds to pass"
+        if self._held_early(info, now):
             return []                                   # moved too early they spawn at the wrong base
         if self.why == "count":
             return self._balance(sides, bigger, gap, now, ratings)
         return self._swap(sides, ratings, now)
 
     def _moved_actions(self, moves: list, why: str) -> list:
-        """Move each (player, to team), say it to everybody, and - when WolfRAT picked - tell
-        each moved player why, to them only."""
-        actions = [Move(player, to_team) for player, to_team in moves]
-        colour = MOVED_COLOUR if self.auto else None
-        for team in (2, 1):
-            names = [shown(_name(p)) if self.auto else _name(p) for p, to_team in moves if to_team == team]
-            actions += [Say(line, colour) for line in moved_lines(names, team)]
+        """Move each (player, to team).  "Moved to ..." for everybody and - when WolfRAT
+        picked - the private line to each moved player follow once the player list shows
+        the move (``_check_pending``)."""
+        deadline = self._clock() + CONFIRM_SECONDS
+        self._pending = [{"player": dict(player), "to": to_team, "why": why, "auto": self.auto,
+                          "deadline": deadline, "retried": False} for player, to_team in moves]
+        self._batch = {"why": why, "ok": 0, "failed": 0} if moves else None
         if self.auto:
-            try:
-                kept = bool(self.score_kept())
-            except Exception:
-                kept = False
-            for player, to_team in moves:
+            for player, _to_team in moves:
                 self._moved.add(_name(player).lower())
-                actions.append(Tell(_name(player), moved_private_line(to_team, why, kept)))
-        return actions
+        return [Move(player, to_team) for player, to_team in moves]
 
     def _balance(self, sides, bigger, gap, now, ratings=None) -> list:
         needed = gap // 2
@@ -740,8 +926,7 @@ class Balancer:
             return self._say([CANCEL_LINE])
         _after, i, j = swap
         self.state, self._cooldown_until = "cooldown", now + COOLDOWN_SECONDS
-        self._swaps += 1
-        return self._moved_actions([(sides[1][i], 2), (sides[2][j], 1)], "skill")
+        return self._moved_actions([(sides[1][i], 2), (sides[2][j], 1)], "skill")   # counted on confirmation
 
     # ---- chat --------------------------------------------------------------------
     def volunteer(self, name: str) -> list:
