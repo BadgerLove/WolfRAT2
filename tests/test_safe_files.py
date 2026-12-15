@@ -314,3 +314,28 @@ def test_servers_file_saves_again_after_damage(tmp_path):
     assert data == ["1.2.3.4:4010"]
     assert safe_store.save(path, {"servers": data, "last_server": {"host": "1.2.3.4"}}, label="servers")
     assert json.loads(path.read_text())["last_server"]["host"] == "1.2.3.4"
+
+
+def test_owner_notice_is_non_modal_shown_once_and_lets_held_saves_go(tmp_path, qapp):
+    from PyQt6.QtWidgets import QMainWindow
+    from wolfrat import file_notice
+    path = tmp_path / "wolfrat_sprees.json"
+    path.write_text("{cut", encoding="utf-8")
+    safe_store.load(path, label="Sprees settings (wolfrat_sprees.json)")
+    assert safe_store.save(path, {"spree_enabled": True}, label="Sprees settings (wolfrat_sprees.json)")
+    assert not path.exists()                                  # held: the owner has not seen it yet
+    window = QMainWindow()
+    notice = file_notice.FileNotice(window)
+    notice.show_now()
+    assert notice.box is not None and not notice.box.isModal()
+    assert "Sprees settings" in notice.box.text() and ".damaged-" in notice.box.text()
+    assert "Sprees settings" in window.statusBar().currentMessage()
+    assert json.loads(path.read_text()) == {"spree_enabled": True}      # written once shown
+    notice.detach()
+
+
+def test_map_list_saved_as_utf16_imports(tmp_path):
+    from wolfrat import map_list_import
+    path = tmp_path / "list.txt"
+    path.write_bytes("TD-Alpha.bms\r\nCTF-Bravo.bms\r\n".encode("utf-16"))
+    assert "CTF-Bravo.bms" in map_list_import.read_text(path)
