@@ -915,7 +915,7 @@ class ServerTab(QWidget):
             host = self.host_input.text().strip()
             port = self.port_input.value()
             username = self.user_input.text().strip()
-            password = self.pass_input.text().strip()
+            password = self.pass_input.text()      # as typed: a space is part of it (01-server 39)
         if not host:
             # Don't show dialog during auto-reconnect
             if self._reconnect_attempts > 0:
@@ -1093,6 +1093,9 @@ class ServerTab(QWidget):
         self.signals.reconnecting_signal.emit(self._reconnect_attempts)
 
     def _auto_reconnect_toggled(self, on: bool) -> None:
+        # Remembered for the next start (review-1215 01-server 42, left to core-files).
+        self._servers_cfg()['auto_reconnect'] = bool(on)
+        self._write_servers_cfg()
         if on or not self.reconnect_timer.isActive():
             return
         self.reconnect_timer.stop()
@@ -1203,7 +1206,7 @@ class ServerTab(QWidget):
         host = self.host_input.text().strip()
         port = self.port_input.value()
         user = self.user_input.text().strip()
-        password = self.pass_input.text().strip()
+        password = self.pass_input.text()          # as typed (01-server 39)
         if host:
             item = f"{host}:{port} ({user})"
             existing = {self.server_list.item(i).text()
@@ -1217,28 +1220,34 @@ class ServerTab(QWidget):
         row = self.server_list.currentRow()
         if row >= 0:
             item = self.server_list.item(row)
-            try:
-                addr, user = item.text().split(' (')
-                user = user.rstrip(')')
-                host, port = addr.rsplit(':', 1)
-                self._server_creds.pop((host, int(port), user), None)
-            except Exception:
-                pass
+            parsed = self._parse_server_item(item.text())
+            if parsed is not None:
+                self._server_creds.pop(parsed, None)
             self.server_list.takeItem(row)
             self._persist_servers()
 
+    @staticmethod
+    def _parse_server_item(text):
+        """"host:port (user)" -> (host, port, user), or None.  The user name is
+        everything between the first " (" after the port and the last ")", so
+        a name with " (" in it, or ending in ")", loads whole (01-server 39)."""
+        import re
+        match = re.match(r'^(\S+):(\d+) \((.*)\)$', text or '')
+        if not match:
+            return None
+        return match.group(1), int(match.group(2)), match.group(3)
+
     def _load_server(self, item: QListWidgetItem):
-        text = item.text()
-        # Parse "host:port (user)"
+        parsed = self._parse_server_item(item.text())
+        if parsed is None:
+            return
+        host, port, user = parsed
         try:
-            addr, user = text.split(' (')
-            user = user.rstrip(')')
-            host, port = addr.rsplit(':', 1)
             self.host_input.setText(host)
-            self.port_input.setValue(int(port))
+            self.port_input.setValue(port)
             self.user_input.setText(user)
-            password = self._server_creds.get((host, int(port), user), '')
-            self.pass_input.setText(password)
+            password = self._server_creds.get((host, port, user), '')
+            self.pass_input.setText(password if isinstance(password, str) else '')
         except Exception:
             pass
 
@@ -1311,6 +1320,12 @@ class ServerTab(QWidget):
             for s in (servers if isinstance(servers, list) else ()):
                 if isinstance(s, str):
                     self.server_list.addItem(s)
+            remembered = safe_store.pick(data, 'auto_reconnect', True, bool, label=self._SERVERS_LABEL)
+            box = getattr(self, 'auto_reconnect_cb', None)
+            if box is not None and box.isChecked() != remembered:
+                box.blockSignals(True)
+                box.setChecked(remembered)
+                box.blockSignals(False)
             creds = data.get('creds')
             for c in (creds if isinstance(creds, list) else ()):
                 try:

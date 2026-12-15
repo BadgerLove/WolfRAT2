@@ -285,7 +285,8 @@ def load(path, *, label: str, expect=dict, default=None,
     path = str(path)
     key = _key(path)
     if default is None:
-        default = dict if expect is dict or expect == (dict,) else None
+        kinds = expect if isinstance(expect, tuple) else (expect,)
+        default = dict if dict in kinds else (list if list in kinds else None)
     raw, error = _read(path)
     if raw is None and error is None and os.path.exists(path + ".bak") and not os.path.exists(path):
         # A save was cut off between keeping the .bak and swapping the new

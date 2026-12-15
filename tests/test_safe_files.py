@@ -339,3 +339,39 @@ def test_map_list_saved_as_utf16_imports(tmp_path):
     path = tmp_path / "list.txt"
     path.write_bytes("TD-Alpha.bms\r\nCTF-Bravo.bms\r\n".encode("utf-16"))
     assert "CTF-Bravo.bms" in map_list_import.read_text(path)
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("1.2.3.4:4010 (Dale)", ("1.2.3.4", 4010, "Dale")),
+    ("1.2.3.4:4010 (Mr (Admin))", ("1.2.3.4", 4010, "Mr (Admin)")),      # " (" in the name
+    ("1.2.3.4:4010 (bob))", ("1.2.3.4", 4010, "bob)")),                  # name ending in ")"
+    ("1.2.3.4:4010 ()", ("1.2.3.4", 4010, "")),
+    ("nonsense", None),
+])
+def test_saved_server_entries_parse_whole_names(text, expected):
+    """01-server 39 (left to core-files by core-link)."""
+    from wolfrat.app import ServerTab
+    assert ServerTab._parse_server_item(text) == expected
+
+
+def test_auto_reconnect_box_is_remembered(tmp_path, qapp):
+    """01-server 42: the Auto-Reconnect box is saved in wolfrat_servers.json and read back."""
+    import types
+    from PyQt6.QtWidgets import QCheckBox, QListWidget
+    from wolfrat.app import ServerTab
+    from wolfrat.runtime import DesktopRuntime
+
+    def tab():
+        stub = types.SimpleNamespace(runtime=DesktopRuntime.isolated(tmp_path), server_list=QListWidget(),
+                                     _server_creds={}, auto_reconnect_cb=QCheckBox())
+        stub.auto_reconnect_cb.setChecked(True)
+        for name in ("_get_servers_path", "_servers_cfg", "_write_servers_cfg", "_load_saved_servers"):
+            setattr(stub, name, types.MethodType(getattr(ServerTab, name), stub))
+        stub._SERVERS_LABEL = ServerTab._SERVERS_LABEL
+        return stub
+    first = tab()
+    first._servers_cfg()["auto_reconnect"] = False
+    first._write_servers_cfg()
+    second = tab()
+    second._load_saved_servers()
+    assert second.auto_reconnect_cb.isChecked() is False

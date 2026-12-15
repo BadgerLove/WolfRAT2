@@ -237,3 +237,9 @@ def test_listener_hears_new_problems(tmp_path):
     (tmp_path / "a.json").write_text("{")
     store.load(tmp_path / "a.json", label="A")
     assert heard and heard[0].kind == "damaged"
+
+
+def test_missing_file_with_two_allowed_kinds_gives_an_empty_group(tmp_path):
+    """A fresh install: no wolfrat_servers.json (expect dict or the old list) -> {} not None."""
+    assert store.load_data(tmp_path / "a.json", label="A", expect=(dict, list)) == {}
+    assert store.load_data(tmp_path / "b.json", label="B", expect=list) == []
