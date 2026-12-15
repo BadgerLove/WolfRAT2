@@ -59,7 +59,10 @@ def test_never_picks_our_own_end_or_an_ambiguous_match():
 def test_reason_says_connect_first_then_same_pc():
     assert "Not connected" in sp.why_not()
     sp.set_endpoint(("127.0.0.1", 1, "127.0.0.1", 2))
-    assert "not running on this PC" in sp.why_not()
+    assert "on this PC is not running" in sp.why_not()
+    # 2026-12-15 (pattern 9): a server on another PC is named as such
+    sp.set_endpoint(("10.0.0.5", 51000, "77.68.4.198", 4000))
+    assert "on another PC" in sp.why_not()
 
 
 def test_player_reader_switches_when_the_connection_leads_elsewhere():

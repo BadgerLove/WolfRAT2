@@ -368,9 +368,13 @@ class WeatherController:
         """Refuse anything that is not the known build hosting a game."""
         for address, expected in FINGERPRINT:
             if self._mem.read(address, len(expected)) != expected:
+                # Shown on every page that uses this handle (weather, sky,
+                # wildlife, lag comp, live patches, the link box), so it
+                # names them, not just the weather (review 2026-12-15, Server 16).
                 raise WeatherError(
-                    "This jointops.exe is not the build WolfRAT's weather map was "
-                    "made for, so nothing was changed."
+                    "This jointops.exe is not the build WolfRAT's memory map was "
+                    "made for, so WolfRAT changes nothing in it: weather, sky, "
+                    "wildlife, lag compensation and live patches stay off."
                 )
         if self._get(Addr.IS_AUTHORITY) == 0:
             raise WeatherError("That jointops.exe is a game client, not a server hosting a game.")
