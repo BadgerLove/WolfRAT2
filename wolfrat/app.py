@@ -7730,6 +7730,15 @@ class ModsTab(QWidget):
         for line in results:
             self.server._log(line)
         self.mod_log.addItem(log_message)
+        # The automatic balance is told who moved, as after the Players tab buttons
+        # (04-players B11 / #35), so it does not move them again straight after.
+        moved = [line[len("Swapping "):] for line in results if str(line).startswith("Swapping ")]
+        panel = getattr(self, 'auto_balance_panel', None)
+        if moved and panel is not None:
+            try:
+                panel.manual_moved(moved)
+            except Exception as error:          # never break the command for this
+                wire_log(f"[MODS] could not tell the auto-balance who moved: {error}")
 
     def _config_path(self):
         return str(self.runtime.path("wolfrat_mods.json"))
