@@ -360,6 +360,7 @@ class MapWeaponsKeeper:
         self._manual = False                     # the admin changed weapons by hand on this map
         self._applies_this_map = 0
         self.last_status = "Not run yet."
+        self.applying: Optional[str] = None      # map whose weapons are being set right now
         if start_thread:
             threading.Thread(target=self._run, name="map-weapons", daemon=True).start()
 
@@ -519,7 +520,11 @@ class MapWeaponsKeeper:
         while not self._closed:
             request = self._take()
             while request is not None and not self._closed:
-                request = self.apply(*request)
+                self.applying = request[0]
+                try:
+                    request = self.apply(*request)
+                finally:
+                    self.applying = None
 
     def apply(self, map_name: str, reason: str) -> Optional[tuple]:
         """One map's apply + its later check. Returns a newer request that
@@ -572,6 +577,7 @@ class MapWeaponsKeeper:
             self._say(f"{map_name}: {name} - already right ({mix}) ({reason}).")
         if early:
             return None
+        self.applying = None                     # set; the later look is only a check
         return self._recheck(map_name, wanted, name)
 
     def _recheck(self, map_name: str, wanted: dict, name: str) -> Optional[tuple]:

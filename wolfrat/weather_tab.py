@@ -19,6 +19,7 @@ from wolfrat import safe_store
 from wolfrat import weather
 from wolfrat import whisper
 from wolfrat import server_link
+from wolfrat import server_process
 from wolfrat import weather_dynamic
 from wolfrat.weather_dynamic_page import DynamicPage
 from wolfrat import wildlife
@@ -140,6 +141,7 @@ class WeatherTab(QWidget):
 
         self._controller: Optional[weather.WeatherController] = None
         self._memory = None
+        self._held_end = None          # server_process.server_end() when the handle was opened
         self._writable = False
         self._schedule = weather.WeatherSchedule()
         self._timed = map_timeline.Runner("weather")   # the map's timed steps (Dynamic page)
@@ -484,6 +486,7 @@ class WeatherTab(QWidget):
             except Exception:
                 pass
         self._controller = self._memory = None
+        self._held_end = None
         self._writable = False
         self._script_answer = None
         self._last_reading = None
@@ -499,6 +502,7 @@ class WeatherTab(QWidget):
         self._looked = True
         try:
             self._controller, self._memory = self._attach(writable=writable)
+            self._held_end = server_process.server_end()
             self._writable = writable
             self._last_problem = ""
             self._server_missing = False
@@ -508,19 +512,27 @@ class WeatherTab(QWidget):
         return self._controller
 
     def _switched_server(self) -> bool:
-        """True when WolfRAT's connection now leads to a DIFFERENT server process
-        than the one held - weather must never write into the old one.  No match
-        right now (map change, reconnecting) keeps the held process."""
+        """True when the held server process must be let go - weather must never
+        write into the old one: WolfRAT's connection now leads to a DIFFERENT
+        process, or to a server on another PC, or the owner disconnected.  No
+        match while the link still points at the same server (a map change,
+        reconnecting) keeps it (server_process.held_is_current, pattern 9)."""
         try:
             current = self._server_pids()
         except Exception:                        # pragma: no cover - OS oddities
             return False
         held = getattr(self._memory, "pid", None)
-        if current and held is not None and current[0] != held:
+        if held is None:
+            return False
+        if server_process.held_is_current(held, getattr(self, "_held_end", None), current):
+            return False
+        if current:
             wire_log(f"[WEATHER] connected server is now process {current[0]} "
                      f"(was {held}) - switching")
-            return True
-        return False
+        else:
+            wire_log(f"[WEATHER] let go of the server process {held}: "
+                     f"{server_process.why_not()}")
+        return True
 
     def _problem(self, text: str):
         self._detach()
@@ -1066,7 +1078,15 @@ class WeatherTab(QWidget):
             writable=self._writable,
             script_running=self._script_answer if self._writable else None,
             connected=connected,
+            another_pc=server_process.on_another_pc(),
         )
+
+    def server_problem(self) -> str:
+        """Why there is no server handle, in the owner's words (the Patches
+        page shows it instead of a flat 'no game server', Server 16)."""
+        if self._controller is not None:
+            return ""
+        return self._last_problem or server_process.why_not()
 
     def link_to_server(self) -> tuple[bool, str]:
         """The one-click set-up: a handle that can talk to the server, the

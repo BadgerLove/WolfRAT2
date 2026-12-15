@@ -29,8 +29,8 @@ from wolfrat.app import (
     SettingsTab,
     SpreeTab,
     LogSignals,
-    _build_update_batch,
 )
+from wolfrat.update_swap import build_update_batch
 from wolfrat.runtime import DesktopRuntime
 
 
@@ -295,17 +295,21 @@ def test_player_stats_tracked_count_refreshes(qtbot, tmp_path):
 # --------------------------------------------------------------------------
 
 def test_update_batch_does_not_depend_on_exe_name():
-    bat = _build_update_batch(r"C:\tmp\new.exe", r"C:\app\MyRenamed.exe", r"C:\app\_update.log")
+    # Since the 2026-12-15 review the paths reach the batch as environment
+    # variables (update_swap.py); the full swap is run on scratch folders in
+    # tests/test_update_swap.py.
+    bat = build_update_batch()
     # The old hard-coded image-name wait is gone.
     assert "imagename eq WolfRAT2.exe" not in bat
     assert "WolfRAT2.exe" not in bat
-    # It retries the move against the actual runtime path instead.
+    # It retries against the actual runtime path (whatever the exe is called).
     assert ":retry" in bat and "goto retry" in bat
-    assert r"move /y \"C:\tmp\new.exe\" \"C:\app\MyRenamed.exe\"".replace('\\"', '"') in bat
+    assert 'move /y "%WR_EXE%" "%WR_OLD%"' in bat
+    assert 'move /y "%WR_NEW%" "%WR_EXE%"' in bat
     # Bounded, so it can never loop forever.
     assert "geq 150" in bat
     # Still relaunches the (renamed) exe.
-    assert r'start "" "C:\app\MyRenamed.exe"' in bat
+    assert 'start "" "%WR_EXE%"' in bat
 
 
 # --------------------------------------------------------------------------

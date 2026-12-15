@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (
 
 from wolfrat import live_patches as lp
 from wolfrat import safe_store
+from wolfrat import server_process
 from wolfrat.weather_wildlife_page import scroll_column
 
 BANNER = (
@@ -55,12 +56,19 @@ _HELP = (
 )
 
 
+def _server_key() -> Optional[str]:
+    """'address:admin port' of the server WolfRAT is linked to, or None."""
+    end = server_process.server_end()
+    return f"{end[0]}:{end[1]}" if end else None
+
+
 class LivePatchesPanel(QWidget):
     """``log(text)`` writes a line to the Server tab's log; ``poll_now()`` asks
     the Weather tab to look at the server straight away (after a click)."""
 
     def __init__(self, settings_file: Path, log: Callable[[str], None],
-                 poll_now: Optional[Callable[[], None]] = None, parent=None):
+                 poll_now: Optional[Callable[[], None]] = None, parent=None,
+                 server_key: Optional[Callable[[], Optional[str]]] = None):
         super().__init__(parent)
         self._file = Path(settings_file)
         self._log = log
@@ -71,6 +79,17 @@ class LivePatchesPanel(QWidget):
         chute = settings.get("parachute") or {}
         self._wish = lp.ChuteWish(bool(chute.get("on", False)))
         self._reapply = bool(settings.get("reapply", False))
+        # The tick is kept per server (address:admin port), like Manual mode:
+        # one tick for the whole WolfRAT followed it to a second server and
+        # wrote the parachute in there (review 2026-12-15, Server 7).
+        self._server_key = server_key or _server_key
+        servers = settings.get("servers")
+        self._wishes = ({str(k): bool(v) for k, v in servers.items()}
+                        if isinstance(servers, dict) else {})
+        # A file from before 2.10.45 has one tick and no list: it belongs to
+        # the first server this WolfRAT is linked to.
+        self._legacy_on = None if isinstance(servers, dict) else self._wish.on
+        self._key: Optional[str] = None
         self._waiting_logged = False
         self._waiting = False
         self._build()
@@ -159,6 +178,8 @@ class LivePatchesPanel(QWidget):
         if self._updating:
             return
         self._wish = lp.ChuteWish(self.chute_cb.isChecked())
+        if self._key is not None:
+            self._wishes[self._key] = self._wish.on
         self._chute.changed()
         self._waiting_logged = False
         self._save()
@@ -188,7 +209,9 @@ class LivePatchesPanel(QWidget):
             self.no_server(NO_SERVER)
             return
         pid = getattr(memory, "pid", "?")
-        result = self._chute.tick(memory, self._wish, writable=writable, reapply=self._reapply)
+        self._follow_server()
+        result = self._chute.tick(memory, self._wish, writable=writable, reapply=self._reapply,
+                                  pid=pid if isinstance(pid, int) else None)
         self._waiting = result.waiting
         recognised = result.state.kind != lp.UNKNOWN
         self._set_available(recognised)
@@ -197,6 +220,8 @@ class LivePatchesPanel(QWidget):
                                    "access when you tick something."))
         if result.wish != self._wish:
             self._wish = result.wish
+            if self._key is not None:
+                self._wishes[self._key] = self._wish.on
             self._save()
             self._show_wish()
         if result.note:
@@ -219,11 +244,37 @@ class LivePatchesPanel(QWidget):
         # '"parachute": true' no longer stops WolfRAT opening.
         data = safe_store.load_data(self._file, label=self._LABEL)
         chute = safe_store.pick(data, "parachute", {}, dict, label=self._LABEL)
-        return {"parachute": {"on": safe_store.pick(chute, "on", False, bool, label=self._LABEL)},
-                "reapply": safe_store.pick(data, "reapply", False, bool, label=self._LABEL)}
+        out = {"parachute": {"on": safe_store.pick(chute, "on", False, bool, label=self._LABEL)},
+               "reapply": safe_store.pick(data, "reapply", False, bool, label=self._LABEL)}
+        # The per-server ticks (core-link): passed through only when present,
+        # so a file without them is still read as the old single tick.
+        servers = safe_store.pick(data, "servers", None, dict, label=self._LABEL)
+        if servers is not None:
+            out["servers"] = {str(k): v for k, v in servers.items() if isinstance(v, bool)}
+        return out
+
+    def _follow_server(self) -> None:
+        """Load this server's own tick when WolfRAT is linked to another one."""
+        try:
+            key = self._server_key()
+        except Exception:
+            key = None
+        if not key or key == self._key:
+            return
+        if key not in self._wishes and self._legacy_on is not None:
+            self._wishes[key] = bool(self._legacy_on)
+            self._legacy_on = None
+        self._key = key
+        self._wish = lp.ChuteWish(self._wishes.get(key, False))
+        self._chute = lp.ChuteKeeper()      # nothing it saw on the last server counts
+        self._waiting = False
+        self._save()
+        self._show_wish()
 
     def _save(self):
         data = {"parachute": {"on": self._wish.on},
                 "reapply": self._reapply}
+        if self._legacy_on is None:          # the old single tick is placed by now
+            data["servers"] = dict(self._wishes)
         if not safe_store.save(self._file, data, label=self._LABEL):
             self._log("Live patches: could not save settings (the log says why).")

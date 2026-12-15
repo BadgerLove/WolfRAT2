@@ -193,6 +193,9 @@ def test_smoke_startup_failure_writes_result_and_returns_nonzero(
 ):
     import wolfrat.app as app_module
 
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)          # main() sets its own
+    monkeypatch.setattr(threading, "excepthook", threading.excepthook)
+    monkeypatch.setattr(app_module, "_ACTIVE_REPORTER", None)
     monkeypatch.setattr(
         app_module,
         "QApplication",
