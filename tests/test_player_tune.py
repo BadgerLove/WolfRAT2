@@ -1248,3 +1248,16 @@ def test_what_loading_changed_is_kept_for_the_event_log(tmp_path):
     assert t.save(now=T0)
     again = pt.PlayerTuner(path, log=logs.append)
     assert again.notes == [] and len(logs) == 3
+
+
+def test_the_tooltip_names_both_rules_for_a_move(tuner):
+    """Review 2026-12-15, Server 51: 'N of 150 disagreeing shots before a move'
+    made a player past 150 who did not move look stuck."""
+    s = Seat(tuner, "Kit", ping=100)
+    s.look(dw=3)
+    s.entry.since_move = 180
+    tip = tuner.tooltip(s.row, G, pt.WATCH)
+    assert "180 disagreeing shots since the last move" in tip
+    assert f"at least {pt.PT_MIN_BETWEEN} between two moves" in tip
+    assert f"A move needs {pt.PT_MIN_SHOTS} or more such shots with {pt.PT_MIN_WIN_PCT} %" in tip
+    assert "of 150 disagreeing shots before a move" not in tip

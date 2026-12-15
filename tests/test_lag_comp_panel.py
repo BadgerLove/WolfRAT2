@@ -285,7 +285,7 @@ def test_what_if_table_bold_best_and_most_hits_overall(qtbot, tmp_path, monkeypa
     assert not p.whatif_group.isHidden() and p.whatif_group.title() == "What if - hits at other rewinds"
     t = p.whatif_table
     assert _header(t) == ["Shooter ping", "Plain JO", "ping -80", "ping -40", "ping +0",
-                          "ping +40", "ping +80", "ping +120", "ping +160", "Bullets"]
+                          "ping +40", "ping +80", "ping +120", "ping +160", "Close checks"]
     assert t.rowCount() == 3                                   # only bands with bullets
     assert [t.item(r, 0).text() for r in range(3)] == ["under 50", "80-99", "150-199"]
     assert [t.item(1, c).text() for c in range(1, 10)] == [
@@ -300,7 +300,9 @@ def test_what_if_says_not_enough_yet_under_300_bullets(qtbot, tmp_path, monkeypa
     state = _v4_state({2: (299, [40, 30, 35, 50, 70, 60, 45, 20])})
     p = _panel(qtbot, tmp_path, monkeypatch, state)
     p._refresh_stats(force=True)
-    assert p.whatif_best_lbl.text() == "Most hits overall: not enough yet (299 of 300 bullets)"
+    # Close checks, not bullets: one bullet makes about 60 a second (Server 52).
+    assert p.whatif_best_lbl.text() == ("Most hits overall: not enough yet (299 of 300 "
+                                        "close checks)")
     assert p.whatif_table.rowCount() == 1
 
 
@@ -439,7 +441,11 @@ def _switchable(qtbot, tmp_path, monkeypatch, saved, state, elsewhere=False):
     monkeypatch.setattr(lc, "loaded_name", lambda data_dir: "wolfrat_lagcomp_test.dll")
     monkeypatch.setattr(lc, "server_state", lambda pid, name=None: now["state"])
     monkeypatch.setattr(lc, "reset_stats", lambda pid, name=None: True)
-    monkeypatch.setattr(lc, "managed_elsewhere", lambda st, **kw: now["elsewhere"],
+    # "Another WolfRAT runs it" for another version's helper (OLD), as these
+    # tests were written; this version's own helper (ON) and its owner stamp
+    # have their own tests below (review 2026-12-15, Server 10).
+    monkeypatch.setattr(lc, "managed_elsewhere",
+                        lambda st, **kw: now["elsewhere"] and st.kind == lc.OLD,
                         raising=False)
 
     def turn_on(pid, memory, data_dir, settings):
@@ -1718,3 +1724,218 @@ def test_what_loading_an_older_tune_file_changed_is_in_the_event_log(qtbot, tmp_
     rows = [json.loads(x) for x in (tmp_path / "wolfrat_lag_comp_events.jsonl").read_text(
         encoding="utf-8").splitlines()]
     assert len([r for r in rows if r.get("kind") == "player_tune"]) == 1
+
+
+# =============================== review 2026-12-15, Server tab (lag comp)
+_real_elsewhere = lc.managed_elsewhere      # before any test replaces it
+
+
+def _helper_refused(monkeypatch):
+    why = ("WolfRAT's lag compensation helper is not available: Windows would not let "
+           "WolfRAT write wolfrat_lagcomp_x.dll into its folder (Access is denied).")
+    monkeypatch.setattr(lc, "loaded_name", lambda data_dir: None)
+    monkeypatch.setattr(lc, "prepare_helper", lambda data_dir: (None, why))
+    return why
+
+
+def test_the_page_opens_and_says_so_when_the_helper_file_is_refused(qtbot, tmp_path, monkeypatch):
+    """Server 1: an antivirus blocking the helper file stopped WolfRAT opening."""
+    why = _helper_refused(monkeypatch)
+    monkeypatch.setattr(lc, "server_state", lambda pid, name=None: lc.State(lc.STOCK))
+    logs = []
+    p = panel_mod.LagCompPanel(tmp_path / "lc.json", tmp_path / "lc_history.json",
+                               tmp_path, log=logs.append)
+    qtbot.addWidget(p)
+    assert why in p.state_lbl.text() and "stays off" in p.state_lbl.text()
+    assert sum(why in line for line in logs) == 1
+    # Unticked: the page says the same while it watches the server.
+    p.on_cb.setChecked(False)
+    p.server_tick(_Mem(), writable=True)
+    assert "not available" in p.state_lbl.text()
+
+
+def test_a_refused_helper_file_is_a_failed_switch_that_is_retried(qtbot, tmp_path, monkeypatch):
+    import json
+    _helper_refused(monkeypatch)
+    (tmp_path / "lc.json").write_text(json.dumps({"on": True, "reapply": True,
+                                                  "auto_enabled_once": True}), encoding="utf-8")
+    monkeypatch.setattr(lc, "server_state", lambda pid, name=None: lc.State(lc.STOCK))
+
+    def turn_on(pid, memory, data_dir, settings):
+        raise lc.LagCompError("WolfRAT's lag compensation helper is not available: no.")
+    monkeypatch.setattr(lc, "turn_on", turn_on)
+    logs = []
+    p = panel_mod.LagCompPanel(tmp_path / "lc.json", tmp_path / "lc_history.json",
+                               tmp_path, log=logs.append)
+    qtbot.addWidget(p)
+    p.server_tick(_Mem(), writable=True)
+    assert p.on_cb.isChecked() and p._retry_at
+    assert p.state_lbl.text().startswith("⚠ NOT running: WolfRAT's lag compensation helper")
+    # Allowed again: the next try finds the file and runs.
+    monkeypatch.setattr(lc, "loaded_name", lambda data_dir: "wolfrat_lagcomp_test.dll")
+    monkeypatch.setattr(lc, "reset_stats", lambda pid, name=None: True)
+    monkeypatch.setattr(lc, "turn_on", lambda pid, memory, data_dir, settings: _loaded(True))
+    monkeypatch.setattr(lc, "server_state", lambda pid, name=None: _loaded(True))
+    p._dirty = True
+    p.server_tick(_Mem(), writable=True)
+    assert p._helper_name == "wolfrat_lagcomp_test.dll" and p._helper_problem == ""
+    assert p.state_lbl.text().startswith("\U0001F7E2 ON")
+
+
+def test_any_error_while_switching_on_is_shown_logged_once_and_retried(qtbot, tmp_path, monkeypatch):
+    """Server 9: anything but a LagCompError escaped, left the box ticked, the
+    page saying 'Off', nothing in the log and no retry."""
+    import json
+    (tmp_path / "lc.json").write_text(json.dumps({"on": True, "reapply": True,
+                                                  "auto_enabled_once": True}), encoding="utf-8")
+    monkeypatch.setattr(lc, "loaded_name", lambda data_dir: "wolfrat_lagcomp_test.dll")
+    monkeypatch.setattr(lc, "server_state", lambda pid, name=None: lc.State(lc.STOCK))
+    clock = [1000.0]
+    monkeypatch.setattr(panel_mod.time, "monotonic", lambda: clock[0])
+    tries = []
+
+    def turn_on(pid, memory, data_dir, settings):
+        tries.append(1)
+        raise PermissionError(13, "Access is denied")
+    monkeypatch.setattr(lc, "turn_on", turn_on)
+    logs = []
+    p = panel_mod.LagCompPanel(tmp_path / "lc.json", tmp_path / "lc_history.json",
+                               tmp_path, log=logs.append)
+    qtbot.addWidget(p)
+    p.server_tick(_Mem(), writable=True)                        # nothing escapes
+    assert len(tries) == 1 and p.on_cb.isChecked()
+    assert "PermissionError" in p.state_lbl.text() and "NOT running" in p.state_lbl.text()
+    assert sum("PermissionError" in line for line in logs) == 1
+    assert p._retry_at == 1000.0 + panel_mod.FAST_RETRY_SECONDS
+    p.server_tick(_Mem(), writable=True)                        # not due yet
+    assert len(tries) == 1
+    clock[0] += panel_mod.FAST_RETRY_SECONDS
+    p.server_tick(_Mem(), writable=True)
+    assert len(tries) == 2
+    assert sum("PermissionError" in line for line in logs) == 1   # said once
+
+
+def _same_version_run_by(owner_pid):
+    st = _loaded(alive=True)
+    st.has_v4, st.owner_pid, st.owner_age_ms = True, owner_pid, 800
+    st.stats.has_v6 = True
+    return st
+
+
+def test_a_same_version_wolfrat_running_it_is_left_alone(qtbot, tmp_path, monkeypatch):
+    """Server 10: two WolfRATs of the same version on one server both wrote
+    every player's own Extra; the stamps went A, B, A, B..."""
+    from wolfrat import single_instance
+    monkeypatch.setattr(single_instance, "pid_running", lambda pid: pid == 4242)
+    p, now, calls, logs = _switchable(qtbot, tmp_path, monkeypatch,
+                                      {"on": True, "reapply": True}, _same_version_run_by(4242))
+    monkeypatch.setattr(lc, "managed_elsewhere", _real_elsewhere)
+    synced = []
+    monkeypatch.setattr(lc, "sync_player_tune", lambda *a, **k: synced.append(1) or [])
+    mem = _Writes()
+    for _ in range(3):
+        p.server_tick(mem, writable=True)
+        p._refresh_stats(force=True)
+    assert mem.writes == [] and synced == [] and calls == []     # no stamp, no Extra, no switch
+    assert p.state_lbl.text().startswith(
+        "\U0001F7E1 On, run by another WolfRAT that is open now (process 4242), so this one "
+        "leaves it alone.")
+    assert p.autotune_lbl.text() == ""
+    # That WolfRAT has closed: this one runs it (and says so in the block).
+    now["state"] = _same_version_run_by(os.getpid())
+    p.server_tick(mem, writable=True)
+    assert len(mem.writes) == 1 and p.state_lbl.text().startswith("\U0001F7E2 ON")
+
+
+def test_ticking_the_box_takes_over_from_a_same_version_wolfrat_and_says_so(
+        qtbot, tmp_path, monkeypatch):
+    from wolfrat import single_instance
+    monkeypatch.setattr(single_instance, "pid_running", lambda pid: pid == 4242)
+    p, now, calls, logs = _switchable(qtbot, tmp_path, monkeypatch, {"on": False},
+                                      _same_version_run_by(4242))
+    monkeypatch.setattr(lc, "managed_elsewhere", _real_elsewhere)
+    monkeypatch.setattr(lc, "turn_on", lambda pid, memory, data_dir, settings: (
+        calls.append("on") or now["state"]))
+    mem = _Writes()
+    p.server_tick(mem, writable=True)
+    assert "Tick the box to run it from here." in p.state_lbl.text() and mem.writes == []
+    p.on_cb.setChecked(True)                                    # a deliberate click
+    p.server_tick(mem, writable=True)
+    assert calls == ["on"]
+    import struct
+    st = now["state"]
+    assert mem.writes and mem.writes[0][0] == st.shared + lc._OFF["owner_pid"]
+    assert struct.unpack("<I", mem.writes[0][1][:4])[0] == os.getpid()
+
+
+def test_an_odd_send_budget_is_shown_as_itself_and_kept(qtbot, tmp_path, monkeypatch):
+    """Server 53: 900 B in the file showed as High and became 1,150 at the
+    next change of anything else."""
+    import json
+    (tmp_path / "lc.json").write_text(json.dumps({"on": False, "auto_enabled_once": True,
+                                                  "send_budget": 900,
+                                                  "defaults_level": lc.SETTINGS_LEVEL}),
+                                      encoding="utf-8")
+    p = _panel(qtbot, tmp_path, monkeypatch, lc.State(lc.STOCK))
+    assert p.budget_combo.currentText() == "Custom (900 B) - from the settings file"
+    assert p.budget_combo.currentData() == 900
+    p.extra_spin.setValue(p.extra_spin.value() + 10)
+    p._settings_settled()
+    assert p._settings.send_budget == 900 and _saved(tmp_path)["send_budget"] == 900
+    # Picking High from the list still works, and a standard value needs no third item.
+    p.budget_combo.setCurrentIndex(0)
+    p._settings_settled()
+    assert p._settings.send_budget == lc.SEND_BUDGET_HIGH
+    p._show_wish()
+    assert p.budget_combo.count() == len(panel_mod.BUDGET_ITEMS)
+
+
+def test_normal_jo_says_it_leaves_the_games_value_alone():
+    text = dict((v, t) for t, v in panel_mod.BUDGET_ITEMS)[lc.SEND_BUDGET_OFF]
+    assert "leaves it alone" in text
+
+
+def test_a_new_install_is_told_lag_comp_is_on_by_default(qtbot, tmp_path, monkeypatch):
+    """Server 5 is Dale's call (behaviour unchanged); the owner is told once."""
+    monkeypatch.setattr(lc, "loaded_name", lambda data_dir: "wolfrat_lagcomp_test.dll")
+    monkeypatch.setattr(lc, "server_state", lambda pid, name=None: lc.State(lc.STOCK))
+    logs = []
+    p = panel_mod.LagCompPanel(tmp_path / "lc.json", tmp_path / "lc_history.json",
+                               tmp_path, log=logs.append)
+    qtbot.addWidget(p)
+    assert p.on_cb.isChecked() and p.reapply_cb.isChecked()           # unchanged
+    assert p._settings.send_budget == lc.SEND_BUDGET_HIGH              # unchanged
+    said = [line for line in logs if "switched on by default" in line]
+    assert len(said) == 1 and "High (1,150 B)" in said[0]
+    logs.clear()
+    q = panel_mod.LagCompPanel(tmp_path / "lc.json", tmp_path / "lc_history.json",
+                               tmp_path, log=logs.append)
+    qtbot.addWidget(q)
+    assert not any("switched on by default" in line for line in logs)  # once per install
+
+
+def test_the_page_says_closing_wolfrat_leaves_it_on_and_how_auto_tune_moves():
+    assert "Closing WolfRAT leaves it on" in panel_mod.BANNER
+    assert "last 400 such shots, 200 or more" in panel_mod._HELP
+    assert "60 % or more" in panel_mod._HELP
+
+
+def test_past_sessions_minutes_say_they_are_clock_time(qtbot, tmp_path, monkeypatch):
+    p = _panel(qtbot, tmp_path, monkeypatch, lc.State(lc.STOCK))
+    assert p.history_table.horizontalHeaderItem(1).toolTip() == panel_mod.HISTORY_MIN_TIP
+
+
+def test_a_history_row_of_the_wrong_kind_does_not_stop_the_page(qtbot, tmp_path, monkeypatch):
+    """Review 2026-12-15, Server 3 (lag comp part): '"hits": null' in a row
+    stopped WolfRAT opening."""
+    import json
+    rows = [{"key": "1-1", "started": "2026-12-01 20:00", "minutes": 30, "setting": "x",
+             "hits": None, "plain_hits": "7"},
+            {"key": "1-2", "started": None, "minutes": [1], "setting": 5,
+             "hits": 12, "plain_hits": 10}]
+    (tmp_path / "lc_history.json").write_text(json.dumps(rows), encoding="utf-8")
+    p = _panel(qtbot, tmp_path, monkeypatch, lc.State(lc.STOCK))
+    t = p.history_table
+    assert t.rowCount() == 2
+    assert [t.item(1, c).text() for c in range(6)] == ["2026-12-01 20:00", "30", "x", "0", "0", "-"]
+    assert [t.item(0, c).text() for c in (0, 3, 4, 5)] == ["", "12", "10", "+20%"]

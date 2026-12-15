@@ -88,6 +88,106 @@ def test_helper_survives_its_temp_folder_being_cleaned(tmp_path, monkeypatch):
         lc.materialize_dll(str(tmp_path))
 
 
+# ------------- the helper file refused (review 2026-12-15, Server 1): WolfRAT still opens
+def _refuse_replace(monkeypatch):
+    def refuse(src, dst):
+        raise PermissionError(13, "Access is denied", dst)
+    monkeypatch.setattr(lc.os, "replace", refuse)
+
+
+def test_a_refused_helper_copy_is_a_lag_comp_error_in_plain_words(tmp_path, monkeypatch):
+    monkeypatch.setattr(lc, "_bundled_bytes", b"MZ helper")
+    _refuse_replace(monkeypatch)
+    with pytest.raises(lc.LagCompError) as caught:
+        lc.materialize_dll(str(tmp_path))
+    text = str(caught.value)
+    assert text.startswith(lc.HELPER_NOT_AVAILABLE)
+    assert "antivirus" in text and "Access is denied" in text
+
+
+def test_loaded_name_never_raises_when_the_helper_cannot_be_written(tmp_path, monkeypatch):
+    monkeypatch.setattr(lc, "_bundled_bytes", b"MZ helper")
+    _refuse_replace(monkeypatch)
+    assert lc.loaded_name(str(tmp_path)) is None
+    name, why = lc.prepare_helper(str(tmp_path))
+    assert name is None and why.startswith(lc.HELPER_NOT_AVAILABLE)
+    # The data folder is a file: FileExistsError, the same.
+    blocker = tmp_path / "afile"
+    blocker.write_text("x", encoding="utf-8")
+    monkeypatch.undo()
+    monkeypatch.setattr(lc, "_bundled_bytes", b"MZ helper")
+    assert lc.loaded_name(str(blocker)) is None
+    # Anything else unexpected: still never raises.
+    monkeypatch.setattr(lc, "materialize_dll", lambda d: (_ for _ in ()).throw(RuntimeError("x")))
+    name, why = lc.prepare_helper(str(tmp_path))
+    assert name is None and "RuntimeError" in why
+
+
+# ------------- the events log is capped (review 2026-12-15, Server 14)
+def test_the_events_log_starts_a_new_file_at_its_size_and_keeps_a_few(tmp_path, monkeypatch):
+    monkeypatch.setattr(lc.EventLogger, "LOG_MAX_BYTES", 200)
+    monkeypatch.setattr(lc.EventLogger, "JSONL_MAX_BYTES", 300)
+    logger = lc.EventLogger(str(tmp_path))
+    for i in range(60):
+        logger.note(f"line {i:03d} " + "x" * 40, now=1_700_000_000 + i)
+    log = tmp_path / "wolfrat_lag_comp_events.log"
+    jsonl = tmp_path / "wolfrat_lag_comp_events.jsonl"
+    for path, limit in ((log, 200), (jsonl, 300)):
+        olds = sorted(p.name for p in tmp_path.glob(path.name + ".*"))
+        assert olds == [path.name + f".{n}" for n in range(1, lc.EventLogger.KEEP_OLD + 1)]
+        # Each file is at most one line over its limit.
+        for p in [path] + [tmp_path / n for n in olds]:
+            assert p.stat().st_size < limit + 200
+    assert "line 059" in log.read_text(encoding="utf-8")
+    assert "line 058" in (tmp_path / (log.name + ".1")).read_text(encoding="utf-8") or \
+        "line 058" in log.read_text(encoding="utf-8")
+    assert logger.lines[-1].endswith("line 059 " + "x" * 40)
+
+
+def test_the_events_log_is_read_from_its_end_at_start(tmp_path, monkeypatch):
+    monkeypatch.setattr(lc.EventLogger, "LOG_TAIL_BYTES", 4096)
+    log = tmp_path / "wolfrat_lag_comp_events.log"
+    log.write_text("".join(f"[2026-12-15 20:00:00] old line {i:05d}\n" for i in range(5000)),
+                   encoding="utf-8")
+    logger = lc.EventLogger(str(tmp_path))
+    assert len(logger.lines) <= lc.EventLogger.MAX_LINES
+    assert logger.lines[-1] == "[2026-12-15 20:00:00] old line 04999"
+    # The first line read is whole (the one cut by the seek is dropped).
+    whole = len("[2026-12-15 20:00:00] old line 00000")
+    assert all(ln.startswith("[2026-12-15 20:00:00] old line ") and len(ln) == whole
+               for ln in logger.lines)
+
+
+def test_a_failed_events_log_write_is_said_once_and_when_it_works_again(tmp_path, monkeypatch):
+    said = []
+    logger = lc.EventLogger(str(tmp_path), log=said.append)
+    real_open = open
+    broken = {"on": True}
+
+    def full_disk(path, *a, **kw):
+        if broken["on"] and str(path).endswith((".log", ".jsonl")) and "a" in (a[0] if a else ""):
+            raise OSError(28, "No space left on device")
+        return real_open(path, *a, **kw)
+    monkeypatch.setattr("builtins.open", full_disk)
+    for i in range(3):
+        logger.note(f"event {i}")
+    assert len(said) == 1 and "could not write the events log" in said[0]
+    assert "No space left" in said[0] and logger.problem
+    assert logger.lines[-1].endswith("event 2")            # the page still shows it
+    broken["on"] = False
+    logger.note("event 3")
+    assert said[-1] == "Lag compensation: the events log is being written again."
+    assert logger.problem == ""
+
+
+def test_logged_steps_also_look_in_the_file_before_a_new_one(tmp_path):
+    first = lc.EventLogger(str(tmp_path))
+    first.note("x", kind="tune_step", pid=7, step={"minute": 3, "tick_count": 99})
+    jsonl = tmp_path / "wolfrat_lag_comp_events.jsonl"
+    jsonl.replace(tmp_path / (jsonl.name + ".1"))           # a new file was just started
+    assert lc.EventLogger(str(tmp_path))._logged_steps(7) == {(3, 99)}
+
+
 def test_quantiles_from_the_histogram():
     cal = [0] * lc.BINS
     zero = -lc.BIN_MIN // lc.BIN_MS            # bin holding 0..+8 ms
@@ -1368,6 +1468,28 @@ def test_the_snapshot_gets_knife_and_crew_and_loses_the_old_best_figures(tmp_pat
     book = lc.HistoryBook(str(tmp_path / "h.json"))
     assert book.record(77, s, settings, now=1_700_000_000)
     assert book.rows[0]["knife"] == KNIFE_RECORD and book.rows[0]["crew"] == CREW_RECORD
+
+
+OLD_CALIBRATION = ("cal_total", "cal_median", "cal_low", "cal_high")
+
+
+def test_the_retired_figures_are_no_longer_written(tmp_path):
+    """Review 2026-12-15, Server 55: the old calibration and the retired
+    server-wide tuner went into every snapshot and history row though nothing
+    shows them (and the events log grows without them too)."""
+    s = _v7_stats()
+    s.has_tuner = True
+    settings = lc.Settings(False, 70, 300, 0, lc.TUNE_WATCH)
+    lc.EventLogger(str(tmp_path)).record_poll(77, s, settings, include_snapshot=True,
+                                              now=1_700_000_000)
+    snap = _last_snapshot(tmp_path)
+    assert not any(k in snap for k in OLD_CALIBRATION + RETIRED_KEYS)
+    assert all(k in snap for k in SNAPSHOT_KEYS)
+    book = lc.HistoryBook(str(tmp_path / "h.json"))
+    assert book.record(77, s, settings, now=1_700_000_000)
+    row = book.rows[0]
+    assert not any(k in row for k in OLD_CALIBRATION + RETIRED_KEYS + ("tune_log", "tune_mode"))
+    assert (row["hits"], row["plain_hits"]) == (200, 150)
 
 
 def test_a_version_6_snapshot_has_no_knife_and_no_crew(tmp_path):

@@ -35,6 +35,8 @@ BANNER = (
     "<br>• Works on any JO server, retail or TAC. No onHook, no exe change."
     "<br>• <b>Players need nothing.</b> It is all on the server."
     "<br>• A map change keeps it. A server restart or crash takes it away."
+    "<br>• <b>Closing WolfRAT leaves it on</b> (with its send budget and each player's own "
+    "Extra) until the server restarts. Untick the box first to go back to normal JO."
 )
 
 NO_SERVER = ("Lag compensation needs WolfRAT on the same PC as the game server, connected "
@@ -83,8 +85,11 @@ _HELP = (
     "<br><br><b>Auto-tune per player</b> learns each player's own Extra from their own "
     "bullets. Every close shot is also checked with that player's Extra 40 ms lower and "
     "40 ms higher. When one of them keeps hitting where the current Extra misses, the "
-    "player's Extra moves 20 ms that way - only on clear evidence, and at most once per 150 "
-    "such shots. Limits: down to no rewind at all (that only affects the shooter); up at "
+    "player's Extra moves 20 ms that way - only on clear evidence: of that player's last "
+    f"{pt.PT_WINDOW} such shots, {pt.PT_MIN_SHOTS} or more must be there and the other "
+    f"side must have won {pt.PT_MIN_WIN_PCT} % or more of them; and at most once per "
+    f"{pt.PT_MIN_BETWEEN} such shots. Limits: down to no rewind at all (that only affects "
+    "the shooter); up at "
     "most 40 ms over the Extra above, and never past 250 ms of ping + Extra. <b>Watch</b> "
     "learns and shows it in the <i>Own Extra</i> column without changing a hit; <b>On</b> "
     "uses it - a new value is taken on when the player dies, or after 2 minutes. Players "
@@ -143,8 +148,11 @@ CREW_NOT_AVAILABLE = ("Riding with the shooter: not available on this server (cr
 # Server send budget + hit fixes (helper version 8).
 BUDGET_ITEMS = (
     ("High (1,150 B) - 2x players & gunfire per packet (recommended)", lc.SEND_BUDGET_HIGH),
-    ("Normal JO (600 B) - stock server limit", lc.SEND_BUDGET_OFF),
+    ("Normal JO (600 B) - the game's own; WolfRAT leaves it alone", lc.SEND_BUDGET_OFF),
 )
+# Any other value from the settings file (it takes 600 to 1,600) is shown as
+# itself instead of as "High", and kept (review 2026-12-15, Server 53).
+BUDGET_CUSTOM = "Custom ({value:,} B) - from the settings file"
 BUDGET_HELP = ("Stock JO stops filling each update at 600 bytes (~13 players while firing) "
                "and resets on every map change. 1,150 bytes doubles capacity while staying "
                "inside a single UDP packet on retail and TAC clients alike.")
@@ -178,13 +186,20 @@ WHATIF_HELP = ("How many hits the same bullets would have scored at each rewind,
                "shooter's ping - counted only, no hit is changed.")
 
 
+# The last column counts bullet checks near a live person (about 60 a second
+# per bullet in flight), not bullets (review 2026-12-15, Server 52).
+WHATIF_CHECKS = "Close checks"
+
+
 def _whatif_columns(offsets) -> list:
-    return ["Shooter ping"] + [lc.what_if_column_label(o) for o in offsets] + ["Bullets"]
+    return ["Shooter ping"] + [lc.what_if_column_label(o) for o in offsets] + [WHATIF_CHECKS]
 
 
 def _pct(hits: int, close: int) -> str:
     return "-" if not close else "%.0f%%" % (hits * 100.0 / close)
 _HISTORY_COLUMNS = ["Started", "Min", "Setting", "Hits", "Without", "Gain"]
+HISTORY_MIN_TIP = ("Minutes since counting began, by the clock: time with nobody on the "
+                   "server counts too.")
 
 
 def _gain_text(hits: int, plain: int) -> str:
@@ -286,7 +301,7 @@ class LagCompPanel(QWidget):
         self._log = log
         self._poll_now = poll_now
         self._history = lc.HistoryBook(str(history_file))
-        self._events = lc.EventLogger(str(Path(history_file).parent))
+        self._events = lc.EventLogger(str(Path(history_file).parent), log=log)
         # Auto-tune per player (2026-11-23): WolfRAT learns each player's own
         # Extra from the helper's tune rows and writes it back (player_tune.py).
         # (The log callback must not hold the page: a cycle would keep a closed
@@ -299,7 +314,16 @@ class LagCompPanel(QWidget):
             self._events.note(text, kind="player_tune")
         self._tune_pending = False      # the server's per-player values wait for a write
         self._tune_error = ""           # a failed write, logged once
+        # The helper file in WolfRAT's folder.  When Windows refuses it (an
+        # antivirus, a folder WolfRAT may not write to) the page still opens:
+        # it says why and lag compensation stays off (review 2026-12-15,
+        # Server 1).  Every switch-on tries the file again.
         self._helper_name = lc.loaded_name(self._data_dir)
+        self._helper_problem = ""
+        if self._helper_name is None:
+            self._helper_problem = lc.prepare_helper(self._data_dir)[1]
+            if self._helper_problem:
+                self._log("Lag compensation: " + self._helper_problem)
         on_file = self._load()
         # Recommended settings (lc.SETTINGS_STEPS): an install below the current
         # level gets each later step once; what the admin chose is left alone.
@@ -311,12 +335,20 @@ class LagCompPanel(QWidget):
         self._auto_enabled_once = True
         migrated = bool(saved.get("auto_enabled_once", False))
         if not migrated:
+            # On by default (a new install, or a file from before 2026-10):
+            # Dale's call, unchanged (review 2026-12-15, Server 5 is for him).
+            # Said once so the owner knows what WolfRAT will do by itself.
             self._wish_on = True
             self._reapply = True
             tune_mode = lc.DEFAULT_TUNE_MODE
             extra_ms = int(saved.get("extra_ms", lc.DEFAULT_EXTRA_MS))
             if extra_ms == 40:
                 extra_ms = lc.DEFAULT_EXTRA_MS
+            self._log("Lag compensation: switched on by default for this install, with "
+                      "'Put it back on after a server restart' ticked and the send budget at "
+                      + BUDGET_WORDS.get(lc.DEFAULT_SEND_BUDGET, f"{lc.DEFAULT_SEND_BUDGET} B")
+                      + ". It goes into the game server once WolfRAT finds it on this PC; "
+                      "change it on the Lag compensation page.")
         else:
             self._wish_on = bool(saved.get("on", True))
             self._reapply = bool(saved.get("reapply", True))
@@ -365,6 +397,8 @@ class LagCompPanel(QWidget):
         self._show_history()
         self._show_event_log()
         self.no_server(NO_SERVER)
+        if self._helper_problem:
+            self.state_lbl.setText(self._helper_text())
         self._stats_timer = QTimer(self)
         self._stats_timer.setInterval(1000)
         self._stats_timer.timeout.connect(self._refresh_stats)
@@ -594,6 +628,8 @@ class LagCompPanel(QWidget):
         history_group = QGroupBox("\U0001F4C5 Past sessions")
         history_box = QVBoxLayout()
         self.history_table = self._table(_HISTORY_COLUMNS, stretch=2)
+        self.history_table.horizontalHeaderItem(
+            _HISTORY_COLUMNS.index("Min")).setToolTip(HISTORY_MIN_TIP)
         history_box.addWidget(self.history_table)
         history_group.setLayout(history_box)
         right.addWidget(history_group)
@@ -649,12 +685,25 @@ class LagCompPanel(QWidget):
             self.max_spin.setValue(self._settings.max_ms)
             self.knife_combo.setCurrentIndex(
                 max(0, self.knife_combo.findData(self._settings.knife_mode)))
-            b_idx = self.budget_combo.findData(self._settings.send_budget)
-            self.budget_combo.setCurrentIndex(
-                0 if b_idx < 0 and self._settings.send_budget > 0 else max(0, b_idx))
+            self._show_budget(self._settings.send_budget)
             self.reapply_cb.setChecked(self._reapply)
         finally:
             self._updating = False
+
+    def _show_budget(self, value: int) -> None:
+        """Select the send budget in the list; a value that is neither item gets
+        its own "Custom" item (it used to show as High and became 1,150 at the
+        next change of anything; review 2026-12-15, Server 53)."""
+        standard = len(BUDGET_ITEMS)
+        while self.budget_combo.count() > standard:
+            self.budget_combo.removeItem(standard)
+        idx = self.budget_combo.findData(value)
+        if idx < 0:
+            text = BUDGET_CUSTOM.format(value=value)
+            self.budget_combo.addItem(text, value)
+            self.budget_combo.setItemData(standard, text, Qt.ItemDataRole.ToolTipRole)
+            idx = standard
+        self.budget_combo.setCurrentIndex(idx)
 
     def _set_available(self, available: bool):
         self.on_cb.setEnabled(available)
@@ -863,19 +912,40 @@ class LagCompPanel(QWidget):
         self._show_state(state)
         if self._failed_text and not state.on:
             self.state_lbl.setText(self._failed_text)
+        elif self._helper_name is None and not _running(state):
+            self.state_lbl.setText(self._helper_text())
         self._show_reset_button(bool(state.shared))
-        if writable and self._wish_on:
+        if writable and self._wish_on and not self._elsewhere:
             # Tell other WolfRATs this one is running it (version 4 helpers).
+            # Never over another WolfRAT that runs it: two stamps in turn were
+            # two owners (Server 10).
             lc.stamp_owner(memory, state)
         self._tune_tick(state, memory if writable else None)
         self._record_background(state)
 
+    def _helper_text(self) -> str:
+        return ("⚪ Off - " + (self._helper_problem or lc.HELPER_NOT_AVAILABLE + ".")
+                + " Lag compensation stays off until it is.")
+
     def _run_elsewhere(self, state: lc.State) -> bool:
-        """Another WolfRAT that is open now runs the helper that is on."""
-        return state.kind == lc.OLD and lc.managed_elsewhere(state, own_dir=self._data_dir)
+        """Another WolfRAT that is open now runs the helper that is on: another
+        version's (OLD), or this version's own helper by its owner stamp
+        (review 2026-12-15, Server 10: two WolfRATs of the same version both
+        ran it and overwrote each other's per-player values)."""
+        return (state.kind in (lc.OLD, lc.ON)
+                and lc.managed_elsewhere(state, own_dir=self._data_dir))
+
+    def _owner_words(self, st: lc.State) -> str:
+        """' (process N)' for the WolfRAT that runs it, when its block says."""
+        return f" (process {st.owner_pid})" if st.has_v4 and st.owner_pid else ""
 
     def _write(self, pid: int, memory, state: lc.State) -> lc.State:
         self._dirty = False
+        if self._helper_name is None:
+            # Not available at start (Server 1): try the helper file again.
+            self._helper_name = lc.loaded_name(self._data_dir)
+            if self._helper_name is not None:
+                self._helper_problem = ""
         try:
             if self._wish_on:
                 was_on = state.on
@@ -895,40 +965,60 @@ class LagCompPanel(QWidget):
                 self._events.note(f"Lag compensation OFF (pid {pid}).", kind="off", pid=pid)
                 self._show_event_log()
         except lc.LagCompError as exc:
-            # Never untick on a failure: the admin asked for it on, so it stays
-            # ticked (and saved) and WolfRAT keeps trying.  Unticking here once
-            # left a server without lag compensation for four days.
-            now = time.monotonic()
-            if not self._fail_since:
-                self._fail_since = now
-            delay = (FAST_RETRY_SECONDS if now - self._fail_since < FAST_RETRY_FOR
-                     else RETRY_SECONDS)
-            if str(exc) != self._last_error:
-                self._last_error = str(exc)
-                self._log("Lag compensation: " + str(exc)
-                          + (" Still ticked - WolfRAT tries again every "
-                             f"{FAST_RETRY_SECONDS} s for a minute, then every "
-                             f"{RETRY_SECONDS} s." if self._wish_on else ""))
-            if self._wish_on:
-                self._retry_at = now + delay
-                self._failed_text = ("⚠ NOT running: " + str(exc) + " The box stays "
-                                     f"ticked; WolfRAT tries again every {delay} s.")
-                if self._poll_now and delay < RETRY_SECONDS:
-                    self._retry_timer.start(delay * 1000 + 50)
-            else:
-                self._failed_text = "⚠ " + str(exc)
-                # Not a retry of the click; only paces the repair of a half-done switch.
-                self._retry_at = time.monotonic() + RETRY_SECONDS
-            return state
+            return self._write_failed(str(exc), state)
+        except Exception as exc:
+            # Anything else (PermissionError writing the helper file, a path
+            # Windows cannot take, ...) is a failed switch like any other:
+            # shown, logged once, retried.  It used to escape, leave the box
+            # ticked, the page saying "Off" and no retry (review 2026-12-15,
+            # Server 9).
+            return self._write_failed(
+                f"Switching it {'on' if self._wish_on else 'off'} failed "
+                f"({exc.__class__.__name__}: {exc}).", state)
         self._retry_at = 0.0
         self._fail_since = 0.0
         self._last_error = ""
         self._failed_text = ""
+        took_over = self._takeover and self._wish_on
         self._takeover = False
         try:
-            return lc.server_state(pid, self._helper_name)
-        except lc.LagCompError:
+            after = lc.server_state(pid, self._helper_name)
+        except Exception:
             return state
+        if took_over:
+            # The admin ticked it to run it from here: say so in the block at
+            # once, so a WolfRAT of the same version that ran it until now
+            # sees this one as the owner and lets go (Server 10).
+            lc.stamp_owner(memory, after)
+        return after
+
+    def _write_failed(self, text: str, state: lc.State) -> lc.State:
+        """A switch that did not work.  Never untick on a failure: the admin
+        asked for it on, so it stays ticked (and saved) and WolfRAT keeps
+        trying.  Unticking here once left a server without lag compensation
+        for four days."""
+        now = time.monotonic()
+        if not self._fail_since:
+            self._fail_since = now
+        delay = (FAST_RETRY_SECONDS if now - self._fail_since < FAST_RETRY_FOR
+                 else RETRY_SECONDS)
+        if text != self._last_error:
+            self._last_error = text
+            self._log("Lag compensation: " + text
+                      + (" Still ticked - WolfRAT tries again every "
+                         f"{FAST_RETRY_SECONDS} s for a minute, then every "
+                         f"{RETRY_SECONDS} s." if self._wish_on else ""))
+        if self._wish_on:
+            self._retry_at = now + delay
+            self._failed_text = ("⚠ NOT running: " + text + " The box stays "
+                                 f"ticked; WolfRAT tries again every {delay} s.")
+            if self._poll_now and delay < RETRY_SECONDS:
+                self._retry_timer.start(delay * 1000 + 50)
+        else:
+            self._failed_text = "⚠ " + text
+            # Not a retry of the click; only paces the repair of a half-done switch.
+            self._retry_at = time.monotonic() + RETRY_SECONDS
+        return state
 
     def _show_state(self, st: lc.State):
         if st.kind == lc.FOREIGN:
@@ -938,6 +1028,12 @@ class LagCompPanel(QWidget):
         elif st.kind == lc.PARTIAL:
             text = ("⚠ Half switched: a change to the game's hit code did not finish. "
                     "WolfRAT is putting it right.")
+        elif st.on and self._elsewhere:
+            # This version's own helper, run by another WolfRAT (Server 10).
+            text = ("\U0001F7E1 On, run by another WolfRAT that is open now"
+                    + self._owner_words(st) + ", so this one leaves it alone. "
+                    + ("Untick the box to switch it off, then tick it to run it from here."
+                       if self._wish_on else "Tick the box to run it from here."))
         elif st.on:
             mode = "WATCH ONLY - counting, no hits changed" if st.observe else "ON"
             text = ("\U0001F7E2 " + mode + " (" + lc.describe_setting(
@@ -947,8 +1043,8 @@ class LagCompPanel(QWidget):
         elif st.kind == lc.OLD:
             # Another WolfRAT version's helper has the game's calls (older or newer).
             if self._elsewhere:
-                text = ("\U0001F7E1 On, run by another WolfRAT that is open now, so this one "
-                        "leaves it alone. "
+                text = ("\U0001F7E1 On, run by another WolfRAT that is open now"
+                        + self._owner_words(st) + ", so this one leaves it alone. "
                         + ("Untick the box to switch it off, then tick it to run it from here."
                            if self._wish_on else "Tick the box to run it from here."))
             elif self._wish_on:
@@ -1053,7 +1149,10 @@ class LagCompPanel(QWidget):
         """Feed one read of the helper's tune rows to the tuner, log its moves,
         and with a write handle (``memory``) bring the server's per-player values
         to what it wants.  Only this WolfRAT's own helper, version 6, while on."""
-        if st is None or not st.on or st.stats is None or not st.stats.has_v6:
+        if (st is None or not st.on or st.stats is None or not st.stats.has_v6
+                or self._elsewhere):
+            # (Another WolfRAT runs this helper: its tuner learns and writes,
+            # this one does neither; Server 10.)
             self._tune_pending = False
             return
         s = st.stats
@@ -1177,7 +1276,7 @@ class LagCompPanel(QWidget):
         the top limit, who is locked.  (The retired server-wide auto-tune has no
         line here any more; while an older WolfRAT's helper still applies its
         value, the state line above says which Extra is in use.)"""
-        if st.on or st.kind == lc.STOCK:
+        if (st.on and not self._elsewhere) or st.kind == lc.STOCK:
             lines = self._tuner.status_lines(lc.server_extra(st), self._settings.tune_mode,
                                              has_v6=s.has_v6, on_now=[p.name for p in s.players])
             parts = [html.escape(line) for line in lines]
@@ -1190,7 +1289,7 @@ class LagCompPanel(QWidget):
         tune = {r.slot: r for r in s.player_tune} if s.has_v6 else {}
         mode = self._settings.tune_mode
         g = lc.server_extra(st) if st is not None else self._settings.extra_ms
-        mine = st is None or st.on          # this WolfRAT's helper, running
+        mine = st is None or (st.on and not self._elsewhere)   # this WolfRAT runs it
         self.players_table.setRowCount(len(rows))
         for r, p in enumerate(rows):
             rewind = f"{p.rewind_ms} ms" if p.rewind_ms else "none"
@@ -1281,15 +1380,24 @@ class LagCompPanel(QWidget):
         else:
             self.whatif_best_lbl.setText(
                 f"Most hits overall: not enough yet ({bullets:,} of "
-                f"{lc.WHATIF_MIN_BULLETS} bullets)")
+                f"{lc.WHATIF_MIN_BULLETS} close checks)")
 
     def _show_history(self):
-        rows = list(reversed(self._history.rows))
+        # A row value of the wrong kind (a hand-edited file: "hits": null) is
+        # shown as 0 / blank instead of stopping WolfRAT opening (review
+        # 2026-12-15, Server 3; the file itself is read by safe_store).
+        def num(value) -> int:
+            return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+        def words(value) -> str:
+            return value if isinstance(value, str) else ("" if value is None else str(value))
+
+        rows = [h for h in reversed(self._history.rows) if isinstance(h, dict)]
         self.history_table.setRowCount(len(rows))
         for r, h in enumerate(rows):
-            cells = [h.get("started", ""), str(h.get("minutes", "")), h.get("setting", ""),
-                     f"{h.get('hits', 0):,}", f"{h.get('plain_hits', 0):,}",
-                     _gain_text(h.get("hits", 0), h.get("plain_hits", 0))]
+            hits, plain = num(h.get("hits")), num(h.get("plain_hits"))
+            cells = [words(h.get("started")), words(h.get("minutes")), words(h.get("setting")),
+                     f"{hits:,}", f"{plain:,}", _gain_text(hits, plain)]
             for c, text in enumerate(cells):
                 self.history_table.setItem(r, c, QTableWidgetItem(text))
 
