@@ -5177,6 +5177,28 @@ class ChatBotTab(QWidget):
         set_extended_chat(on)
         self._save_chat_config()
 
+    def note_server_long_chat(self, state):
+        """What the Patches page read from the server's exe: 'colour', 'plain',
+        'off', or None when it cannot tell (server_patches.long_chat)."""
+        self._detected_long_chat = state
+        self._show_long_chat_warning()
+
+    def _show_long_chat_warning(self):
+        label = getattr(self, "long_chat_warn", None)
+        if label is None:
+            return
+        state, ticked = self._detected_long_chat, self.long_chat_cb.isChecked()
+        text = ""
+        if ticked and state == "off":
+            text = (f"The Server tab's Patches page says this server does NOT have the long chat "
+                    f"patch: lines are cut at {STOCK_CHAT_LEN} characters and colours are lost. "
+                    "Untick this box.")
+        elif not ticked and state in ("colour", "plain"):
+            text = (f"The Server tab's Patches page says this server HAS the long chat patch: "
+                    f"tick this box to use up to {EXTENDED_CHAT_LEN} characters.")
+        label.setText(text)
+        label.setVisible(bool(text))
+
     def _show_chat_limit(self, limit):
         self.chat_input.setMaxLength(limit)
         self.chat_input.setPlaceholderText(f"Type a message (max {limit} chars)...")
@@ -5224,6 +5246,15 @@ class ChatBotTab(QWidget):
         long_layout.addWidget(long_link)
         long_layout.addStretch()
         chat_layout.addLayout(long_layout)
+        # What the Patches page read from the server's exe (review 01-server
+        # 19): a warning when the tick says otherwise.
+        self._detected_long_chat = None
+        self.long_chat_warn = QLabel("")
+        self.long_chat_warn.setWordWrap(True)
+        self.long_chat_warn.setStyleSheet("color: #ff9040; font-size: 9pt;")
+        self.long_chat_warn.setVisible(False)
+        chat_layout.addWidget(self.long_chat_warn)
+        self.long_chat_cb.toggled.connect(lambda _on: self._show_long_chat_warning())
         self._show_chat_limit(chat_limit())
         on_chat_limit_changed(self._show_chat_limit)
 
@@ -12283,6 +12314,11 @@ class MainWindow(QMainWindow):
                                                        reason=self.weather_tab.server_problem)
         self.weather_tab.link_changed.connect(self.server_patches_panel.refresh)
         self.server_tab.add_patches_panel(self.server_patches_panel)
+        # The Chat Bot tab's long chat tick against what the exe really has (01-server 19).
+        if hasattr(self.chatbot_tab, "note_server_long_chat"):
+            self.server_patches_panel.on_long_chat = self.chatbot_tab.note_server_long_chat
+            if hasattr(self.server_patches_panel, "_tell_long_chat"):
+                self.server_patches_panel._tell_long_chat()
         self.live_patches_panel = LivePatchesPanel(
             self.runtime.path("wolfrat_live_patches.json"),
             log=self.server_tab.log,

@@ -50,6 +50,23 @@ def test_delete_selected_leaves_no_copy_of_the_password(qapp, tmp_path):
     assert "hunter2" not in text
 
 
+def test_the_chat_tab_warns_when_its_long_chat_tick_disagrees_with_the_exe(qapp, tmp_path):
+    from wolfrat.app import ChatBotTab
+    from wolfrat.runtime import DesktopRuntime
+    from tests.test_bugfix_inventory_2026_09_21 import FakeServer as InvServer
+    tab = ChatBotTab(InvServer(), DesktopRuntime.isolated(str(tmp_path)))
+    keep.append(tab)
+    tab.long_chat_cb.setChecked(True)
+    tab.note_server_long_chat("off")
+    assert "does NOT have" in tab.long_chat_warn.text()
+    tab.long_chat_cb.setChecked(False)
+    assert tab.long_chat_warn.text() == ""
+    tab.note_server_long_chat("colour")
+    assert "HAS the long chat patch" in tab.long_chat_warn.text()
+    tab.note_server_long_chat(None)
+    assert tab.long_chat_warn.text() == ""
+
+
 def test_a_client_patcher_file_with_a_wrong_kind_exe_opens(qapp, tmp_path):
     """01-server 3 (client part): {"exe": 7} raised TypeError and stopped
     WolfRAT opening; core-files' safe_store.pick now gives the default."""
