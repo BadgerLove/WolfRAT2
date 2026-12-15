@@ -213,6 +213,7 @@ class LivePatchesPanel(QWidget):
                                   pid=pid if isinstance(pid, int) else None)
         self._waiting = result.waiting
         recognised = result.state.kind != lp.UNKNOWN
+        unreadable = result.state.kind == lp.UNREADABLE
         self._set_available(recognised)
         self.server_lbl.setText(f"🟢 Game server on this PC (process {pid})."
                                 + ("" if writable else " WolfRAT can read it; it asks for write "
@@ -223,11 +224,26 @@ class LivePatchesPanel(QWidget):
                 self._wishes[self._key] = self._wish.on
             self._save()
             self._show_wish()
+        if not recognised:
+            # Someone else's code at that spot: WolfRAT's parachute is not in,
+            # so the box shows unticked (greyed) - shown only, the tick stays
+            # saved for when the spot is WolfRAT's again (review 2026-12-15,
+            # Server 48).
+            self._updating = True
+            try:
+                self.chute_cb.setChecked(False)
+            finally:
+                self._updating = False
+        elif self.chute_cb.isChecked() != self._wish.on:
+            self._show_wish()
         if result.note:
             self._log(result.note)
-        mark = "🟢 " if result.state.on else ("⚪ " if recognised else "⚠️ ")
+        mark = "🟢 " if result.state.on else (
+            "⚪ " if recognised and not unreadable else "⚠️ ")
         text = mark + lp.describe_chute(result.state)
-        if result.waiting:
+        if result.waiting and unreadable:
+            text += "  (your change waits for the next good read)"
+        elif result.waiting:
             text += "  (waiting for write access to the server...)"
             if not self._waiting_logged:
                 self._waiting_logged = True
