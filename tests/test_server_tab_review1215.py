@@ -38,10 +38,7 @@ def test_delete_selected_leaves_no_copy_of_the_password(qapp, tmp_path):
         "creds": [{"host": "10.0.0.5", "port": 4010, "user": "admin", "password": "hunter2"}],
         "last_server": {"host": "10.0.0.5", "port": 4010, "user": "admin", "password": "hunter2"},
     }), encoding="utf-8")
-    try:
-        tab = ServerTab(FakeServer(), LogSignals(), DesktopRuntime.isolated(str(tmp_path)))
-    except TypeError:
-        pytest.skip("ServerTab signature differs")
+    tab = ServerTab(FakeServer(), LogSignals(), DesktopRuntime.isolated(str(tmp_path)))
     keep.append(tab)
     safe_store.mark_shown()
     tab.server_list.clear()
@@ -51,3 +48,13 @@ def test_delete_selected_leaves_no_copy_of_the_password(qapp, tmp_path):
     tab._delete_server()
     text = (tmp_path / "wolfrat_servers.json").read_text(encoding="utf-8")
     assert "hunter2" not in text
+
+
+def test_a_client_patcher_file_with_a_wrong_kind_exe_opens(qapp, tmp_path):
+    """01-server 3 (client part): {"exe": 7} raised TypeError and stopped
+    WolfRAT opening; core-files' safe_store.pick now gives the default."""
+    from wolfrat.client_patcher_panel import ClientPatcherPanel
+    path = tmp_path / "wolfrat_client_patcher.json"
+    path.write_text('{"exe": 7}', encoding="utf-8")
+    panel = ClientPatcherPanel(str(path))
+    keep.append(panel)
