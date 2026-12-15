@@ -2021,8 +2021,8 @@ class ServerManager:
         # without a word).  The line rides beside the result: a refused chat line never
         # makes moves that were made look failed.
         to_team = "Rebels" if larger is team_one else "Joint Ops"
-        line = (f"Teams balanced by the admin: "
-                f"{', '.join(player.name for player in moves)} to {to_team}")
+        line = (f"Teams balanced: {', '.join(player.name for player in moves)} "
+                f"moved to {to_team}")
 
         def say_moved(done: Future) -> None:
             try:
