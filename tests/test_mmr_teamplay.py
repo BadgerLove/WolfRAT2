@@ -126,15 +126,57 @@ def test_the_number_is_the_duel_part_plus_the_team_part():
 def test_a_map_left_out_does_not_count_for_the_rating():
     db = records()
     a_round(db, 1)
-    a_round(db, 2, "DM-RedneckChristmas.npj", DM)
+    a_round(db, 2, "AS-KnifeOnly.npj")
     duels(db, 1, "a", "b", 5)
     duels(db, 2, "b", "a", 50)
-    db.execute("INSERT INTO kills (round_id, t, how, killer_lower, victim_lower) VALUES (NULL, 1.0, 'kill', 'a', 'b')")
 
-    assert mr.load_duels(db) == {("a", "b"): 6, ("b", "a"): 50}
-    assert mr.load_duels(db, ["dm-redneckchristmas.npj"]) == {("a", "b"): 6}      # the kill between rounds is kept
-    assert mr.load_duels(db, ["DM-REDNECKCHRISTMAS.NPJ", " "]) == {("a", "b"): 6}
+    assert mr.load_duels(db) == {("a", "b"): 5, ("b", "a"): 50}
+    assert mr.load_duels(db, ["as-knifeonly.npj"]) == {("a", "b"): 5}
+    assert mr.load_duels(db, ["AS-KNIFEONLY.NPJ", " "]) == {("a", "b"): 5}
+    assert mr.load_duels(db, ["as-knifeonly"]) == {("a", "b"): 5}            # the name without its ending
     assert mr.maps_clause([]) == ("", [])
+
+
+def test_the_mmr_leaves_out_deathmatch_coop_redneck_and_kills_between_rounds_and_counts_the_rest():
+    """Dale 2026-12-15: the local MMR leaves out ONLY deathmatch, co-op, Redneck Christmas, AI
+    kills and kills outside a round (game_modes, the same as the hub); every other mode counts."""
+    db = records()
+    counted = {1: ("TDM-A.bms", 0x10000), 2: ("KOTH-A.bms", 0x1), 3: ("SD-A.bms", 0x90002), 4: ("FM-A.bms", 0x8),
+               5: ("AS-A.npj", AAS), 6: ("X-A.bms", 0x77777)}
+    out = {11: ("DM-Nuke.bms", DM), 12: ("CO-Op.npj", 0x10020), 13: ("CO-Op2.npj", 0x30020),
+           14: ("TDM-Redneck_Christmas.bms", 0x10000), 15: ("DM-RedneckChristmas.npj", DM)}
+    for rid, (mission, game) in list(counted.items()) + list(out.items()):
+        a_round(db, rid, mission, game)
+        duels(db, rid, "a", "b", 1)
+    db.execute("INSERT INTO kills (round_id, t, how, killer_lower, victim_lower) VALUES (NULL, 1.0, 'kill', 'a', 'b')")
+    db.execute("INSERT INTO kills (round_id, t, how, killer_lower, victim_lower) VALUES (1, 1.0, 'ai', 'ai', 'b')")
+
+    assert mr.load_duels(db) == {("a", "b"): len(counted)}
+
+
+def test_a_map_name_with_an_accented_capital_can_be_left_out():
+    db = records()
+    a_round(db, 1, "DM-ÉCOLE.npj", 0x10000)
+    a_round(db, 2)
+    duels(db, 1, "a", "b", 7)
+    duels(db, 2, "a", "b", 1)
+
+    assert mr.load_duels(db, ["dm-école.npj"]) == {("a", "b"): 1}
+
+
+def test_team_play_counts_king_of_the_hill_with_two_sides_and_never_coop_or_redneck():
+    db = records()
+    a_round(db, 1, "KOTH-A.bms", 0x1)                                   # two-team battle (Dale)
+    span(db, 1, "Medic", 3600, revives=10)
+    span(db, 1, "Rifle", 3600, revives=0, team=2)
+    a_round(db, 2, "KOTH-B.bms", 0x1)                                   # everybody on team 1: no teams
+    span(db, 2, "Medic", 3600, revives=99)
+    a_round(db, 3, "CO-Op.npj", 0x30020)                                # co-op: out of the MMR
+    span(db, 3, "Medic", 3600, revives=99)
+    a_round(db, 4, "AS-RedneckChristmas.npj")                           # Redneck: out of the MMR
+    span(db, 4, "Medic", 3600, revives=99)
+
+    assert tp.load(db) == {"medic": [3600.0, 10, 0], "rifle": [3600.0, 0, 0]}
 
 
 # ---- the collector ---------------------------------------------------------------------------------
@@ -143,7 +185,7 @@ def collector_for(tmp_path):
     from tests.test_mmr_collector import FakePlayers, FakeServer
     db = records(tmp_path)
     a_round(db, 1)
-    a_round(db, 2, "DM-RedneckChristmas.npj", DM)
+    a_round(db, 2, "AS-KnifeOnly.npj")
     span(db, 1, "Medic", 36000, revives=150, captures=30)
     span(db, 1, "Rifle", 36000, revives=10, captures=30, team=2)
     duels(db, 1, "Medic", "Rifle", 100)
@@ -163,7 +205,7 @@ def test_the_collector_counts_team_play_and_the_owner_can_turn_it_off(tmp_path):
 
     assert ratings.team("Medic") > 20 and ratings.team("Rifle") < -20
     assert collector.team_stats["medic"] == [36000.0, 150, 30]
-    assert collector.map_kills == {"AS-Test.npj": 200, "DM-RedneckChristmas.npj": 300}
+    assert collector.map_kills == {"AS-Test.npj": 200, "AS-KnifeOnly.npj": 300}
 
     collector.configure(team_play=False)
     collector.step(5000.0, state)
@@ -178,13 +220,13 @@ def test_the_collector_leaves_a_map_out_when_told(tmp_path):
     assert collector.ratings.combat("Rifle") > collector.ratings.combat("Medic") + 100
     assert collector.ratings.duels("medic") == 500
 
-    collector.configure(maps_out=["DM-RedneckChristmas.npj"])
+    collector.configure(maps_out=["AS-KnifeOnly.npj"])
     collector.step(5000.0, state)
 
-    assert collector.maps_out == frozenset({"dm-redneckchristmas.npj"})
+    assert collector.maps_out == frozenset({"as-knifeonly.npj"})
     assert collector.ratings.combat("Rifle") == collector.ratings.combat("Medic") == 1000
     assert collector.ratings.duels("medic") == 200
-    assert collector.map_kills["DM-RedneckChristmas.npj"] == 300        # the records still hold them
+    assert collector.map_kills["AS-KnifeOnly.npj"] == 300               # the records still hold them
     collector.step(5001.0, state)
     collector._close()
 

@@ -442,8 +442,9 @@ def test_the_ratings_are_there_at_once_and_worked_out_again_after_each_round(tmp
 
 def test_history_already_in_the_folder_is_rated_when_wolfrat_starts(tmp_path):
     db = mmr_core.open_db(str(tmp_path / mc.DATABASE_FILE))
+    db.execute("INSERT INTO rounds (id, started, mission, game_type) VALUES (1, 0.0, 'TDM-Test.bms', 65536)")
     for killer, victim, n in (("vet", "other", 90), ("other", "vet", 30)):
-        db.executemany("INSERT INTO kills (t, how, killer_lower, victim_lower) VALUES (1.0, 'kill', ?, ?)",
+        db.executemany("INSERT INTO kills (round_id, t, how, killer_lower, victim_lower) VALUES (1, 1.0, 'kill', ?, ?)",
                        [(killer, victim)] * n)
     db.commit()
     db.close()

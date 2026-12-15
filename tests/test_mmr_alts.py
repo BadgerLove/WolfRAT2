@@ -150,7 +150,9 @@ def seen(db, name, ip, joined, left):
 
 
 def duels(db, killer, victim, n):
-    db.executemany("INSERT INTO kills (t, how, killer_lower, victim_lower) VALUES (1.0, 'kill', ?, ?)",
+    # Kills only count for the MMR inside a round of a game type that counts (game_modes): one TDM round.
+    db.execute("INSERT OR IGNORE INTO rounds (id, started, mission, game_type) VALUES (1, 0.0, 'TDM-Test.bms', 65536)")
+    db.executemany("INSERT INTO kills (round_id, t, how, killer_lower, victim_lower) VALUES (1, 1.0, 'kill', ?, ?)",
                    [(killer.lower(), victim.lower())] * n)
 
 
