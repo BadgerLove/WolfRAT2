@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import (
 )
 
 from wolfrat import live_patches as lp
+from wolfrat import safe_store
 from wolfrat.weather_wildlife_page import scroll_column
 
 BANNER = (
@@ -211,20 +212,18 @@ class LivePatchesPanel(QWidget):
         self.chute_lbl.setText(text)
 
     # ------------------------------------------------------------ settings
+    _LABEL = "Live patches settings (wolfrat_live_patches.json)"
+
     def _load(self) -> dict:
-        try:
-            if self._file.exists():
-                data = json.loads(self._file.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    return data
-        except Exception:
-            pass
-        return {}
+        # safe_store + one check per value (review-1215 17-core pattern 1):
+        # '"parachute": true' no longer stops WolfRAT opening.
+        data = safe_store.load_data(self._file, label=self._LABEL)
+        chute = safe_store.pick(data, "parachute", {}, dict, label=self._LABEL)
+        return {"parachute": {"on": safe_store.pick(chute, "on", False, bool, label=self._LABEL)},
+                "reapply": safe_store.pick(data, "reapply", False, bool, label=self._LABEL)}
 
     def _save(self):
         data = {"parachute": {"on": self._wish.on},
                 "reapply": self._reapply}
-        try:
-            self._file.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        except Exception as exc:
-            self._log(f"Live patches: could not save settings ({exc}).")
+        if not safe_store.save(self._file, data, label=self._LABEL):
+            self._log("Live patches: could not save settings (the log says why).")
