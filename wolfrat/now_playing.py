@@ -244,7 +244,9 @@ class MatchReader:
     None when the process does not look right.  Keeps what is slow to find
     (which entities are flags, bays and hills; weapon names) between reads."""
 
-    def __init__(self, clock=time.time, tick_count=None):
+    def __init__(self, clock=time.monotonic, tick_count=None):
+        # ``clock`` times the round clock's rate: monotonic, so a change to the
+        # PC's clock can't put time left out by half (review 02-now-playing 13).
         self._clock = clock
         self._tick_count = tick_count if tick_count is not None else _windows_tick_count()
         self._texts: dict = {}           # (table, section, key) -> text
@@ -442,11 +444,15 @@ class MatchReader:
             return
         for pool in pools:
             base, stride, used, _capacity = struct.unpack_from("<IIII", table, 16 * pool)
-            if not base or not 0 < stride < 0x4000 or not 0 < used or used * stride > MAX_POOL_BYTES:
+            # an entry smaller than an entity's head can't be one: reading the
+            # item at +0x20 would run off the block (review 02-now-playing 3)
+            if not base or not ENTITY_HEAD <= stride < 0x4000 or not 0 < used or used * stride > MAX_POOL_BYTES:
                 continue
             try:
                 block = mem.read(base, used * stride)
             except Exception:
+                continue
+            if len(block) < used * stride:
                 continue
             for index in range(used):
                 item = struct.unpack_from("<I", block, index * stride + ENTITY_ITEM_OFFSET)[0]
@@ -973,6 +979,28 @@ TONE_GOOD, TONE_BAD = "up", "hot"
 ENEMY_MARKS = (50, 25, 10, 5, 3, 1, 0)       # co-op: said as the bots left fall to each of these
 
 
+ROUND_CLOCK_JUMP_S = 60.0   # the round clock going UP by more than this = the round began again
+
+
+def new_round(before: Optional[Snapshot], now: Snapshot) -> bool:
+    """True when ``now`` is not the same round as ``before``: another map or
+    game type, or the same map loaded again (the second half of an x2 map, a
+    restart), seen as the round clock jumping back up or the co-op mission
+    time starting again (review 02-now-playing 6)."""
+    if before is None:
+        return True
+    if before.mission != now.mission or before.game_type != now.game_type:
+        return True
+    if before.seconds_left is not None and now.seconds_left is not None:
+        jump = max(ROUND_CLOCK_JUMP_S, 0.05 * before.seconds_left)
+        if now.seconds_left > before.seconds_left + jump:
+            return True
+    if before.running_s is not None and now.running_s is not None:
+        if now.running_s + ROUND_CLOCK_JUMP_S < before.running_s:
+            return True
+    return False
+
+
 def _tone(team) -> str:
     return {1: TONE_JO, 2: TONE_REB}.get(team, TONE_PLAIN)
 
@@ -990,10 +1018,12 @@ class Feed:
 
     def update(self, snapshot: Snapshot) -> list:
         before, self._last = self._last, snapshot
-        if before is None or before.mission != snapshot.mission or before.game_type != snapshot.game_type:
+        if before is None or new_round(before, snapshot):
             # an attack already going on is not news
             self._attacked = {zone.number for zone in snapshot.zones if zone.enemies > 0}
             if before is not None and snapshot.mission:
+                if before.mission == snapshot.mission and before.game_type == snapshot.game_type:
+                    return [(f"Map started again: {snapshot.mission}", TONE_PLAIN)]
                 return [(f"New map: {snapshot.mission}", TONE_PLAIN)]
             return []
         return (self._zones(before, snapshot) + self._hill(before, snapshot)

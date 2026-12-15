@@ -12480,8 +12480,22 @@ class MainWindow(QMainWindow):
             return found or web_state.plain_map_name(entry.filename)
 
         left, limit = web_state.parse_gametime((sm.game_settings or {}).get("gametime"))
+        connected = bool(sm.is_connected)
+        server_tab = getattr(self, "server_tab", None)
+        reconnecting = (not connected and server_tab is not None
+                        and (getattr(server_tab, "_reconnect_attempts", 0) or 0) > 0)
+
+        def title_of(filename):
+            try:
+                found = self.missions_tab._find_display_name(filename)
+            except Exception:
+                found = None
+            return found or web_state.plain_map_name(filename)
+
         return {
-            "connected": bool(sm.is_connected),
+            "connected": connected,
+            "reconnecting": reconnecting,
+            "title_of": title_of,
             "map_title": title(current),
             "map_file": current.filename if current is not None else None,
             "next_title": title(upcoming),
