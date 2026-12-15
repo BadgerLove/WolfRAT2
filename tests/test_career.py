@@ -50,6 +50,13 @@ def second(keeper, server, clock, reader=None):
     keeper.tick(server, reader=reader)
 
 
+def later(keeper, server, clock, seconds=60.0):
+    """A look after real play time: several deaths since the last look are possible
+    (one second can hold one death at most, career.max_deaths)."""
+    clock.now += seconds - 1.0
+    second(keeper, server, clock)
+
+
 # ---- adding up ---------------------------------------------------------------------------
 
 def test_xp_is_the_boards_number_for_a_player_who_stays_all_round(server, keeper, clock, store):
@@ -86,7 +93,7 @@ def test_a_team_change_keeps_what_was_earned(server, keeper, clock, store):
     server.join(1, "Switcher")
     second(keeper, server, clock)
     server.play(1, kills=10, deaths=2, points=80)
-    second(keeper, server, clock)
+    later(keeper, server, clock)
     server.change_team(1, 2)                     # the server zeroes the record
     second(keeper, server, clock)
     server.play(1, kills=3, deaths=1, points=20)
@@ -99,7 +106,7 @@ def test_a_new_round_carries_on_from_the_total(server, keeper, clock, store):
     server.join(1, "Regular")
     second(keeper, server, clock)
     server.play(1, kills=20, deaths=5, points=150)
-    second(keeper, server, clock)
+    later(keeper, server, clock)
     server.round_over()
     second(keeper, server, clock)                # the board is up: nothing changes
     assert store.find("Regular").xp == 150
@@ -116,7 +123,7 @@ def test_stats_written_back_after_a_rejoin_are_not_counted_twice(server, keeper,
     server.join(1, "OscarMike")
     second(keeper, server, clock)
     server.play(1, kills=30, deaths=5, points=240)
-    second(keeper, server, clock)
+    later(keeper, server, clock)
     server.leave(1)
     second(keeper, server, clock)
     server.join(2, "OscarMike")
@@ -149,13 +156,55 @@ def test_xp_the_server_takes_away_comes_off_but_never_below_zero(server, keeper,
     assert store.find("Clumsy").xp == 0
 
 
-def test_best_streak_ends_at_a_death(server, keeper, clock, store):
+class _Event:
+    def __init__(self, kind, name="", other=""):
+        self.kind, self.name, self.other = kind, name, other
+
+
+def test_best_streak_is_the_longest_run_of_kills_in_the_kill_feed(tracker, store):
+    """Dale 2026-12-15: the longest run of kills without dying in a round, from the kill
+    feed in the order things happened (as the hub since e4df5ee), never the counters."""
+    k = lambda name: _Event("kill", name, "x")
+    d = lambda name: _Event("death", name)
+    tracker.feed([k("Streaker"), k("Streaker"), k("Streaker"), d("Streaker"), k("Streaker")])
+    assert store.find("Streaker").best_streak == 3
+    tracker.feed([k("Streaker"), k("Streaker"), k("Streaker")])   # 1 + 3 = a run of 4
+    assert store.find("Streaker").best_streak == 4
+    tracker.feed([_Event("reset"), k("Streaker")])                # a new round starts at 0
+    assert store.find("Streaker").best_streak == 4
+
+
+def test_counters_alone_never_make_a_streak(server, keeper, clock, store):
+    """A look with a kill AND a death can't say which came first (career.py used to
+    add kills across lives: AngelExalted 58 against 10 in his best round)."""
     server.join(1, "Streaker")
     second(keeper, server, clock)
     for kills, deaths in ((3, 0), (7, 0), (7, 1), (9, 1)):
         server.play(1, kills=kills, deaths=deaths)
         second(keeper, server, clock)
-    assert store.find("Streaker").best_streak == 7
+    assert store.find("Streaker").best_streak == 0
+
+
+def test_a_death_loop_jump_is_never_added(server, store, clock):
+    """04-players fault 1: on 12-13 the spawn death loop added Brak +636 and
+    FMJ-BadgerLove +413 false deaths.  A jump the real time can't hold adds none."""
+    logged = []
+    tracker = CareerTracker(store, clock=clock, log=logged.append)
+    keeper = StatsKeeper(clock=clock)
+    keeper.watch = tracker.observe
+    server.join(1, "Brak")
+    second(keeper, server, clock)
+    server.play(1, kills=2, deaths=1)                 # a real death
+    second(keeper, server, clock)
+    for looks, deaths in enumerate(range(47, 47 * 9, 46)):   # the loop: 46 a second
+        server.play(1, kills=2, deaths=deaths)
+        second(keeper, server, clock)
+    server.play(1, kills=3, deaths=deaths + 1)        # back to normal: one death in a minute
+    later(keeper, server, clock)
+    found = store.find("Brak")
+    assert (found.kills, found.deaths) == (3, 2)
+    assert len(logged) == 1 and "Brak" in logged[0] and "not added" in logged[0]
+    assert career.max_deaths(1.0) == 1 and career.max_deaths(60.0) == 31
 
 
 def test_time_played_counts_only_in_the_match_and_not_across_a_gap(server, keeper, clock, store):

@@ -12214,6 +12214,7 @@ class MainWindow(QMainWindow):
         self.players_tab.stats_layout.addWidget(self.global_stats_panel)
         self.players_tab.stats_layout.addStretch(1)
         self.keep_stats_panel.set_watcher(self.career_panel.observe)
+        self.career_panel.memory_source = lambda: getattr(self.keep_stats_panel, "_reader", None)
         self.mods_tab.career_panel = self.career_panel
 
         # Wire up cross-tab references
