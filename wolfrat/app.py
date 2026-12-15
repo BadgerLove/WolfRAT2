@@ -7561,6 +7561,14 @@ class ModsTab(QWidget):
             return {'ok': False, 'command': cmd, 'error': ' '.join(refusals)}
         return {'ok': True, 'command': cmd}
 
+    def _clear_mod_log(self):
+        """Clear Log asks first; the dated file keeps every line either way (11-mods 3.9)."""
+        if table_selection.confirm(
+                self, "Clear Mod activity",
+                "Clear the Mod activity list on screen? Every line stays in the dated "
+                "file in WolfRAT's logs folder."):
+            QListWidget.clear(self.mod_log)
+
     def _submit_mod_action(
         self,
         operation,
@@ -7572,9 +7580,11 @@ class ModsTab(QWidget):
         on_failure=None,
         policy=CompletionPolicy.VERIFIED,
         event=None,
+        failure_message=None,
     ):
         """``event`` = (kind, name, who) for a kick / ban / warn: told to
-        ``on_admin_event`` once the server took it."""
+        ``on_admin_event`` once the server took it.  ``failure_message``: the Mod
+        activity line when the server refused it (with the moderator's name, 11-mods 3.9)."""
         def accepted(result):
             if log_message:
                 self.mod_log.addItem(log_message)
@@ -7591,12 +7601,19 @@ class ModsTab(QWidget):
                 except Exception as error:      # never break the action for the alerts
                     wire_log(f"[MODS] alert for {context} failed: {error}")
 
+        failed = on_failure
+        if failure_message:
+            def failed(message, _then=on_failure):
+                self.mod_log.addItem(f"{failure_message}: {message}")
+                if _then is not None:
+                    _then(message)
+
         return submit_admin(
             self,
             operation,
             accepted,
             context,
-            on_failure,
+            failed,
             policy=policy,
         )
 
@@ -7800,7 +7817,8 @@ class ModsTab(QWidget):
 
         log_page = QWidget()
         log_layout = QVBoxLayout(log_page)
-        self.mod_log = QListWidget()
+        from wolfrat.mod_activity import ModActivityLog
+        self.mod_log = ModActivityLog()      # also kept in logs\wolfrat_mod_activity_<date>.log (11-mods 3.9)
         self.mod_log.setStyleSheet("""
             QListWidget {
                 background-color: #0a0a00;
@@ -7812,7 +7830,7 @@ class ModsTab(QWidget):
         log_layout.addWidget(self.mod_log)
 
         clear_btn = QPushButton("Clear Log")
-        clear_btn.clicked.connect(self.mod_log.clear)
+        clear_btn.clicked.connect(self._clear_mod_log)
         log_layout.addWidget(clear_btn)
         right_tabs.addTab(log_page, "Mod activity")
 
@@ -7848,6 +7866,8 @@ class ModsTab(QWidget):
             ("!lightning", "A flash of lightning and thunder (needs the lightning add-on)", False),
             ("!weather on [rare|normal|frequent|always|custom]", "Let the weather change on its own - and how often. !weather on custom 5 20 = a front every 5-20 min", False),
             ("!weather off", "Stop the changing weather; the sky goes back to the map's own. !weather status says which it is", False),
+            ("!sky <name> [minutes]", "A sky colour or scene (Weather tab > Sky): !sky toxic 10 for ten minutes, "
+             "!sky off = the map's own sky, !sky demo = every sky 8 s each, !sky list = the names", False),
         )),
         ("Teams (mods)", (
             ("!swap <player>", "Move a player to the other team (swaps, then kills)", False),
@@ -7875,7 +7895,7 @@ class ModsTab(QWidget):
             ("!unmod <player>", "Take a moderator's rank away", False),
         )),
         ("Everyone", (
-            ("!1  !2  !3", "Vote in the end-of-map vote", False),
+            ("!1  !2  !3  !4  !5", "Vote in the end-of-map vote (as many numbers as the vote offers maps)", False),
             ("!vote <name>", "Start a vote for a map", False),
             ("!skip", "Vote to skip the current map", False),
             ("!yes", "Vote yes on the current vote", False),
@@ -8635,8 +8655,11 @@ class ModsTab(QWidget):
         # If it's a ! command but not recognized, tell them
         valid_commands = self._mod_commands()
         if cmd not in valid_commands:
+            # A fixed line: never repeat what the player typed (11-mods 3.11: the server
+            # itself said "Unknown command: !visit-cheats.example.com" to everybody).
             self._reply_privately(
-                sender, whisper.UNKNOWN, f"Unknown command: {cmd}", "Send unknown command response"
+                sender, whisper.UNKNOWN, "Unknown command. Type !mycmd to see yours.",
+                "Send unknown command response"
             )
             return
 
@@ -8687,6 +8710,65 @@ class ModsTab(QWidget):
         # Resolve to the mod's original-case name for display
         display_name = self.mods.get(sender, sender) if sender != 'web_admin' else 'Web Admin'
 
+        def pick_target(verb):
+            """(player, reason) for !warn / !kick / !ban / !swap / !kill, or None after
+            saying why not (11-mods 3.4, 3.5):
+            - the name is the longest run of first words that is a player's whole name
+              ('!kick Big Mod spam' = Big Mod, reason spam), else what the first word
+              means by mod_grant.match_name, the matcher !mod uses;
+            - two players fit: 'Which one: ...', nothing done;
+            - a part of a name needs 3 letters or more (one letter banned the mod himself);
+            - nobody acts on a moderator whose rank holds commands they don't have
+              (the rule !unmod already had); the phone is the owner: no limit."""
+            if not words:
+                self.mod_log.addItem(f"[{now}] {display_name} tried to {verb} but player not found")
+                no_player()
+                return None
+            online = [p.get('name', '') for p in (self.server.players or ())]
+            folded = {mod_grant._folded(n): n for n in online if n}
+            plain = {}
+            for n in online:
+                if n:
+                    plain.setdefault(mod_grant._plain(n), []).append(n)
+            name, used = None, 0
+            for count in range(len(words), 0, -1):
+                typed = ' '.join(words[:count])
+                hit = folded.get(mod_grant._folded(typed))
+                if hit is None and len(plain.get(mod_grant._plain(typed), ())) == 1 \
+                        and mod_grant._plain(typed):
+                    hit = plain[mod_grant._plain(typed)][0]
+                if hit is not None:
+                    name, used = hit, count
+                    break
+            if name is None:
+                match = mod_grant.match_name(words[0], online)
+                if match.choices:
+                    self.mod_log.addItem(f"[{now}] {display_name} tried to {verb} '{words[0]}' - "
+                                         f"fits {', '.join(match.choices[:6])}")
+                    refuse(mod_grant.choices_line(match.choices), f"Send {verb} choices")
+                    return None
+                if match.name is not None and len(mod_grant._plain(words[0])) < 3:
+                    refuse("Type at least 3 letters of the player's name.", f"Send {verb} usage")
+                    return None
+                name, used = match.name, 1
+            if name is None:
+                self.mod_log.addItem(f"[{now}] {display_name} tried to {verb} but player not found")
+                no_player()
+                return None
+            target = next((p for p in self.server.players if p.get('name', '') == name), None)
+            if target is None:
+                no_player()
+                return None
+            problem = mod_grant.take_problem(self.roster, None if sender == WEB_ADMIN else sender, name)
+            if problem:
+                self.mod_log.addItem(f"[{now}] {display_name} tried to {verb} {name} - {problem}")
+                refuse(one_chat_line(problem, "That player is above your rank."), f"Refuse {verb}")
+                return None
+            # The reason as typed (its own spacing kept): what follows the name's words.
+            rest = message.split(None, 1)[1] if len(message.split(None, 1)) > 1 else ''
+            pieces = rest.split(None, used)
+            return target, (pieces[used].strip() if len(pieces) > used else '')
+
         if cmd in ('!mod', '!unmod'):
             self._grant_command(cmd, words, sender, refuse)
             return
@@ -8716,19 +8798,23 @@ class ModsTab(QWidget):
             return
 
         if cmd == '!warn':
-            target = find_player(args[0]) if args else None
-            wire_log(f"[MODS] !warn: target={target.get('name') if target else None} args={args}")
+            picked = pick_target("warn")
+            if picked is None:
+                return
+            target, reason = picked
+            wire_log(f"[MODS] !warn: target={target.get('name')} words={words}")
             if target:
                 target_entry = player_entry_from_legacy(target)
-                reason = args[1] if len(args) > 1 else "You have been warned"
+                reason = reason or "You have been warned"
                 self._submit_mod_action(
                     lambda: self.server.warn_player(
                         target_entry, reason
                     ),
                     context=f"Warn {target['name']}",
                     log_message=(
-                        f"[{now}] {sender} warned {target['name']}: {reason}"
+                        f"[{now}] {display_name} warned {target['name']}: {reason}"
                     ),
+                    failure_message=f"[{now}] {display_name}'s warning to {target['name']} failed",
                     event=("warn", target['name'], display_name),
                 )
             else:
@@ -8736,10 +8822,13 @@ class ModsTab(QWidget):
                 no_player()
 
         elif cmd == '!kick':
-            target = find_player(args[0]) if args else None
+            picked = pick_target("kick")
+            if picked is None:
+                return
+            target, reason = picked
             if target:
                 target_entry = player_entry_from_legacy(target)
-                reason = args[1] if len(args) > 1 else "Kicked by mod"
+                reason = reason or "Kicked by mod"
                 self._submit_mod_action(
                     lambda: self.server.punt_player(
                         target_entry, reason
@@ -8747,8 +8836,9 @@ class ModsTab(QWidget):
                     context=f"Kick {target['name']}",
                     announcement=f"{target['name']} was kicked by a mod",
                     log_message=(
-                        f"[{now}] {sender} kicked {target['name']}: {reason}"
+                        f"[{now}] {display_name} kicked {target['name']}: {reason}"
                     ),
+                    failure_message=f"[{now}] {display_name}'s kick of {target['name']} failed",
                     event=("kick", target['name'], display_name),
                 )
             else:
@@ -8756,14 +8846,20 @@ class ModsTab(QWidget):
                 no_player()
 
         elif cmd == '!ban':
-            target = find_player(args[0]) if args else None
+            picked = pick_target("ban")
+            if picked is None:
+                return
+            target, reason = picked
             if target:
                 target_entry = player_entry_from_legacy(target)
-                reason = " ".join(args[1:]).strip() or "Banned by mod"
+                reason = reason or "Banned by mod"
                 bans_tab = getattr(self.server, '_bans_tab', None)
                 if bans_tab is not None:
                     # Name + IP onto WolfRAT's list; the punt below removes them now.
                     bans_tab.ban_now(target['name'], reason=reason, added_by=display_name, kind="both")
+                    # 11-mods 3.9: the ban stands from here, whatever the kick does: log it now.
+                    self.mod_log.addItem(
+                        f"[{now}] {display_name} banned {target['name']} (on the ban list): {reason}")
                 self._submit_mod_action(
                     lambda: self.server.punt_player(
                         target_entry, reason
@@ -8771,8 +8867,10 @@ class ModsTab(QWidget):
                     context=f"Ban {target['name']}",
                     announcement=f"{target['name']} was banned by a mod",
                     log_message=(
-                        f"[{now}] {sender} banned {target['name']}: {reason}"
+                        None if bans_tab is not None else
+                        f"[{now}] {display_name} banned {target['name']}: {reason}"
                     ),
+                    failure_message=f"[{now}] {display_name}'s kick of banned {target['name']} failed",
                     event=("ban", target['name'], display_name),
                 )
             else:
@@ -8798,7 +8896,10 @@ class ModsTab(QWidget):
                 self.mod_log.addItem(f"[{now}] {sender} unbanned {value}")
 
         elif cmd == '!swap':
-            target = find_player(args[0]) if args else None
+            picked = pick_target("swap")
+            if picked is None:
+                return
+            target = picked[0]
             if target and coop_swaps_blocked(self.server):
                 refuse(coop_guard.REFUSAL, "Send co-op swap refusal")
                 self.mod_log.addItem(f"[{now}] {sender} tried to swap {target['name']} - refused, co-op map")
@@ -8811,15 +8912,19 @@ class ModsTab(QWidget):
                     context=f"Swap {target['name']}",
                     announcement=f"{target['name']} was swapped by a mod",
                     log_message=(
-                        f"[{now}] {sender} swapped {target['name']}"
+                        f"[{now}] {display_name} swapped {target['name']}"
                     ),
+                    failure_message=f"[{now}] {display_name}'s swap of {target['name']} failed",
                 )
             else:
                 self.mod_log.addItem(f"[{now}] {sender} tried to swap but player not found")
                 no_player()
 
         elif cmd == '!kill':
-            target = find_player(args[0]) if args else None
+            picked = pick_target("kill")
+            if picked is None:
+                return
+            target = picked[0]
             if target:
                 target_entry = player_entry_from_legacy(target)
                 self._submit_mod_action(
@@ -8827,8 +8932,9 @@ class ModsTab(QWidget):
                     context=f"Kill {target['name']}",
                     announcement=f"{target['name']} was killed by a mod",
                     log_message=(
-                        f"[{now}] {sender} killed {target['name']}"
+                        f"[{now}] {display_name} killed {target['name']}"
                     ),
+                    failure_message=f"[{now}] {display_name}'s kill of {target['name']} failed",
                 )
             else:
                 self.mod_log.addItem(f"[{now}] {sender} tried to kill but player not found")
@@ -8862,8 +8968,6 @@ class ModsTab(QWidget):
             )
 
         elif cmd == '!mixteams':
-            if sender not in self.mods and sender != 'web_admin':
-                return
             if coop_swaps_blocked(self.server):
                 refuse(coop_guard.REFUSAL, "Send co-op swap refusal")
                 self.mod_log.addItem(f"[{now}] {sender} tried to mix teams - refused, co-op map")
@@ -8878,8 +8982,6 @@ class ModsTab(QWidget):
             )
 
         elif cmd == '!balanceteams':
-            if sender not in self.mods and sender != 'web_admin':
-                return
             if coop_swaps_blocked(self.server):
                 refuse(coop_guard.REFUSAL, "Send co-op swap refusal")
                 self.mod_log.addItem(f"[{now}] {sender} tried to balance teams - refused, co-op map")
@@ -8908,8 +9010,6 @@ class ModsTab(QWidget):
                 refuse(line, "Send balance state")
 
         elif cmd == '!time':
-            if sender not in self.mods and sender != 'web_admin':
-                return
             wanted = self._time_of_day(args[0] if args else '')
             if wanted is None:
                 refuse(
@@ -8947,10 +9047,9 @@ class ModsTab(QWidget):
                 self._send_mod_chat(reply, "Send weather reply")
 
         elif cmd == '!gametime':
-            if sender not in self.mods and sender != 'web_admin':
-                return
+            # (the one mod check at the top has already run for every command here)
             raw = args[0] if args else ''
-            if not raw.isdigit() or not raw:
+            if not raw or not raw.isascii() or not raw.isdigit():   # '²' is a digit to isdigit (11-mods 3.13)
                 refuse(
                     "Usage: !gametime <1-240> minutes",
                     "Send game time usage",
@@ -9101,12 +9200,6 @@ class ModsTab(QWidget):
                         f"[{now}] {sender} removed {name} from rotation"
                     ),
                 )
-            elif name and filename and source == 'available':
-                refuse(
-                    f"{name} is not in the rotation",
-                    "Send mission rotation response",
-                )
-                self.mod_log.addItem(f"[{now}] {sender} tried !remove but {name} not in rotation")
             else:
                 map_not_found(map_name)
                 self.mod_log.addItem(f"[{now}] {sender} tried !remove but '{map_name}' not found")

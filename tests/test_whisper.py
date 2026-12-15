@@ -245,11 +245,12 @@ def test_falls_back_to_public_chat_as_before(tmp_path):
     tab = mods(tmp_path, works=False)
     tab._check_mod_command("Griefer: !medipack")
     tab._check_mod_command("Ham: !ban Griefer")
-    assert tab.said == ["Unknown command: !medipack", "!ban is not allowed for Moderator."]
+    # 11-mods 3.11: a fixed line, never the player's own text, in public
+    assert tab.said == ["Unknown command. Type !mycmd to see yours.", "!ban is not allowed for Moderator."]
 
 
 def test_no_whisperer_at_all_is_public(tmp_path):
     tab = mods(tmp_path, works=True)
     tab.whisperer = None
     tab._check_mod_command("Griefer: !medipack")
-    assert tab.said == ["Unknown command: !medipack"]
+    assert tab.said == ["Unknown command. Type !mycmd to see yours."]
