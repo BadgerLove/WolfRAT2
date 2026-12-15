@@ -360,7 +360,10 @@ class CareerPanel(QGroupBox):
             "Adds up every player's kills, deaths, headshots, knife kills, medic revives and heals,\n"
             "zone takeovers, best kill streak, time played and XP, round after round.\n"
             "XP is the game's own exp points, the number on the end-of-round board.\n"
-            "Needs the server running on this PC.")
+            "Needs the server running on this PC.\n"
+            "Not the same as 'Enable stats tracking' on the Sprees tab: that one keeps the\n"
+            "older kills / deaths numbers, used by !kd (and !stats) only when this box has\n"
+            "nothing to read, for example on a WolfRAT that is not on the server's PC.")
         layout.addWidget(self.track_box)
         self.stats_box = self._tick_box(
             "!stats command", "stats",

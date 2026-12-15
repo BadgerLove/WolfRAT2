@@ -1505,12 +1505,9 @@ class PlayerTableModel(QAbstractTableModel):
         old = self._players
         new = players
 
-        # If row count changed, do a full reset (unavoidable)
+        # If row count changed, do a full reset (unavoidable; no wire-log line: it
+        # happened on every join and leave, 04-players #53)
         if len(old) != len(new):
-            wire_log(
-                f"PlayerTable: FULL RESET "
-                f"(row count {len(old)} -> {len(new)})"
-            )
             self.beginResetModel()
             self._players = new
             self.endResetModel()
@@ -1549,6 +1546,20 @@ class PlayerTableModel(QAbstractTableModel):
         if col == 6:
             return str(p.get('ping', '-'))
         return None
+
+    NUMERIC_COLUMNS = (0, 4, 5, 6)
+
+    def sort_key(self, column):
+        """A key for sorting player dicts by a column (numbers as numbers)."""
+        def key(p):
+            value = self._cell_value(p, column) or ""
+            if column in self.NUMERIC_COLUMNS:
+                try:
+                    return (0, float(value), "")
+                except ValueError:
+                    return (1, 0.0, value.lower())
+            return (0, 0.0, value.lower())
+        return key
 
     def get_player_at(self, row):
         """Get player dict at given row."""
@@ -1594,6 +1605,14 @@ class PlayersTab(QWidget):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSortingEnabled(False)
+        # Click a column title to sort by it (again: the other way round).  The list is
+        # sorted here on every refresh, so the kept pick still follows the player
+        # (04-players #53).
+        self._sort = None                        # (column, descending) or None = the server's order
+        self._last_players = []
+        header = self.table.horizontalHeader()
+        header.setSectionsClickable(True)
+        header.sectionClicked.connect(self._sort_by)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         layout.addWidget(self.table, 1)          # the list takes whatever room is left
         # The owner's pick is kept by WHO it is (slot + name) across the 5 s
@@ -1737,13 +1756,17 @@ class PlayersTab(QWidget):
             )
 
         elif action == "punt":
+            # 04-players #8: the reason typed for a kick is said with it and logged (the
+            # game's PLAYER PUNT carries no text to the player).
+            kicked = one_chat_line(f"{display} has been kicked: {msg}", f"{display} has been kicked") \
+                if msg else f"{display} has been kicked"
             self._admin_futures.submit(
                 lambda: self.server.punt_player(
                     player_target, msg or "Kicked by admin"
                 ),
-                on_success=lambda _result: self._announce_admin_action(
-                    f"{display} has been kicked",
-                    f"kick announcement for {display}",
+                on_success=lambda _result: (
+                    self.server._log(f"Kicked {display}" + (f": {msg}" if msg else "")),
+                    self._announce_admin_action(kicked, f"kick announcement for {display}"),
                 ),
                 context=f"Kick {display}",
             )
@@ -1899,7 +1922,28 @@ class PlayersTab(QWidget):
 
         # Update model - view repaints automatically, zero flicker.  The
         # owner's pick follows the player, or is cleared when he has gone.
-        self._kept.rebuild(players, lambda: self.model.update_players(players))
+        self._last_players = list(players)
+        shown = self._sorted(players)
+        self._kept.rebuild(shown, lambda: self.model.update_players(shown))
+
+    def _sorted(self, players):
+        if self._sort is None:
+            return list(players)
+        column, descending = self._sort
+        return sorted(players, key=self.model.sort_key(column), reverse=descending)
+
+    def _sort_by(self, column):
+        """A column title was clicked: sort by it; the same one again turns it round."""
+        if self._sort is not None and self._sort[0] == column:
+            self._sort = (column, not self._sort[1])
+        else:
+            self._sort = (column, column in PlayerTableModel.NUMERIC_COLUMNS and column != 0)
+        header = self.table.horizontalHeader()
+        header.setSortIndicatorShown(True)
+        header.setSortIndicator(column, Qt.SortOrder.DescendingOrder if self._sort[1]
+                                else Qt.SortOrder.AscendingOrder)
+        shown = self._sorted(self._last_players)
+        self._kept.rebuild(shown, lambda: self.model.update_players(shown))
 
 
 class MissionsTab(QWidget):
