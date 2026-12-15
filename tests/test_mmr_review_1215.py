@@ -446,3 +446,33 @@ def test_the_linked_names_window_keeps_the_pick_and_lists_the_not_sure_names(qt_
     dialog.unsure_list.setCurrentRow(0)
     assert dialog.first_combo.currentText() == "Aaron"
     dialog.close()
+
+
+def test_a_rating_thread_still_finishing_after_a_close_does_not_run_on_beside_the_new_one(tmp_path):
+    collector, _lines = collector_for(tmp_path, FakeServer())
+    collector._background = True
+    release, calls = threading.Event(), []
+
+    def slow(db=None):
+        calls.append(threading.current_thread())
+        release.wait(5.0)
+
+    collector._work_out = slow
+    collector._rate()
+    deadline = time.time() + 5.0
+    while not calls and time.time() < deadline:
+        time.sleep(0.01)
+    old = calls[0]
+    collector._stop_rater(wait=0.05)                     # closed while the long run goes on
+    collector._rate()                                    # opened again: a new rating thread
+    release.set()
+    old.join(timeout=5.0)
+    deadline = time.time() + 5.0
+    while len(calls) < 2 and time.time() < deadline:
+        time.sleep(0.01)
+
+    assert not old.is_alive()
+    assert len(calls) >= 2 and all(c is calls[1] for c in calls[1:])   # the old thread never ran again
+    assert calls[1] is not old and calls[1].is_alive()
+    collector._close()
+    assert not calls[1].is_alive()

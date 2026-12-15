@@ -665,21 +665,26 @@ class MatchCollector:
             self._work_out()
             return
         if self._rater is None or not self._rater.is_alive():
-            self._rater_stop.clear()
-            self._rater = threading.Thread(target=self._rate_loop, name="wolfrat-match-ratings", daemon=True)
+            # each rating thread has its own stop: one still finishing a long run after a close
+            # never keeps going beside the new one
+            self._rater_stop = threading.Event()
+            self._rater = threading.Thread(target=self._rate_loop, args=(self._rater_stop,),
+                                           name="wolfrat-match-ratings", daemon=True)
             self._rater.start()
         self._rate_wanted.set()
 
-    def _rate_loop(self) -> None:
+    def _rate_loop(self, stop: Optional[threading.Event] = None) -> None:
         """The rating thread: its own connection to the records (SQLite in WAL mode lets it read
         while the collector writes), so a long run never stops the kills being read."""
+        stop = stop if stop is not None else self._rater_stop
         db = None
         try:
-            while not self._rater_stop.is_set():
+            while not stop.is_set():
                 if not self._rate_wanted.wait(0.5):
                     continue
                 self._rate_wanted.clear()
-                if self._rater_stop.is_set():
+                if stop.is_set():
+                    self._rate_wanted.set()          # not ours to do any more: leave it for the next thread
                     break
                 if db is None:
                     try:
@@ -700,11 +705,10 @@ class MatchCollector:
     def _stop_rater(self, wait: float = RATER_WAIT) -> None:
         rater = self._rater
         self._rater_stop.set()
-        self._rate_wanted.set()
+        self._rate_wanted.set()                    # wake it, so it sees the stop at once
         if rater is not None and rater is not threading.current_thread():
             rater.join(timeout=wait)
         self._rater = None
-        self._rate_wanted.clear()
 
     def _work_out(self, db=None) -> None:
         """Work the ratings out again from every duel kept (mmr_rating.py).  Done when the
