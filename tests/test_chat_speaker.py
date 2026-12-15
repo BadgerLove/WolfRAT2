@@ -1,0 +1,344 @@
+"""Who said a chat line, and each line acted on once (review 2026-12-15,
+patterns 11 and 7).
+
+The speaker is the longest name of a player on the server that the line
+starts with (then a colon), never "whatever is before the colon"; a line that
+starts with two spaces is the wrapped tail of the line before it; the server
+manager hands every listener each new line once.  These tests drive the real
+ServerManager._apply_chat with the chat windows the server really sends.
+"""
+import json
+import os
+import sys
+import tempfile
+
+import pytest
+
+pytest.importorskip("PyQt6")
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PyQt6.QtWidgets import QApplication  # noqa: E402
+
+from wolfrat import app as app_module  # noqa: E402
+from wolfrat import chat_speaker as cs  # noqa: E402
+from wolfrat import manual_mode  # noqa: E402
+from wolfrat.admin_commands import GameSettings  # noqa: E402
+from wolfrat.app import DesktopRuntime, MissionsStore, ModsTab  # noqa: E402
+from wolfrat.mod_ranks import ADMIN  # noqa: E402
+from wolfrat.protocol import ServerManager  # noqa: E402
+
+_app = QApplication.instance() or QApplication(sys.argv[:1])
+
+
+@pytest.fixture(autouse=True)
+def _full_mode():
+    manual_mode.state.reset()
+    yield
+    manual_mode.state.reset()
+
+
+# ---- the rule ------------------------------------------------------------------
+
+NAMES = ["Dale", "Ham", "Griefer"]
+
+
+def test_speaker_is_a_name_on_the_server():
+    assert cs.split_speaker("Dale: !next", NAMES) == ("Dale", "!next")
+    assert cs.split_speaker("Ham:hello", NAMES) == ("Ham", "hello")
+    assert cs.split_speaker("[ADMIN] Next map: X", NAMES) == (None, "[ADMIN] Next map: X")
+
+
+def test_a_name_nobody_has_is_nobody():
+    # 13-map-voting fault 1: 'a: !1', 'b: !1' were three voters
+    assert cs.split_speaker("a: !1", NAMES)[0] is None
+    assert cs.split_speaker("Nobody-Here: !1", NAMES)[0] is None
+    # and a stranger's prefix in front of a real name is not the real name
+    assert cs.split_speaker("Griefer: a: !2", NAMES) == ("Griefer", "a: !2")
+
+
+def test_case_counts_a_stranger_called_dale_lower_case_is_not_dale():
+    assert cs.split_speaker("dale: !next", NAMES)[0] is None
+    assert cs.split_speaker("dale: !next", NAMES + ["dale"])[0] == "dale"
+
+
+def test_longest_name_wins_a_colon_inside_a_name():
+    # 11-mods 3.3: a player called 'Dale: !kick Ham x' saying hello
+    names = NAMES + ["Dale: !kick Ham x"]
+    assert cs.split_speaker("Dale: !kick Ham x: hello", names) == ("Dale: !kick Ham x", "hello")
+
+
+def test_a_departed_longer_name_is_not_read_as_the_shorter_one():
+    speaker, _ = cs.split_speaker("Dale: !kick Ham x: hello", NAMES, candidates=["Dale: !kick Ham x"])
+    assert speaker is None
+
+
+def test_wrapped_tail_has_no_speaker_of_its_own():
+    # 11-mods 3.2: '  Dale: !next' is the end of Griefer's long line
+    assert cs.split_speaker("  Dale: !next", NAMES)[0] is None
+    assert cs.is_continuation("  Dale: !next")
+
+
+def test_accented_names_match_however_they_were_decoded():
+    # admin port: ASCII with a replacement mark; memory: Latin-1 (pattern 10)
+    assert cs.split_speaker("Z�nek: !stats", ["Zének"]) == ("Zének", "!stats")
+    assert cs.split_speaker("Zének: !stats", ["Z�nek"]) == ("Z�nek", "!stats")
+
+
+# ---- the server manager ---------------------------------------------------------
+
+def manager_with(players, *, prime=True):
+    manager = ServerManager()
+    manager.players = [{"name": name, "id": str(i)} for i, name in enumerate(players, 3)]
+    handed = []
+    manager.set_callbacks(on_chat=lambda new: handed.append(list(new)))
+    if prime:
+        manager._apply_chat(())          # connected, chat empty
+    return manager, handed
+
+
+def new_texts(handed):
+    return [m["text"] for batch in handed for m in batch]
+
+
+def test_first_window_after_starting_is_kept_but_never_acted_on():
+    manager, handed = manager_with(NAMES, prime=False)
+    manager._apply_chat(("Dale: !next", "Ham: old"))
+    assert new_texts(handed) == []
+    assert [m["text"] for m in manager.chat_messages] == ["Dale: !next", "Ham: old"]
+    assert manager.chat_messages[0]["speaker"] == "Dale"
+    manager._apply_chat(("Dale: !next", "Ham: old", "Ham: new"))
+    assert new_texts(handed) == ["Ham: new"]
+
+
+def test_each_line_is_handed_on_once_with_ids_that_only_go_up():
+    manager, handed = manager_with(NAMES)
+    window = ()
+    for i in range(60):                                  # the 40-line window fills and shifts
+        window = (window + (f"Ham: {i}",))[-40:]
+        manager._apply_chat(window)
+        manager._apply_chat(window)                      # heartbeat: same window again
+    got = [m for batch in handed for m in batch]
+    assert [m["text"] for m in got] == [f"Ham: {i}" for i in range(60)]
+    ids = [m["id"] for m in got]
+    assert ids == sorted(ids) and len(set(ids)) == 60
+
+
+def test_reconnect_to_the_same_server_answers_the_first_lines_of_the_new_map():
+    """08-chat-bot 3.17: the first read after a map change used to be thrown away."""
+    manager, handed = manager_with(NAMES)
+    manager._chat_connected_to("10.0.0.1", 4010)
+    manager._apply_chat(("Ham: old",))                   # first window on this server: old chat
+    manager._apply_chat(("Ham: old", "Ham: before"))
+    manager._chat_connected_to("10.0.0.1", 4010)         # map change: the link drops and comes back
+    manager._apply_chat(("Dale: !stats",))               # the server cleared its chat on the new map
+    assert new_texts(handed) == ["Ham: before", "Dale: !stats"]
+
+
+def test_connecting_to_another_server_starts_over():
+    manager, handed = manager_with(NAMES)
+    manager._chat_connected_to("10.0.0.1", 4010)
+    manager._apply_chat(())
+    manager._apply_chat(("Ham: here",))
+    manager._chat_connected_to("10.0.0.2", 4010)
+    manager._apply_chat(("Dale: !next old on the other server",))
+    assert new_texts(handed) == ["Ham: here"]
+
+
+def test_wrapped_tail_is_joined_to_its_line_and_is_never_a_speaker():
+    manager, handed = manager_with(NAMES)
+    manager._apply_chat(("Griefer: " + "W" * 50, "  Dale: !next"))
+    head, tail = handed[-1]
+    assert head["speaker"] == "Griefer" and head["said"].endswith("Dale: !next")
+    assert tail["continued"] and tail["speaker"] is None and tail["continues"] == "Griefer"
+    assert cs.speaker_of(tail) is None
+
+
+def test_own_line_wrapped_tail_is_own_too():
+    manager, handed = manager_with(NAMES)
+    manager._remember_own_chat(("Welcome to the server everyone",))
+    manager._apply_chat(("Welcome to the server everyone", "  Dale: !next"))
+    assert [bool(m.get("own")) for m in handed[-1]] == [True, True]
+
+
+def test_unknown_name_waits_for_the_next_player_list_and_keeps_order():
+    manager, handed = manager_with(NAMES)
+    manager._apply_chat(("Newbie: !stats", "Ham: hi"))
+    assert new_texts(handed) == []                        # held, and Ham's line waits behind it
+    manager.players = manager.players + [{"name": "Newbie", "id": "9"}]
+    manager._chat_players_changed()                       # the player list was read
+    got = handed[-1]
+    assert [(m["text"], m["speaker"]) for m in got] == [("Newbie: !stats", "Newbie"), ("Ham: hi", "Ham")]
+
+
+def test_unknown_name_after_a_fresh_player_list_is_nobody():
+    manager, handed = manager_with(NAMES)
+    manager._apply_chat(("a: !1",))
+    manager._chat_players_changed()
+    assert [(m["text"], m["speaker"]) for m in handed[-1]] == [("a: !1", None)]
+
+
+def test_held_line_is_let_go_after_the_hold_time():
+    manager, handed = manager_with(NAMES)
+    manager.CHAT_HOLD_SECONDS = 0.0
+    manager._apply_chat(("a: !1",))
+    assert [(m["text"], m["speaker"]) for m in handed[-1]] == [("a: !1", None)]
+
+
+def test_console_lines_without_a_colon_are_never_held():
+    manager, handed = manager_with(NAMES)
+    manager._apply_chat(("[ADMIN] Welcome Ham",))
+    assert new_texts(handed) == ["[ADMIN] Welcome Ham"]
+
+
+def test_raw_callback_gets_new_non_own_lines_only():
+    manager, _ = manager_with(NAMES)
+    raw = []
+    manager.set_raw_chat_callback(raw.append)
+    manager._apply_chat(("Ham: !1",))
+    manager._apply_chat(("Ham: !1",))
+    manager._apply_chat(("Ham: !1", "Dale: !2"))
+    assert raw == ["Ham: !1", "Dale: !2"]
+
+
+# ---- the Mods tab on the real chat path --------------------------------------------
+
+class ModsServer(ServerManager):
+    def __init__(self):
+        super().__init__()
+        self.players = [
+            {"name": n, "id": str(i), "team": 1, "revision": 7}
+            for i, n in enumerate(("Ham", "Dale", "Griefer"), 3)
+        ]
+        self.missions, self.mission_entries_ = [], []
+
+    def _log(self, msg):
+        pass
+
+    def send_chat(self, msg):
+        pass
+
+
+@pytest.fixture
+def mods(tmp_path):
+    rt = DesktopRuntime.isolated(tmp_path)
+    with open(rt.path("wolfrat_mods.json"), "w") as f:
+        json.dump({"mods": ["Dale"], "mod_ranks": {"Dale": ADMIN}}, f)
+    server = ModsServer()
+    tab = ModsTab(server, MissionsStore(rt), rt)
+    actions = []
+    tab._send_mod_chat = lambda msg, ctx="": None
+    tab._submit_mod_action = lambda op, **kw: actions.append(kw["context"])
+    server.set_callbacks(on_chat=tab.update_chat)
+    server._apply_chat(())
+    yield server, tab, actions
+    tab.deleteLater()
+
+
+def test_real_moderator_still_works(mods):
+    server, tab, actions = mods
+    server._apply_chat(("Dale: !kick Griefer",))
+    assert actions == ["Kick Griefer"]
+
+
+def test_wrapped_tail_cannot_speak_as_the_moderator(mods):
+    """11-mods 3.2 (probes A2 / A3)."""
+    server, tab, actions = mods
+    server._apply_chat(("Griefer: " + "W" * 50, "  Dale: !kick Ham"))
+    assert actions == []
+
+
+def test_colon_in_a_name_cannot_carry_a_command(mods):
+    """11-mods 3.3 (probe A4)."""
+    server, tab, actions = mods
+    server.players.append({"name": "Dale: !kick Ham x", "id": "9", "team": 1, "revision": 7})
+    server._apply_chat(("Dale: !kick Ham x: hello",))
+    assert actions == []
+
+
+def test_a_line_is_never_run_twice(mods):
+    server, tab, actions = mods
+    server._apply_chat(("Dale: !kick Griefer",))
+    for _ in range(3):
+        server._apply_chat(("Dale: !kick Griefer",))
+    assert actions == ["Kick Griefer"]
+
+
+def test_bare_lines_use_the_same_rule(mods):
+    """A caller holding a bare line (no speaker) gets the same check."""
+    server, tab, actions = mods
+    tab._check_mod_command("  Dale: !kick Ham")
+    tab._check_mod_command("Nobody: !kick Ham")
+    assert actions == []
+    tab._check_mod_command("Dale: !kick Ham")
+    assert actions == ["Kick Ham"]
+
+
+# ---- the Map Voting tab on the real chat path -----------------------------------------
+
+class VoteServer(ServerManager):
+    def __init__(self):
+        super().__init__()
+        self.players = [{"id": str(i), "name": n} for i, n in enumerate(("Griefer", "Alice", "Bob"), 3)]
+        self.game_settings = GameSettings({})
+
+
+class Missions:
+    _rotation_maps = ["TD-A.bms", "TD-B.bms", "TD-C.bms"]
+
+    def _find_display_name(self, f):
+        return f
+
+    def _mission_entry_at(self, i):
+        return None
+
+
+@pytest.fixture
+def voting(monkeypatch):
+    monkeypatch.setattr(app_module, "wire_log", lambda *_: None)
+    server = VoteServer()
+    tab = app_module.MapVotingTab(server, Missions(), DesktopRuntime.production(tempfile.mkdtemp()))
+    tab._tick_timer.stop()
+    server.set_callbacks(on_chat=tab.on_chat)
+    server._apply_chat(())
+    yield server, tab
+    tab.deleteLater()
+
+
+def open_vote(tab):
+    tab._vote_active = True
+    tab._map_choices = [(None, f) for f in Missions._rotation_maps]
+    tab._votes = {}
+
+
+def test_one_player_cannot_vote_as_many(voting):
+    """13-map-voting fault 1 (P1, P4, P19)."""
+    server, tab = voting
+    open_vote(tab)
+    server._apply_chat(("Griefer: a: !2", "Griefer: b: !2", "Nobody-Here: !2",
+                        "Alice: " + "W" * 50, "  Bob: !3"))
+    server._chat_players_changed()
+    assert tab._votes == {}
+    server._apply_chat(("Griefer: a: !2", "Griefer: b: !2", "Nobody-Here: !2",
+                        "Alice: " + "W" * 50, "  Bob: !3", "Griefer: !2", "Griefer: !1"))
+    assert tab._votes == {"griefer": 2}
+
+
+def test_votes_typed_before_the_vote_do_not_count(voting):
+    """13-map-voting fault 2 (P2): Bob's !1 from before, then his real !3."""
+    server, tab = voting
+    server._apply_chat(("Bob: !1",))
+    open_vote(tab)
+    server._apply_chat(("Bob: !1",))                  # the same window again
+    assert tab._votes == {}
+    server._apply_chat(("Bob: !1", "Bob: !3"))
+    assert tab._votes == {"bob": 3}
+
+
+def test_a_second_vote_starts_empty(voting):
+    """13-map-voting fault 2 (P2b)."""
+    server, tab = voting
+    open_vote(tab)
+    server._apply_chat(("Alice: !2", "Bob: !2"))
+    assert tab._votes == {"alice": 2, "bob": 2}
+    open_vote(tab)                                    # !startvote / Start Vote Now again
+    server._apply_chat(("Alice: !2", "Bob: !2"))      # the old lines are still in the window
+    assert tab._votes == {}

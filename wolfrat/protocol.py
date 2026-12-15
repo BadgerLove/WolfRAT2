@@ -33,6 +33,7 @@ from .admin_commands import (
     WeaponMode,
 )
 from .coop_guard import REFUSAL as COOP_REFUSAL
+from . import chat_speaker
 from .admin_session import (
     CommandResult,
     RawResult,
@@ -264,6 +265,15 @@ class ServerManager:
         self._last_raw_chat_lines: tuple[str, ...] = ()
         self._last_raw_chat_own: tuple[bool, ...] = ()
         self._chat_message_id = 0
+        # One chat reader for every tab (review 2026-12-15, patterns 7 + 11):
+        # each line gets a checked speaker here, once, and every listener is
+        # handed only the lines it has not had (see _apply_chat).
+        self._chat_lock = threading.RLock()
+        self._chat_queue: list = []        # new lines waiting for a fresher player list
+        self._chat_server = None           # (host, port) the chat memory belongs to
+        self._chat_primed = False          # False: the next window is old chat, not new
+        self._players_version = 0          # +1 per player list read
+        self._recent_names: dict = {}      # name -> when last on a player list
         # Lines WolfRAT sent with CHAT SEND, waiting to come back in CHAT GET
         # (the server hands them back with no name in front).  A line that
         # matches one is marked "own": nothing reads it as a player's words
@@ -407,6 +417,7 @@ class ServerManager:
             with self._lock:
                 # Log the full picture once per connection.
                 self._wire_seen.clear()
+            self._chat_connected_to(host, port)
             self.connect_refused = False
             self._apply_result(first)
             self._log(f"Connected to {host}:{port}")
@@ -2211,6 +2222,7 @@ class ServerManager:
             ]
             if self._on_players:
                 self._on_players(self.players)
+            self._chat_players_changed()
         elif operation is AdminOperation.MISSION_LIST:
             self.missions = [_legacy_mission(item) for item in value]
             if self._on_missions:
@@ -2393,42 +2405,174 @@ class ServerManager:
         except ConnectionError:
             pass
 
-    def _apply_chat(self, lines: tuple[str, ...]) -> None:
-        overlap = 0
-        maximum = min(len(self._last_raw_chat_lines), len(lines))
-        for size in range(maximum, 0, -1):
-            if self._last_raw_chat_lines[-size:] == lines[:size]:
-                overlap = size
-                break
-        # Which lines are WolfRAT's own.  Lines seen last time keep their mark;
-        # each new line may use up one record of what was sent.
-        own_flags = list(self._last_raw_chat_own[-overlap:]) if overlap else []
-        if len(own_flags) != overlap:
-            own_flags = [False] * overlap
-        for line in lines[overlap:]:
-            own_flags.append(self._claim_own_chat(line))
-        if self._on_raw_chat:
-            # The map vote counter reads this; WolfRAT's own lines are never votes.
-            raw = "\n".join(
-                line for line, own in zip(lines, own_flags) if not own
-            )
-            self._on_raw_chat(raw)
-        for line, own in zip(lines[overlap:], own_flags[overlap:]):
-            self._chat_message_id += 1
-            message = {
-                "id": self._chat_message_id,
-                "time": "",
-                "text": line,
-                "raw": line,
+    # ---- the one chat reader (review 2026-12-15, patterns 7 and 11) ----------
+    #
+    # Every chat window (CHAT GET or the server's memory) comes through
+    # _apply_chat.  It finds the lines that are new since the last window
+    # (the overlap), and hands ONLY those to the listeners, each once, in
+    # order, with ids that only go up.  Each message carries:
+    #   speaker   - the player on the server who said it (chat_speaker.py), or
+    #               None: a console line, WolfRAT's own, a wrapped tail, or a
+    #               name nobody on the server has;
+    #   said      - the words after the name (with the wrapped tails joined on);
+    #   continued - True for the wrapped tail of the line before (never acted on);
+    #   own       - True for a line this WolfRAT sent.
+    # A line whose name is not on the player list waits for the next player
+    # list (a joiner who typed at once), at most CHAT_HOLD_SECONDS; the lines
+    # after it wait with it so the order holds.
+    # The first window after starting, or after connecting to another server,
+    # is old chat: it is kept (the phone shows it) but nobody acts on it.  A
+    # reconnect to the same server (every map change) keeps the overlap, so
+    # commands typed in the first seconds of the new map are answered.
+
+    CHAT_HOLD_SECONDS = 8.0
+    RECENT_NAME_SECONDS = 120.0
+
+    def _chat_connected_to(self, host, port) -> None:
+        """A new session: forget the chat window only if the server changed."""
+        server = (str(host).strip().lower(), int(port) if str(port).isdigit() else str(port))
+        with self._chat_lock:
+            if self._chat_server == server:
+                return
+            self._chat_server = server
+            self._last_raw_chat_lines = ()
+            self._last_raw_chat_own = ()
+            self._chat_queue = []
+            self._chat_primed = False
+            self._recent_names = {}
+
+    def _chat_players_changed(self) -> None:
+        """A player list was read: lines waiting for it can be read now."""
+        now = _time.monotonic()
+        with self._chat_lock:
+            self._players_version += 1
+            for name in chat_speaker.player_names(self.players):
+                self._recent_names[name] = now
+            self._recent_names = {
+                name: seen for name, seen in self._recent_names.items()
+                if now - seen <= self.RECENT_NAME_SECONDS
             }
-            if own:
-                message["own"] = True
-            self.chat_messages.append(message)
-        self._last_raw_chat_lines = lines
-        self._last_raw_chat_own = tuple(own_flags)
-        self.chat_messages = self.chat_messages[-500:]
-        if self._on_chat:
-            self._on_chat(self.chat_messages)
+            fresh = self._drain_chat(now)
+        self._hand_out_chat(fresh)
+
+    def _apply_chat(self, lines: tuple[str, ...]) -> None:
+        lines = tuple(lines)
+        now = _time.monotonic()
+        with self._chat_lock:
+            overlap = 0
+            maximum = min(len(self._last_raw_chat_lines), len(lines))
+            for size in range(maximum, 0, -1):
+                if self._last_raw_chat_lines[-size:] == lines[:size]:
+                    overlap = size
+                    break
+            # Which lines are WolfRAT's own.  Lines seen last time keep their
+            # mark; each new line may use up one record of what was sent; a
+            # wrapped tail belongs to the line before it.
+            own_flags = list(self._last_raw_chat_own[-overlap:]) if overlap else []
+            if len(own_flags) != overlap:
+                own_flags = [False] * overlap
+            for line in lines[overlap:]:
+                if chat_speaker.is_continuation(line) and own_flags:
+                    own_flags.append(own_flags[-1])
+                else:
+                    own_flags.append(self._claim_own_chat(line))
+            new = list(zip(lines[overlap:], own_flags[overlap:]))
+            self._last_raw_chat_lines = lines
+            self._last_raw_chat_own = tuple(own_flags)
+            old_window = not self._chat_primed
+            self._chat_primed = True
+            if old_window:
+                # Chat from before this WolfRAT was watching: shown, never acted on.
+                self._chat_queue = []
+                previous = None
+                for line, own in new:
+                    previous = self._chat_message(line, own, previous, old=True)
+                fresh = []
+            else:
+                version = self._players_version
+                self._chat_queue.extend(
+                    (line, own, version, now) for line, own in new
+                )
+                fresh = self._drain_chat(now)
+        if old_window:
+            if self._on_chat:
+                self._on_chat([])
+            return
+        self._hand_out_chat(fresh, heartbeat=True)
+
+    def _drain_chat(self, now: float) -> list:
+        """Turn queued lines into messages, in order, as far as they can be read.
+
+        Called with _chat_lock held.  Returns the new messages."""
+        names = chat_speaker.player_names(self.players)
+        candidates = list(self._recent_names)
+        fresh = []
+        previous = self.chat_messages[-1] if self.chat_messages else None
+        while self._chat_queue:
+            line, own, version, arrived = self._chat_queue[0]
+            speaker, said = (None, line)
+            if not own and not chat_speaker.is_continuation(line):
+                speaker, said = chat_speaker.split_speaker(line, names, candidates)
+                if (
+                    speaker is None
+                    and chat_speaker.looks_spoken(line)
+                    and version >= self._players_version
+                    and now - arrived < self.CHAT_HOLD_SECONDS
+                ):
+                    break            # wait for a player list read after this line
+            self._chat_queue.pop(0)
+            message = self._chat_message(line, own, previous, speaker=speaker, said=said)
+            if message.get("continued") and fresh and fresh[-1] is previous:
+                # The wrapped tail of a line in this same batch: its words are
+                # the end of that line (a reason, a long message).  A head
+                # handed out earlier is never changed after the fact.
+                previous["said"] = f"{previous.get('said', '')} {line.strip()}".strip()
+            fresh.append(message)
+            previous = message
+        return fresh
+
+    def _chat_message(self, line, own, previous, *, old=False, speaker=None, said=None) -> dict:
+        """One message, added to chat_messages (the last 500)."""
+        self._chat_message_id += 1
+        message = {
+            "id": self._chat_message_id,
+            "time": "",
+            "text": line,
+            "raw": line,
+        }
+        if own:
+            message["own"] = True
+        if chat_speaker.is_continuation(line) and previous is not None:
+            # The rest of the line before: whose it is, and its words joined on.
+            message["continued"] = True
+            message["speaker"] = None
+            message["said"] = line.strip()
+            message["continues"] = previous.get("speaker") or previous.get("continues")
+        else:
+            if old and not own:
+                speaker, said = chat_speaker.split_speaker(
+                    line, chat_speaker.player_names(self.players)
+                )
+            message["speaker"] = None if own else speaker
+            message["said"] = line if said is None else said
+        if old:
+            message["old"] = True
+        # A new list, not an in-place trim: the phone's thread reads it.
+        self.chat_messages = (self.chat_messages + [message])[-500:]
+        return message
+
+    def _hand_out_chat(self, fresh: list, *, heartbeat: bool = False) -> None:
+        """Give the new messages to the listeners (each message once).
+
+        ``on_chat`` gets the new messages only (an empty list as the poll's
+        heartbeat); the whole recent chat is ``chat_messages``.  The old raw
+        callback gets the new non-own lines only, as text."""
+        if fresh and self._on_raw_chat:
+            raw = "\n".join(m["text"] for m in fresh if not m.get("own"))
+            if raw:
+                self._on_raw_chat(raw)
+        if self._on_chat and (fresh or heartbeat):
+            self._on_chat(list(fresh))
 
     def _require_session(
         self,

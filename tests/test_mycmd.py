@@ -88,6 +88,9 @@ class PrivateRig(Rig):
         tab = super().build()
         self.private = []
         tab.private_line = lambda name, text: self.private.append((name, text)) or True
+        # A chat command counts only from a player on the server (review
+        # 2026-12-15 pattern 11): Visitor is on it too.
+        tab.server.players.append({"name": "Visitor", "id": 9, "team": 1, "revision": 7})
         return tab
 
 
