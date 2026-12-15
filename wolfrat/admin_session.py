@@ -17,6 +17,7 @@ import threading
 from typing import Callable, Protocol
 
 from . import server_process
+from . import wire_text
 from .admin_commands import (
     AdminOperation,
     AdminSnapshot,
@@ -606,7 +607,11 @@ class RetailAdminSession:
             raise RetailProtocolError("retail text payload is not NUL terminated")
         if b"\x00" in payload[:-1]:
             raise RetailProtocolError("retail text payload contains embedded NUL")
-        return payload[:-1].decode("ascii", errors="replace")
+        # One character per server byte, exactly (wire_text, review
+        # 2026-12-15 pattern 10): a name like b'Z\xe9nek' reads as 'Zének'
+        # and goes back out as the same bytes.  memory_feed.chat_lines decodes
+        # the same way so the own-line check still matches.
+        return wire_text.from_wire(payload[:-1])
 
     @staticmethod
     def _frame(payload: bytes) -> bytes:
@@ -622,10 +627,7 @@ class RetailAdminSession:
             raise ValueError("admin command must be non-empty and unpadded")
         if "\x00" in command or "\r" in command or "\n" in command:
             raise ValueError("admin command contains a forbidden control character")
-        try:
-            payload = command.encode("ascii")
-        except UnicodeEncodeError as error:
-            raise ValueError("admin command must be ASCII") from error
+        payload = wire_text.check(command)
         if len(payload) > MAX_COMMAND_SIZE:
             raise ValueError(
                 f"admin command exceeds the {MAX_COMMAND_SIZE}-byte retail limit"

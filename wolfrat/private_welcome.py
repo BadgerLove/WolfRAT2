@@ -23,7 +23,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Optional
 
-from wolfrat import mycmd, server_wac
+from wolfrat import mycmd, server_wac, wire_text
 
 LINE_LIMIT = mycmd.LINE_LIMIT      # 118: one helper line, colour codes included
 MAX_LINES = 3                      # the chat shows three; a 4th only in J history
@@ -76,17 +76,16 @@ def save(path, settings: Settings) -> None:
 
 def line_problem(line: str) -> Optional[str]:
     """Why a line can't go out as typed, or None (blank lines are skipped)."""
-    text = line.strip()
+    # Characters the game has no letter for are made plain as the line is
+    # sent (wire_text, review 2026-12-15), so they no longer stop a line; the
+    # panel says what they become (wire_text.problem).
+    text = wire_text.fold(line.strip())
     if not text:
         return None
     room = len(text.replace(PLACEHOLDER, "x" * NAME_ROOM))
     if room > LINE_LIMIT:
         named = " with a 16-letter name" if PLACEHOLDER in text else ""
         return f"Too long: {room} of {LINE_LIMIT} characters{named}, colour codes count."
-    try:
-        text.encode("latin-1")
-    except UnicodeEncodeError:
-        return "It has letters the game can't show."
     return None
 
 
