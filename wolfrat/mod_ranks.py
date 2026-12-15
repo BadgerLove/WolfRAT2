@@ -150,7 +150,8 @@ class ModRoster:
         # there it keeps every command it had (the start above).
         owned = cfg.get("ranks_version") == RANKS_VERSION
         saved = []
-        for entry in cfg.get("ranks") or ():
+        ranks = cfg.get("ranks")
+        for entry in (ranks if isinstance(ranks, (list, tuple)) else ()):
             if not isinstance(entry, Mapping):
                 continue
             name = " ".join(str(entry.get("name", "")).split())[:MAX_RANK_NAME]
@@ -158,9 +159,10 @@ class ModRoster:
                 continue
             if not owned and name.casefold() == ADMIN.casefold():
                 continue                     # a hand-edited old file cannot trim Admin
+            granted = entry.get("permissions")
             permissions = frozenset(
-                key for key in entry.get("permissions") or ()
-                if key in ALL_PERMISSIONS
+                key for key in (granted if isinstance(granted, (list, tuple)) else ())
+                if isinstance(key, str) and key in ALL_PERMISSIONS
             )
             saved.append(Rank(name, permissions))
         if owned and saved:
@@ -174,7 +176,8 @@ class ModRoster:
         assigned = cfg.get("mod_ranks")
         assigned = assigned if isinstance(assigned, Mapping) else {}
         assigned = {str(k).lower(): str(v) for k, v in assigned.items()}
-        for display in cfg.get("mods") or ():
+        mods = cfg.get("mods")
+        for display in (mods if isinstance(mods, (list, tuple)) else ()):
             display = str(display).strip()
             if not display:
                 continue

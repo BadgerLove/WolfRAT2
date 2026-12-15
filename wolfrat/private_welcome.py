@@ -23,7 +23,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Optional
 
-from wolfrat import mycmd, server_wac
+from wolfrat import mycmd, safe_store, server_wac
 
 LINE_LIMIT = mycmd.LINE_LIMIT      # 118: one helper line, colour codes included
 MAX_LINES = 3                      # the chat shows three; a 4th only in J history
@@ -47,32 +47,36 @@ class Settings:
         return [line.strip() for line in self.lines[:MAX_LINES] if line.strip()]
 
 
+LABEL = "Private welcome settings (wolfrat_private_welcome.json)"
+
+
 def load(path) -> Optional[Settings]:
-    """The saved settings, or None if there are none yet."""
-    try:
-        with open(path, encoding="utf-8") as handle:
-            data = json.load(handle)
-    except (OSError, ValueError):
+    """The saved settings, or None if there are none yet.
+
+    safe_store (review-1215 17-core pattern 1): a damaged file is kept aside
+    and the owner told; a file holding null / a list no longer stops WolfRAT
+    opening; one wrong value falls back to its own default."""
+    got = safe_store.load(path, label=LABEL)
+    if got.status == safe_store.MISSING:
         return None
-    lines = [str(line) for line in data.get("lines", [])][:MAX_LINES]
+    data = got.data if isinstance(got.data, dict) else {}
+    if got.status != safe_store.OK:
+        # Not first use: the old script welcome was dealt with long ago, so
+        # nothing is taken out of server.wac again.
+        data = dict(data, imported=True)
+    lines = [str(line) for line in safe_store.str_list(data.get("lines"))][:MAX_LINES]
     lines += [""] * (MAX_LINES - len(lines))
-    seconds = data.get("seconds", DEFAULT_SECONDS)
-    try:
-        seconds = max(MIN_SECONDS, min(MAX_SECONDS, int(seconds)))
-    except (TypeError, ValueError):
-        seconds = DEFAULT_SECONDS
-    return Settings(bool(data.get("enabled", False)), lines, seconds,
-                    bool(data.get("imported", False)))
+    seconds = safe_store.pick(data, "seconds", DEFAULT_SECONDS, int,
+                              lo=MIN_SECONDS, hi=MAX_SECONDS, label=LABEL)
+    return Settings(safe_store.pick(data, "enabled", False, bool, label=LABEL), lines, seconds,
+                    safe_store.pick(data, "imported", False, bool, label=LABEL))
 
 
 def save(path, settings: Settings) -> None:
     data = {"enabled": settings.enabled, "lines": list(settings.lines[:MAX_LINES]),
             "seconds": settings.seconds, "imported": settings.imported}
-    temp = str(path) + ".new"
-    with open(temp, "w", encoding="utf-8") as handle:
-        json.dump(data, handle, indent=2)
-    os.replace(temp, path)
-
+    if not safe_store.save(path, data, label=LABEL):
+        raise OSError("the file could not be written; the log says why")
 
 def line_problem(line: str) -> Optional[str]:
     """Why a line can't go out as typed, or None (blank lines are skipped)."""

@@ -49,9 +49,12 @@ class ImportedList:
 
 
 def read_text(path) -> str:
-    """The file's text: UTF-8 (with or without a BOM), else Windows-1252."""
+    """The file's text: UTF-8 (with or without a BOM), UTF-16 (Notepad "Unicode",
+    PowerShell 5 ``>``: review-1215 05-missions B7), else Windows-1252."""
     with open(path, "rb") as handle:
         raw = handle.read()
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
     try:
         return raw.decode("utf-8-sig")
     except UnicodeDecodeError:

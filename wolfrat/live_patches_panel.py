@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import (
 )
 
 from wolfrat import live_patches as lp
+from wolfrat import safe_store
 from wolfrat import server_process
 from wolfrat.weather_wildlife_page import scroll_column
 
@@ -236,15 +237,21 @@ class LivePatchesPanel(QWidget):
         self.chute_lbl.setText(text)
 
     # ------------------------------------------------------------ settings
+    _LABEL = "Live patches settings (wolfrat_live_patches.json)"
+
     def _load(self) -> dict:
-        try:
-            if self._file.exists():
-                data = json.loads(self._file.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    return data
-        except Exception:
-            pass
-        return {}
+        # safe_store + one check per value (review-1215 17-core pattern 1):
+        # '"parachute": true' no longer stops WolfRAT opening.
+        data = safe_store.load_data(self._file, label=self._LABEL)
+        chute = safe_store.pick(data, "parachute", {}, dict, label=self._LABEL)
+        out = {"parachute": {"on": safe_store.pick(chute, "on", False, bool, label=self._LABEL)},
+               "reapply": safe_store.pick(data, "reapply", False, bool, label=self._LABEL)}
+        # The per-server ticks (core-link): passed through only when present,
+        # so a file without them is still read as the old single tick.
+        servers = safe_store.pick(data, "servers", None, dict, label=self._LABEL)
+        if servers is not None:
+            out["servers"] = {str(k): v for k, v in servers.items() if isinstance(v, bool)}
+        return out
 
     def _follow_server(self) -> None:
         """Load this server's own tick when WolfRAT is linked to another one."""
@@ -269,7 +276,5 @@ class LivePatchesPanel(QWidget):
                 "reapply": self._reapply}
         if self._legacy_on is None:          # the old single tick is placed by now
             data["servers"] = dict(self._wishes)
-        try:
-            self._file.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        except Exception as exc:
-            self._log(f"Live patches: could not save settings ({exc}).")
+        if not safe_store.save(self._file, data, label=self._LABEL):
+            self._log("Live patches: could not save settings (the log says why).")

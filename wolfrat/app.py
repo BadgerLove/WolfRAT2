@@ -21,6 +21,7 @@ from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject, QAbstractTableModel, Q
 from PyQt6.QtGui import QColor, QIcon, QTextCursor
 
 from wolfrat import vote_rules
+from wolfrat import safe_store
 from wolfrat import map_match
 from wolfrat import first_blood_memory
 from wolfrat import first_blood_state
@@ -921,7 +922,7 @@ class ServerTab(QWidget):
             host = self.host_input.text().strip()
             port = self.port_input.value()
             username = self.user_input.text().strip()
-            password = self.pass_input.text().strip()
+            password = self.pass_input.text()      # as typed: a space is part of it (01-server 39)
         if not host:
             # Don't show dialog during auto-reconnect
             if self._reconnect_attempts > 0:
@@ -1099,6 +1100,9 @@ class ServerTab(QWidget):
         self.signals.reconnecting_signal.emit(self._reconnect_attempts)
 
     def _auto_reconnect_toggled(self, on: bool) -> None:
+        # Remembered for the next start (review-1215 01-server 42, left to core-files).
+        self._servers_cfg()['auto_reconnect'] = bool(on)
+        self._write_servers_cfg()
         if on or not self.reconnect_timer.isActive():
             return
         self.reconnect_timer.stop()
@@ -1209,7 +1213,7 @@ class ServerTab(QWidget):
         host = self.host_input.text().strip()
         port = self.port_input.value()
         user = self.user_input.text().strip()
-        password = self.pass_input.text().strip()
+        password = self.pass_input.text()          # as typed (01-server 39)
         if host:
             item = f"{host}:{port} ({user})"
             existing = {self.server_list.item(i).text()
@@ -1223,33 +1227,60 @@ class ServerTab(QWidget):
         row = self.server_list.currentRow()
         if row >= 0:
             item = self.server_list.item(row)
-            try:
-                addr, user = item.text().split(' (')
-                user = user.rstrip(')')
-                host, port = addr.rsplit(':', 1)
-                self._server_creds.pop((host, int(port), user), None)
-            except Exception:
-                pass
+            parsed = self._parse_server_item(item.text())
+            if parsed is not None:
+                self._server_creds.pop(parsed, None)
             self.server_list.takeItem(row)
             self._persist_servers()
 
+    @staticmethod
+    def _parse_server_item(text):
+        """"host:port (user)" -> (host, port, user), or None.  The user name is
+        everything between the first " (" after the port and the last ")", so
+        a name with " (" in it, or ending in ")", loads whole (01-server 39)."""
+        import re
+        match = re.match(r'^(\S+):(\d+) \((.*)\)$', text or '')
+        if not match:
+            return None
+        return match.group(1), int(match.group(2)), match.group(3)
+
     def _load_server(self, item: QListWidgetItem):
-        text = item.text()
-        # Parse "host:port (user)"
+        parsed = self._parse_server_item(item.text())
+        if parsed is None:
+            return
+        host, port, user = parsed
         try:
-            addr, user = text.split(' (')
-            user = user.rstrip(')')
-            host, port = addr.rsplit(':', 1)
             self.host_input.setText(host)
-            self.port_input.setValue(int(port))
+            self.port_input.setValue(port)
             self.user_input.setText(user)
-            password = self._server_creds.get((host, int(port), user), '')
-            self.pass_input.setText(password)
+            password = self._server_creds.get((host, port, user), '')
+            self.pass_input.setText(password if isinstance(password, str) else '')
         except Exception:
             pass
 
     def _get_servers_path(self):
         return str(self.runtime.path("wolfrat_servers.json"))
+
+    _SERVERS_LABEL = "Your saved servers (wolfrat_servers.json)"
+
+    def _servers_cfg(self) -> dict:
+        """The server list file, read once through safe_store (review-1215
+        01-server #12 / 17-core pattern 1): a damaged file is kept aside and
+        the owner told, and saving works again from the defaults."""
+        cfg = getattr(self, "_servers_cfg_data", None)
+        if cfg is None:
+            data = safe_store.load_data(self._get_servers_path(), label=self._SERVERS_LABEL,
+                                        expect=(dict, list))
+            if isinstance(data, list):          # old format: just a list of server strings
+                data = {'servers': [s for s in data if isinstance(s, str)]}
+            cfg = self._servers_cfg_data = data
+        return cfg
+
+    def _write_servers_cfg(self) -> None:
+        def adopt(merged):
+            self._servers_cfg_data = merged
+        safe_store.save(self._get_servers_path(), self._servers_cfg(), label=self._SERVERS_LABEL,
+                        merge=safe_store.merge3, adopt=adopt)
 
     def _persist_servers(self):
         servers = []
@@ -1258,71 +1289,58 @@ class ServerTab(QWidget):
         creds = []
         for (h, p, u), pw in self._server_creds.items():
             creds.append({'host': h, 'port': p, 'user': u, 'password': pw})
-        try:
-            existing = {}
-            cfg_path = self._get_servers_path()
-            if os.path.exists(cfg_path):
-                with open(cfg_path) as f:
-                    existing = json.load(f) or {}
-            existing['servers'] = servers
-            existing['creds'] = creds
-            with open(cfg_path, 'w') as f:
-                json.dump(existing, f, indent=2)
-        except Exception:
-            pass
+        cfg = self._servers_cfg()
+        cfg['servers'] = servers
+        cfg['creds'] = creds
+        self._write_servers_cfg()
 
     def _save_last_server(self, host, port, username, password):
         """Save the last successfully connected server for auto-reconnect on next launch."""
-        try:
-            cfg_path = self._get_servers_path()
-            existing = {}
-            if os.path.exists(cfg_path):
-                with open(cfg_path) as f:
-                    existing = json.load(f) or {}
-            existing['last_server'] = {
-                'host': host, 'port': port,
-                'user': username, 'password': password
-            }
-            with open(cfg_path, 'w') as f:
-                json.dump(existing, f, indent=2)
-        except Exception:
-            pass
+        self._servers_cfg()['last_server'] = {
+            'host': host, 'port': port,
+            'user': username, 'password': password
+        }
+        self._write_servers_cfg()
 
     def _load_last_server(self):
         """Load the last connected server details and populate the fields."""
+        self._servers_cfg_data = None          # read the file as it is now
         try:
-            cfg_path = self._get_servers_path()
-            if os.path.exists(cfg_path):
-                with open(cfg_path) as f:
-                    data = json.load(f)
-                last = data.get('last_server')
-                if last and last.get('host'):
-                    self.host_input.setText(last['host'])
-                    self.port_input.setValue(last.get('port', 4000))
-                    self.user_input.setText(last.get('user', ''))
-                    self.pass_input.setText(last.get('password', ''))
-                    return True
+            last = self._servers_cfg().get('last_server')
+            if isinstance(last, dict) and isinstance(last.get('host'), str) and last.get('host'):
+                port = safe_store.pick(last, 'port', 4000, int, lo=1, hi=65535,
+                                       label=self._SERVERS_LABEL)
+                user = last.get('user', '')
+                password = last.get('password', '')
+                self.host_input.setText(last['host'])
+                self.port_input.setValue(port)
+                self.user_input.setText(user if isinstance(user, str) else '')
+                self.pass_input.setText(password if isinstance(password, str) else '')
+                return True
         except Exception:
             pass
         return False
 
     def _load_saved_servers(self):
         try:
-            cfg_path = self._get_servers_path()
-            if os.path.exists(cfg_path):
-                with open(cfg_path) as f:
-                    data = json.load(f)
-                    if isinstance(data, list):
-                        # Old format: just a list of server strings
-                        for s in data:
-                            self.server_list.addItem(s)
-                    else:
-                        # New format: {servers: [...], creds: [...]}
-                        for s in data.get('servers', []):
-                            self.server_list.addItem(s)
-                        for c in data.get('creds', []):
-                            key = (c['host'], c['port'], c['user'])
-                            self._server_creds[key] = c.get('password', '')
+            data = self._servers_cfg()
+            servers = data.get('servers')
+            for s in (servers if isinstance(servers, list) else ()):
+                if isinstance(s, str):
+                    self.server_list.addItem(s)
+            remembered = safe_store.pick(data, 'auto_reconnect', True, bool, label=self._SERVERS_LABEL)
+            box = getattr(self, 'auto_reconnect_cb', None)
+            if box is not None and box.isChecked() != remembered:
+                box.blockSignals(True)
+                box.setChecked(remembered)
+                box.blockSignals(False)
+            creds = data.get('creds')
+            for c in (creds if isinstance(creds, list) else ()):
+                try:
+                    key = (c['host'], c['port'], c['user'])
+                    self._server_creds[key] = c.get('password', '')
+                except (KeyError, TypeError, AttributeError):
+                    continue        # one bad saved login, not all of them
         except Exception:
             pass
 
@@ -1967,6 +1985,9 @@ class MissionsTab(QWidget):
     def _preset_path(self):
         return str(self.runtime.path("wolfrat_rotations.json"))
 
+    _PRESETS_LABEL = "Your saved map lists (wolfrat_rotations.json)"
+    _TAB_LABEL = "Missions tab settings (wolfrat_missions_tab.json)"
+
     # ---- The tab's own small settings file (review-1215) ----
     # 05 A10: the TAC tick box; 05 A7: the note of the playing map's old row
     # kept at the top after a Replace (it used to live in memory only, so a
@@ -1976,18 +1997,11 @@ class MissionsTab(QWidget):
         return str(self.runtime.path("wolfrat_missions_tab.json"))
 
     def _load_leftover(self):
-        self._tab_settings = {}
-        try:
-            path = self._tab_settings_path()
-            if os.path.exists(path):
-                with open(path, encoding="utf-8-sig") as f:
-                    data = json.load(f)
-                if isinstance(data, dict):
-                    self._tab_settings = data
-        except Exception:
-            self._tab_settings = {}
-        if not isinstance(self._tab_settings.get("prefer_tac", True), bool):
-            self._tab_settings["prefer_tac"] = True
+        # safe_store: BOM-tolerant, a damaged file kept aside + the owner told.
+        self._tab_settings = dict(safe_store.load_data(
+            self._tab_settings_path(), label=self._TAB_LABEL) or {})
+        self._tab_settings["prefer_tac"] = safe_store.pick(
+            self._tab_settings, "prefer_tac", True, bool, label=self._TAB_LABEL)
         note = self._tab_settings.get("kept_row")
         try:
             if isinstance(note, dict) and note.get("after"):
@@ -2003,20 +2017,11 @@ class MissionsTab(QWidget):
             self._leftover = None
 
     def _save_tab_settings(self):
-        path = "wolfrat_missions_tab.json"
         try:
             path = self._tab_settings_path()
-            tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self._tab_settings, f, indent=2)
-            os.replace(tmp, path)
-            return True
-        except Exception as error:
-            try:
-                self.server._log(f"[MISSIONS] Could not save {os.path.basename(path)}: {error}")
-            except Exception:
-                pass
+        except Exception:   # a tab built without __init__ (tests)
             return False
+        return safe_store.save(path, self._tab_settings, label=self._TAB_LABEL)
 
     def _store_leftover(self):
         """Write the kept-row note (or its absence) to disk. A stale note is
@@ -2040,21 +2045,31 @@ class MissionsTab(QWidget):
         self._tab_settings["prefer_tac"] = value
         self._save_tab_settings()
 
-    def _load_presets(self):
-        try:
-            path = self._preset_path()
-            if os.path.exists(path):
-                with open(path) as f:
-                    self._presets = json.load(f)
-        except Exception:
-            pass
 
-    def _save_presets(self):
-        try:
-            with open(self._preset_path(), 'w') as f:
-                json.dump(self._presets, f, indent=2)
-        except Exception:
-            pass
+    def _load_presets(self):
+        # safe_store: BOM-tolerant, a damaged file kept aside + the owner told,
+        # one bad list skipped (review-1215 05-missions P1, 17-core pattern 1).
+        data = safe_store.load_data(self._preset_path(), label=self._PRESETS_LABEL)
+        self._presets = {str(name): maps for name, maps in data.items() if isinstance(maps, list)}
+
+    def _save_presets(self) -> bool:
+        def adopt(merged):
+            self._presets = {str(n): m for n, m in merged.items() if isinstance(m, list)}
+            try:
+                for name in self._presets:
+                    if self.preset_combo.findText(name) < 0:
+                        self.preset_combo.addItem(name)
+            except Exception:
+                pass
+        ok = safe_store.save(self._preset_path(), self._presets, label=self._PRESETS_LABEL,
+                             merge=safe_store.merge3, adopt=adopt)
+        if not ok:
+            try:
+                self.server._log("Could not save the map lists file (wolfrat_rotations.json); "
+                                 "see the log for why.")
+            except Exception:
+                pass
+        return ok
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
@@ -5057,34 +5072,44 @@ class SettingsTab(QWidget):
 
     # ---- Vote settings ----
 
+    def _vote_skip_values(self):
+        """The vote / skip values: the Mods tab's (it owns wolfrat_mods.json and
+        has already checked each value), else the file, field by field."""
+        mods = self.mods_tab
+        if mods is not None:
+            return (mods._vote_enabled, mods._vote_threshold, mods._skip_enabled, mods._skip_threshold)
+        cfg = safe_store.peek(self.runtime.path("wolfrat_mods.json"))
+        label = "Your moderators and ranks (wolfrat_mods.json)"
+        return (safe_store.pick(cfg, 'vote_enabled', True, bool, label=label),
+                safe_store.pick(cfg, 'vote_threshold', 51, int, lo=51, hi=90, label=label),
+                safe_store.pick(cfg, 'skip_enabled', True, bool, label=label),
+                safe_store.pick(cfg, 'skip_threshold', 51, int, lo=51, hi=90, label=label))
+
+    def _save_mods_file(self, kind):
+        """Vote / skip changes are saved by the Mods tab with everything else in
+        wolfrat_mods.json (one writer, safe_store: review-1215 06 / 11-mods 3.6)."""
+        if self.mods_tab is not None:
+            if kind == 'vote':
+                self.mods_tab._vote_enabled = self.vote_enabled_cb.isChecked()
+                self.mods_tab._vote_threshold = self.vote_threshold_spin.value()
+            else:
+                self.mods_tab._skip_enabled = self.skip_enabled_cb.isChecked()
+                self.mods_tab._skip_threshold = self.skip_threshold_spin.value()
+            self.mods_tab._save_config()
+
     def load_vote_settings(self):
         """Load vote settings from mods config. Called on init."""
+        vote_on, vote_at, _skip_on, _skip_at = self._vote_skip_values()
+        self._loading = True
         try:
-            path = self.runtime.path("wolfrat_mods.json")
-            if os.path.exists(path):
-                with open(path) as f:
-                    cfg = json.load(f)
-                    self._loading = True
-                    self.vote_enabled_cb.setChecked(cfg.get('vote_enabled', True))
-                    self.vote_threshold_spin.setValue(cfg.get('vote_threshold', 51))
-                    self._loading = False
-        except Exception:
-            pass
+            self.vote_enabled_cb.setChecked(vote_on)
+            self.vote_threshold_spin.setValue(vote_at)
+        finally:
+            self._loading = False
 
     def _save_vote_settings(self):
         """Save vote settings to mods config."""
-        try:
-            path = self.runtime.path("wolfrat_mods.json")
-            cfg = {}
-            if os.path.exists(path):
-                with open(path) as f:
-                    cfg = json.load(f)
-            cfg['vote_enabled'] = self.vote_enabled_cb.isChecked()
-            cfg['vote_threshold'] = self.vote_threshold_spin.value()
-            with open(path, 'w') as f:
-                json.dump(cfg, f, indent=2)
-        except Exception:
-            pass
+        self._save_mods_file('vote')
 
     def _on_vote_enabled_changed(self, state):
         if self._loading:
@@ -5131,32 +5156,17 @@ class SettingsTab(QWidget):
 
     def load_skip_settings(self):
         """Load skip vote settings from mods config. Called on init."""
+        _vote_on, _vote_at, skip_on, skip_at = self._vote_skip_values()
+        self._loading = True
         try:
-            path = self.runtime.path("wolfrat_mods.json")
-            if os.path.exists(path):
-                with open(path) as f:
-                    cfg = json.load(f)
-                    self._loading = True
-                    self.skip_enabled_cb.setChecked(cfg.get('skip_enabled', True))
-                    self.skip_threshold_spin.setValue(cfg.get('skip_threshold', 51))
-                    self._loading = False
-        except Exception:
-            pass
+            self.skip_enabled_cb.setChecked(skip_on)
+            self.skip_threshold_spin.setValue(skip_at)
+        finally:
+            self._loading = False
 
     def _save_skip_settings(self):
         """Save skip vote settings to mods config."""
-        try:
-            path = self.runtime.path("wolfrat_mods.json")
-            cfg = {}
-            if os.path.exists(path):
-                with open(path) as f:
-                    cfg = json.load(f)
-            cfg['skip_enabled'] = self.skip_enabled_cb.isChecked()
-            cfg['skip_threshold'] = self.skip_threshold_spin.value()
-            with open(path, 'w') as f:
-                json.dump(cfg, f, indent=2)
-        except Exception:
-            pass
+        self._save_mods_file('skip')
 
     def _on_skip_enabled_changed(self, state):
         if self._loading:
@@ -5250,20 +5260,32 @@ class ChatBotTab(QWidget):
     def _chat_config_path(self):
         return str(self.runtime.path("wolfrat_chat.json"))
 
+    _CHAT_LABEL = "Chat Bot settings (wolfrat_chat.json)"
+
     def _load_chat_config(self):
-        import json
-        import os
-        try:
-            path = self._chat_config_path()
-            if os.path.exists(path):
-                with open(path) as f:
-                    return json.load(f)
-        except Exception:
-            pass
-        return {}
+        """safe_store + one check per value (review-1215 08-chat-bot 3.6,
+        17-core pattern 1): a damaged file is kept aside and the owner told; a
+        wrong value falls back to its own default instead of stopping WolfRAT."""
+        cfg = safe_store.load_data(self._chat_config_path(), label=self._CHAT_LABEL)
+        label = self._CHAT_LABEL
+        out = dict(cfg)
+        for key, default, kind, lo, hi in (('extended_chat', False, bool, None, None),
+                                           ('coop_block_swaps', True, bool, None, None),
+                                           ('auto_swap_enabled', True, bool, None, None),
+                                           ('swap_trigger', '!switch', str, None, None),
+                                           ('spam_enabled', True, bool, None, None),
+                                           ('spam_msg_count', 6, int, 3, 20),
+                                           ('spam_seconds', 5, int, 2, 20)):
+            if key in cfg:
+                out[key] = safe_store.pick(cfg, key, default, kind, lo=lo, hi=hi, label=label)
+        words = cfg.get('bad_words', {})
+        if not isinstance(words, dict):
+            safe_store.pick(cfg, 'bad_words', {}, dict, label=label)      # logs it
+            words = {}
+        out['bad_words'] = {str(w): str(a) for w, a in words.items() if isinstance(a, str)}
+        return out
 
     def _save_chat_config(self):
-        import json
         try:
             cfg = self._chat_config.copy() if hasattr(self, '_chat_config') else {}
             if hasattr(self, 'auto_swap_cb'):
@@ -5281,10 +5303,9 @@ class ChatBotTab(QWidget):
                 cfg['spam_seconds'] = self.spam_time_spin.value()
             cfg['bad_words'] = dict(self.bad_words)
             self._chat_config = cfg
-            with open(self._chat_config_path(), 'w') as f:
-                json.dump(cfg, f, indent=2)
         except Exception:
-            pass
+            return
+        safe_store.save(self._chat_config_path(), cfg, label=self._CHAT_LABEL)
 
     def _long_chat_toggled(self, on):
         set_extended_chat(on)
@@ -5920,25 +5941,29 @@ class MessagesTab(QWidget):
     def _config_path(self):
         return str(self.runtime.path("wolfrat_messages.json"))
 
+    _MESSAGES_LABEL = "Messages settings (wolfrat_messages.json)"
+
     def _load_config(self):
-        try:
-            path = self._config_path()
-            if os.path.exists(path):
-                with open(path) as f:
-                    cfg = json.load(f)
-                    self._recurring_messages = cfg.get('recurring', [])
-                    self._welcome_enabled = cfg.get('welcome_enabled', False)
-                    self._welcome_message = cfg.get('welcome_msg', self._welcome_message)
-                    self._seen_players = set(cfg.get('seen_players', []))
-                    self._kd_enabled = cfg.get('kd_enabled', True)
-                    self._recurring_interval_idx = cfg.get('recurring_interval_idx', 2)
-                    self._recurring_running = cfg.get('recurring_running', False)
-                    self._country_enabled = bool(cfg.get('country_enabled', False))
-                    self._country_message = cfg.get('country_msg') or self._country_message
-                    self._country_vpn_enabled = bool(cfg.get('country_vpn_enabled', False))
-                    self._country_vpn_message = cfg.get('country_vpn_msg') or self._country_vpn_message
-        except Exception:
-            pass
+        """safe_store + one check per value (review-1215 09-messages 3 / 4,
+        17-core pattern 1): a damaged file is kept aside and the owner told
+        (the start-up save waits for that message); one wrong value falls back
+        to its own default and the rest are kept."""
+        cfg = safe_store.load_data(self._config_path(), label=self._MESSAGES_LABEL)
+        if not cfg:
+            return
+        label = self._MESSAGES_LABEL
+        pick = safe_store.pick
+        self._recurring_messages = safe_store.str_list(cfg.get('recurring'))
+        self._welcome_enabled = pick(cfg, 'welcome_enabled', False, bool, label=label)
+        self._welcome_message = pick(cfg, 'welcome_msg', self._welcome_message, str, label=label)
+        self._seen_players = set(safe_store.str_list(cfg.get('seen_players')))
+        self._kd_enabled = pick(cfg, 'kd_enabled', True, bool, label=label)
+        self._recurring_interval_idx = pick(cfg, 'recurring_interval_idx', 2, int, lo=0, hi=5, label=label)
+        self._recurring_running = pick(cfg, 'recurring_running', False, bool, label=label)
+        self._country_enabled = pick(cfg, 'country_enabled', False, bool, label=label)
+        self._country_message = pick(cfg, 'country_msg', '', str, label=label) or self._country_message
+        self._country_vpn_enabled = pick(cfg, 'country_vpn_enabled', False, bool, label=label)
+        self._country_vpn_message = pick(cfg, 'country_vpn_msg', '', str, label=label) or self._country_vpn_message
 
     def _save_config(self):
         try:
@@ -5950,7 +5975,7 @@ class MessagesTab(QWidget):
                 'recurring': self._recurring_messages,
                 'welcome_enabled': self._welcome_enabled,
                 'welcome_msg': self._welcome_message,
-                'seen_players': list(self._seen_players),
+                'seen_players': sorted(self._seen_players),
                 'kd_enabled': self._kd_enabled,
                 'recurring_interval_idx': interval_idx,
                 'recurring_running': is_running,
@@ -5959,10 +5984,9 @@ class MessagesTab(QWidget):
                 'country_vpn_enabled': self._country_vpn_enabled,
                 'country_vpn_msg': self._country_vpn_message,
             }
-            with open(self._config_path(), 'w') as f:
-                json.dump(cfg, f, indent=2)
         except Exception:
-            pass
+            return
+        safe_store.save(self._config_path(), cfg, label=self._MESSAGES_LABEL)
 
     def _build_ui(self):
         # Three pages (Dale, 2026-11-21: "split that ... rather than having to
@@ -6422,60 +6446,77 @@ class SpreeTab(QWidget):
     def _config_path(self):
         return str(self.runtime.path("wolfrat_sprees.json"))
 
+    _SPREES_LABEL = "Sprees settings (wolfrat_sprees.json)"
+
     def _load_config(self):
-        import os
-        import json
-        try:
-            path = self._config_path()
-            if os.path.exists(path):
-                with open(path) as f:
-                    cfg = json.load(f)
-                    self._spree_enabled = cfg.get('spree_enabled', True)
-                    self._first_blood_enabled = cfg.get('first_blood_enabled', True)
-                    self._zone_capture_enabled = cfg.get('zone_capture_enabled', True)
-                    self._zone_line_player = str(cfg.get('zone_line_player', self._zone_line_player))
-                    self._zone_line_team = str(cfg.get('zone_line_team', self._zone_line_team))
-                    self._lead_enabled = cfg.get('lead_enabled', True)
-                    lines = [str(x).strip() for x in (cfg.get('lead_lines') or []) if str(x).strip()]
-                    if lines:
-                        self._lead_lines = lines
-                    for mode, on in (cfg.get('score_lead_enabled') or {}).items():
-                        if mode in self._score_lead_enabled:
-                            self._score_lead_enabled[mode] = bool(on)
-                    for mode, mode_lines in (cfg.get('score_lead_lines') or {}).items():
-                        mode_lines = [str(x).strip() for x in (mode_lines or []) if str(x).strip()]
-                        if mode in self._score_lead_lines and mode_lines:
-                            self._score_lead_lines[mode] = mode_lines
-                    self._score_first_enabled = bool(cfg.get('score_first_enabled', True))
-                    for mode, line in (cfg.get('score_first_lines') or {}).items():
-                        if mode in self._score_first_lines and str(line).strip():
-                            self._score_first_lines[mode] = str(line).strip()
-                    raw_thresholds = cfg.get('spree_thresholds', None)
-                    if raw_thresholds is not None:
-                        self._spree_thresholds = {int(k): v for k, v in raw_thresholds.items()}
-                    self._spree_end_enabled = bool(cfg.get('spree_end_enabled', True))
-                    try:
-                        self._spree_end_min = max(1, int(cfg.get('spree_end_min', self._spree_end_min)))
-                    except (TypeError, ValueError):
-                        pass
-                    self._spree_end_with_killer = (str(cfg.get('spree_end_with_killer', '')).strip()
-                                                   or self._spree_end_with_killer)
-                    self._spree_end_without = (str(cfg.get('spree_end_without', '')).strip()
-                                               or self._spree_end_without)
-            else:
-                old_path = os.path.join(os.path.dirname(path), 'wolfrat_messages.json')
-                if os.path.exists(old_path):
-                    with open(old_path) as f:
-                        old_cfg = json.load(f)
-                        if 'spree_enabled' in old_cfg:
-                            self._spree_enabled = old_cfg['spree_enabled']
-                        if 'spree_thresholds' in old_cfg:
-                            self._spree_thresholds = {int(k): v for k, v in old_cfg['spree_thresholds'].items()}
-        except Exception:
-            pass
+        """safe_store + one check per value (review-1215 10-sprees 2 / 9,
+        17-core pattern 1): a damaged file is kept aside and the owner told;
+        one wrong value falls back to its own default and the keys after it
+        still load."""
+        path = self._config_path()
+        label = self._SPREES_LABEL
+        pick = safe_store.pick
+        if not os.path.exists(path) and not os.path.exists(path + ".bak"):
+            # First run after the split: the old wolfrat_messages.json held the sprees.
+            old_cfg = safe_store.peek(os.path.join(os.path.dirname(path), 'wolfrat_messages.json'))
+            if isinstance(old_cfg, dict):
+                self._spree_enabled = pick(old_cfg, 'spree_enabled', self._spree_enabled, bool, label=label)
+                self._spree_thresholds = self._clean_thresholds(old_cfg.get('spree_thresholds'))
+            return
+        cfg = safe_store.load_data(path, label=label)
+        if not cfg:
+            return
+        self._spree_enabled = pick(cfg, 'spree_enabled', True, bool, label=label)
+        self._first_blood_enabled = pick(cfg, 'first_blood_enabled', True, bool, label=label)
+        self._zone_capture_enabled = pick(cfg, 'zone_capture_enabled', True, bool, label=label)
+        self._zone_line_player = pick(cfg, 'zone_line_player', self._zone_line_player, str, label=label)
+        self._zone_line_team = pick(cfg, 'zone_line_team', self._zone_line_team, str, label=label)
+        self._lead_enabled = pick(cfg, 'lead_enabled', True, bool, label=label)
+        lines = [x.strip() for x in safe_store.str_list(cfg.get('lead_lines')) if x.strip()]
+        if lines:
+            self._lead_lines = lines
+        modes = cfg.get('score_lead_enabled')
+        for mode, on in (modes.items() if isinstance(modes, dict) else ()):
+            if mode in self._score_lead_enabled and isinstance(on, bool):
+                self._score_lead_enabled[mode] = on
+        modes = cfg.get('score_lead_lines')
+        for mode, mode_lines in (modes.items() if isinstance(modes, dict) else ()):
+            mode_lines = [x.strip() for x in safe_store.str_list(mode_lines) if x.strip()]
+            if mode in self._score_lead_lines and mode_lines:
+                self._score_lead_lines[mode] = mode_lines
+        self._score_first_enabled = pick(cfg, 'score_first_enabled', True, bool, label=label)
+        modes = cfg.get('score_first_lines')
+        for mode, line in (modes.items() if isinstance(modes, dict) else ()):
+            if mode in self._score_first_lines and isinstance(line, str) and line.strip():
+                self._score_first_lines[mode] = line.strip()
+        if cfg.get('spree_thresholds') is not None:
+            self._spree_thresholds = self._clean_thresholds(cfg.get('spree_thresholds'))
+        self._spree_end_enabled = pick(cfg, 'spree_end_enabled', True, bool, label=label)
+        self._spree_end_min = pick(cfg, 'spree_end_min', self._spree_end_min, int, lo=1, label=label)
+        self._spree_end_with_killer = (pick(cfg, 'spree_end_with_killer', '', str, label=label).strip()
+                                       or self._spree_end_with_killer)
+        self._spree_end_without = (pick(cfg, 'spree_end_without', '', str, label=label).strip()
+                                   or self._spree_end_without)
+
+    def _clean_thresholds(self, raw):
+        """{kills: line}: a step whose count or line is not usable is left out
+        (a line edited to a number gave a crash box every few seconds)."""
+        if not isinstance(raw, dict):
+            return dict(self._spree_thresholds)
+        out = {}
+        for k, v in raw.items():
+            try:
+                kills = int(k)
+            except (TypeError, ValueError):
+                continue
+            if kills > 0 and isinstance(v, str):
+                out[kills] = v
+        if len(out) != len(raw):
+            safe_store.pick({'spree_thresholds': None}, 'spree_thresholds', {}, dict,
+                            label=self._SPREES_LABEL)      # one log line
+        return out if out or not raw else dict(self._spree_thresholds)
 
     def _save_config(self):
-        import json
         try:
             cfg = {
                 'spree_enabled': self._spree_enabled,
@@ -6495,10 +6536,9 @@ class SpreeTab(QWidget):
                 'spree_end_with_killer': self._spree_end_with_killer,
                 'spree_end_without': self._spree_end_without,
             }
-            with open(self._config_path(), 'w') as f:
-                json.dump(cfg, f, indent=2)
         except Exception:
-            pass
+            return
+        safe_store.save(self._config_path(), cfg, label=self._SPREES_LABEL)
 
     def _build_ui(self):
         # Two pages (Dale, 2026-09-22): the kill-spree announcer as it always
@@ -7570,22 +7610,31 @@ class MissionsStore:
     def _path(self):
         return str(self.runtime.path("wolfrat_missions.json"))
 
+    _LABEL = "The map list cache (wolfrat_missions.json)"
+
     def _load(self):
-        try:
-            p = self._path()
-            if os.path.exists(p):
-                with open(p) as f:
-                    self._data = json.load(f)
-        except Exception:
-            pass
+        # safe_store (review-1215 17-core pattern 1): a damaged file is kept
+        # aside; a list where a group belongs no longer stops WolfRAT opening.
+        data = safe_store.load_data(self._path(), label=self._LABEL)
+        for key in ('rotation', 'available'):
+            value = data.get(key)
+            if key in data and not isinstance(value, list):
+                safe_store.pick(data, key, [], list, label=self._LABEL)      # one log line
+            data[key] = ([m for m in value if isinstance(m, dict) and isinstance(m.get('file'), str)
+                          and isinstance(m.get('name'), str)] if isinstance(value, list) else [])
+        data.setdefault('updated', None)
+        self._data = data
+        self._saved_body = None
 
     def _save(self):
-        try:
-            self._data['updated'] = time.strftime('%Y-%m-%dT%H:%M:%S')
-            with open(self._path(), 'w') as f:
-                json.dump(self._data, f, indent=2)
-        except Exception:
-            pass
+        # Written only when the maps changed, not on every poll (review-1215
+        # 05-missions: ~17,000 writes a day).
+        body = {k: v for k, v in self._data.items() if k != 'updated'}
+        if body == getattr(self, '_saved_body', None):
+            return
+        self._data['updated'] = time.strftime('%Y-%m-%dT%H:%M:%S')
+        if safe_store.save(self._path(), self._data, label=self._LABEL):
+            self._saved_body = json.loads(json.dumps(body))
 
     @staticmethod
     def _clean(raw):
@@ -8008,27 +8057,27 @@ class ModsTab(QWidget):
     def _config_path(self):
         return str(self.runtime.path("wolfrat_mods.json"))
 
+    _MODS_LABEL = "Your moderators and ranks (wolfrat_mods.json)"
+
     def _load_config(self):
-        try:
-            path = self._config_path()
-            if os.path.exists(path):
-                with open(path) as f:
-                    cfg = json.load(f)
-                    self.roster = ModRoster.from_config(cfg)
-                    self._vote_enabled = cfg.get('vote_enabled', True)
-                    self._vote_threshold = cfg.get('vote_threshold', 51)
-                    self._skip_enabled = cfg.get('skip_enabled', True)
-                    self._skip_threshold = cfg.get('skip_threshold', 51)
-        except Exception:
-            pass
+        # safe_store (review-1215 11-mods 3.6, 17-core pattern 1): a damaged
+        # file is kept aside and the owner told; one wrong vote value falls
+        # back to its own default.  The Settings tab's vote / skip boxes read
+        # and write through this tab, so the file has one writer.
+        cfg = safe_store.load_data(self._config_path(), label=self._MODS_LABEL,
+                                   check=lambda d: (ModRoster.from_config(d), None)[1])
+        if not cfg:
+            return
+        self.roster = ModRoster.from_config(cfg)
+        label = self._MODS_LABEL
+        self._vote_enabled = safe_store.pick(cfg, 'vote_enabled', True, bool, label=label)
+        self._vote_threshold = safe_store.pick(cfg, 'vote_threshold', 51, int, lo=51, hi=90, label=label)
+        self._skip_enabled = safe_store.pick(cfg, 'skip_enabled', True, bool, label=label)
+        self._skip_threshold = safe_store.pick(cfg, 'skip_threshold', 51, int, lo=51, hi=90, label=label)
 
     def _save_config(self):
-        try:
-            cfg = {**self.roster.to_config(), 'vote_enabled': self._vote_enabled, 'vote_threshold': self._vote_threshold, 'skip_enabled': self._skip_enabled, 'skip_threshold': self._skip_threshold}
-            with open(self._config_path(), 'w') as f:
-                json.dump(cfg, f, indent=2)
-        except Exception:
-            pass
+        cfg = {**self.roster.to_config(), 'vote_enabled': self._vote_enabled, 'vote_threshold': self._vote_threshold, 'skip_enabled': self._skip_enabled, 'skip_threshold': self._skip_threshold}
+        return safe_store.save(self._config_path(), cfg, label=self._MODS_LABEL)
 
     def _build_ui(self):
         layout = QHBoxLayout(self)
@@ -9527,6 +9576,8 @@ class ModsTab(QWidget):
 class MapVotingTab(QWidget):
     """End-of-match map voting management."""
 
+    _RP_LABEL = "Map Voting settings (wolfrat_recently_played.json)"
+
     def __init__(
         self,
         server: ServerManager,
@@ -9580,72 +9631,54 @@ class MapVotingTab(QWidget):
         self._recently_played_file = str(
             self.runtime.path("wolfrat_recently_played.json")
         )
-        try:
-            if os.path.exists(self._recently_played_file):
-                with open(self._recently_played_file, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                    if isinstance(data, dict):
-                        self._recently_played = data.get('recently_played', [])
-                        self._current_map = data.get('current_map')
-                        self._match_start_time = data.get('match_start_time', 0)
-                        self._reset_pool_pct = data.get('reset_pool_pct', 50)
-                        self._vote_choices = data.get('vote_choices', 3)
-                        self._voting_enabled = data.get('voting_enabled', True)
-                        self._match_duration = data.get('match_duration', 30)
-                        self._trigger_mins = data.get('trigger_mins', 3)
-                        self._vote_duration = data.get('vote_duration', 2)
-                        self._min_players = vote_rules.clamp_min_players(
-                            data.get('min_players', vote_rules.DEFAULT_MIN_PLAYERS)
-                        )
-                        self._mode_rules = vote_rules.rules_from_json(
-                            data.get('mode_rules')
-                        )
-                        self._zone_rule = bool(data.get('zone_rule', False))
-                        self._coop_rule = bool(data.get('coop_rule', True))
-                        try:
-                            self._coop_objectives_left = max(1, min(7, int(data.get('coop_objectives_left', 1))))
-                        except (TypeError, ValueError):
-                            self._coop_objectives_left = 1
-                        self._coop_minutes_enabled = bool(data.get('coop_minutes_enabled', False))
-                        self._coop_ai_enabled = bool(data.get('coop_ai_enabled', False))
-                        try:
-                            self._coop_minutes = max(1, min(240, int(data.get('coop_minutes', vote_rules.DEFAULT_MINUTES_IN))))
-                            self._coop_ai_pct = max(1, min(99, int(data.get('coop_ai_pct', 25))))
-                        except (TypeError, ValueError):
-                            pass
-                    elif isinstance(data, list):
-                        self._recently_played = data
-                        self._current_map = None
-                        self._match_start_time = 0
-                        self._reset_pool_pct = 50
-                        self._vote_choices = 3
-                        self._voting_enabled = True
-                        self._match_duration = 30
-                        self._trigger_mins = 3
-                        self._vote_duration = 2
-                        self._min_players = vote_rules.DEFAULT_MIN_PLAYERS
-            else:
-                self._recently_played = []
-                self._current_map = None
-                self._match_start_time = 0
-                self._reset_pool_pct = 50
-                self._vote_choices = 3
-                self._voting_enabled = True
-                self._match_duration = 30
-                self._trigger_mins = 3
-                self._vote_duration = 2
+        # safe_store + one check per value (review-1215 13-map-voting 4,
+        # 17-core pattern 1): a damaged file is kept aside and the owner told;
+        # a wrong value falls back to its own default instead of stopping
+        # WolfRAT opening; the rest of the settings still load.
+        self._recently_played = []
+        self._current_map = None
+        self._match_start_time = 0
+        self._reset_pool_pct = 50
+        self._vote_choices = 3
+        self._voting_enabled = True
+        self._match_duration = 30
+        self._trigger_mins = 3
+        self._vote_duration = 2
+        self._min_players = vote_rules.DEFAULT_MIN_PLAYERS
+        data = safe_store.load_data(self._recently_played_file, label=self._RP_LABEL,
+                                    expect=(dict, list))
+        if isinstance(data, list):                    # oldest format: just the list
+            data = {'recently_played': data}
+        label = self._RP_LABEL
+        pick = safe_store.pick
+        if data:
+            self._recently_played = safe_store.str_list(data.get('recently_played'))
+            current = data.get('current_map')
+            self._current_map = current if isinstance(current, str) else None
+            self._match_start_time = pick(data, 'match_start_time', 0, float, lo=0, label=label)
+            self._reset_pool_pct = pick(data, 'reset_pool_pct', 50, int, lo=20, hi=100, label=label)
+            self._vote_choices = pick(data, 'vote_choices', 3, int, lo=2, hi=5, label=label)
+            self._voting_enabled = pick(data, 'voting_enabled', True, bool, label=label)
+            self._match_duration = pick(data, 'match_duration', 30, int, lo=1, hi=120, label=label)
+            self._trigger_mins = pick(data, 'trigger_mins', 3, int, lo=1, hi=20, label=label)
+            self._vote_duration = pick(data, 'vote_duration', 2, int, lo=1, hi=10, label=label)
+            try:
+                self._min_players = vote_rules.clamp_min_players(
+                    pick(data, 'min_players', vote_rules.DEFAULT_MIN_PLAYERS, int, label=label))
+            except Exception:
                 self._min_players = vote_rules.DEFAULT_MIN_PLAYERS
-        except Exception:
-            self._recently_played = []
-            self._current_map = None
-            self._match_start_time = 0
-            self._reset_pool_pct = 50
-            self._vote_choices = 3
-            self._voting_enabled = True
-            self._match_duration = 30
-            self._trigger_mins = 3
-            self._vote_duration = 2
-            self._min_players = vote_rules.DEFAULT_MIN_PLAYERS
+            try:
+                self._mode_rules = vote_rules.rules_from_json(data.get('mode_rules'))
+            except Exception:
+                pick(data, 'mode_rules', None, dict, label=label)          # one log line
+            self._zone_rule = pick(data, 'zone_rule', False, bool, label=label)
+            self._coop_rule = pick(data, 'coop_rule', True, bool, label=label)
+            self._coop_objectives_left = pick(data, 'coop_objectives_left', 1, int, lo=1, hi=7, label=label)
+            self._coop_minutes_enabled = pick(data, 'coop_minutes_enabled', False, bool, label=label)
+            self._coop_ai_enabled = pick(data, 'coop_ai_enabled', False, bool, label=label)
+            self._coop_minutes = pick(data, 'coop_minutes', vote_rules.DEFAULT_MINUTES_IN, int,
+                                      lo=1, hi=240, label=label)
+            self._coop_ai_pct = pick(data, 'coop_ai_pct', 25, int, lo=1, hi=99, label=label)
 
         self._build_ui()
 
@@ -10092,10 +10125,9 @@ class MapVotingTab(QWidget):
                                     else self._coop_ai_enabled),
                 'coop_ai_pct': self.coop_ai_spin.value() if hasattr(self, 'coop_ai_spin') else self._coop_ai_pct,
             }
-            with open(self._recently_played_file, 'w', encoding='utf-8') as f:
-                json.dump(data, f)
         except Exception:
-            pass
+            return
+        safe_store.save(self._recently_played_file, data, label=self._RP_LABEL, indent=None)
 
     def on_missions_updated(self, missions):
         import time
@@ -11318,16 +11350,25 @@ class WebAdminTab(QWidget):
     def _get_config_path(self):
         return str(self.runtime.path("wolfrat_web.json"))
 
+    _WEB_LABEL = "Web Admin settings and paired phones (wolfrat_web.json)"
+
     def _load_config(self):
-        cfg = {}
-        try:
-            if os.path.exists(self._config_path):
-                with open(self._config_path, 'r', encoding='utf-8') as f:
-                    cfg = json.load(f)
-        except Exception:
-            cfg = {}
-        if not isinstance(cfg, dict):
-            cfg = {}
+        # safe_store + one check per value (review-1215 15-web-admin 8,
+        # 17-core pattern 1): a damaged file is kept aside and the owner told
+        # (paired phones can be read back from the kept copy); a wrong value
+        # falls back to its own default instead of stopping the tab.
+        cfg = safe_store.load_data(self._config_path, label=self._WEB_LABEL)
+        label = self._WEB_LABEL
+        pick = safe_store.pick
+        for key, default, kind, lo, hi in (('web_enabled', False, bool, None, None),
+                                           ('web_port', 8070, int, 1024, 65535),
+                                           ('web_username', 'admin', str, None, None),
+                                           ('web_token', '', str, None, None),
+                                           ('web_allow_internet', False, bool, None, None),
+                                           ('web_phone_address', '', str, None, None),
+                                           ('devices', [], list, None, None)):
+            if key in cfg:
+                cfg[key] = pick(cfg, key, default, kind, lo=lo, hi=hi, label=label)
         if 'web_allow_internet' not in cfg:
             # New installs: this network only. An install that already had
             # Web Admin on keeps taking phones from the internet after the update.
@@ -11337,7 +11378,7 @@ class WebAdminTab(QWidget):
 
     def _save_config(self):
         """Write wolfrat_web.json (Qt thread only; the web server's changes are
-        queued here). Written to a temporary file first, then swapped in."""
+        queued here), through safe_store (temp file + swap, .bak kept)."""
         try:
             cfg = {
                 'web_enabled': self.enable_cb.isChecked(),
@@ -11357,13 +11398,11 @@ class WebAdminTab(QWidget):
                 cfg['web_phone_address'] = phone_address
             # notify_first_joins, and web_push_vapid once it is made.
             cfg.update(self.ws.push_config())
-            temporary = self._config_path + '.tmp'
-            with open(temporary, 'w', encoding='utf-8') as f:
-                json.dump(cfg, f, indent=2)
-            os.replace(temporary, self._config_path)
-            self._config = cfg
         except Exception as error:
             wire_log(f"WEB: could not save {self._config_path}: {error}")
+            return
+        if safe_store.save(self._config_path, cfg, label=self._WEB_LABEL):
+            self._config = cfg
 
     def _apply_config(self):
         """Apply loaded config to UI widgets and start server if enabled."""
@@ -13425,6 +13464,10 @@ def start_desktop(
     app.aboutToQuit.connect(window.shutdown)
     _set_dark_title_bar(window)
     window.show()
+    # Settings files that could not be read: one non-modal message, then
+    # held saves go ahead (review-1215 17-core pattern 1).
+    from wolfrat import file_notice
+    window._file_notice = file_notice.attach(window)
     window.start()
     return window
 

@@ -29,6 +29,7 @@ from wolfrat import ban_rules as br
 from wolfrat import manual_mode
 from wolfrat import idle_rules
 from wolfrat import ip_checks
+from wolfrat import safe_store
 from wolfrat import objective_watch
 from wolfrat import zone_rules
 from wolfrat.ban_rules import BanEntry, BanList, Enforcer, KIND_IP, KIND_NAME
@@ -145,6 +146,7 @@ class BansTab(QWidget):
         self._clock = clock
         self._button_cls = button_cls
         self.admin_name = admin_name
+        self._held_said: set = set()
         self.bans = self._load_bans()
         self.history = self._load_history()
         self.enforcer = Enforcer()
@@ -186,58 +188,124 @@ class BansTab(QWidget):
         self._timer.start(30_000)
 
     # ---- files ---------------------------------------------------------------
+    # Every file goes through safe_store (review-1215 17-core pattern 1,
+    # 12-bans 3.1 / 3.7 / 3.8): a damaged file is kept as .damaged-<date> and
+    # the owner is told; a file that can't be opened is never saved over; one
+    # bad entry is skipped, not the whole list; a write happens only when
+    # something changed.  A second WolfRAT on the same folder: the ban list
+    # and the history are merged entry by entry and taken into this one.
+    _LABELS = {BANS_FILE: "Your ban list (wolfrat_bans.json)",
+               HISTORY_FILE: "Player history (wolfrat_player_history.json)",
+               CHECKS_FILE: "Connection checks (wolfrat_ip_checks.json)",
+               IDLE_FILE: "Idle kick settings (wolfrat_idle.json)"}
+
+    def _file(self, name: str) -> str:
+        return os.path.join(self._dir, name)
+
     def _load_bans(self) -> BanList:
-        try:
-            with open(os.path.join(self._dir, BANS_FILE), "r", encoding="utf-8") as handle:
-                return BanList.from_json(json.load(handle))
-        except (OSError, ValueError):
-            return BanList()
+        data = safe_store.load_data(self._file(BANS_FILE), label=self._LABELS[BANS_FILE])
+        bans = BanList.from_json(data)
+        if bans.skipped:
+            safe_store.report_value(self._LABELS[BANS_FILE], self._file(BANS_FILE),
+                                    f"{bans.skipped} ban entr{'y' if bans.skipped == 1 else 'ies'} in "
+                                    f"wolfrat_bans.json could not be read and were left out; the rest of "
+                                    f"the list loaded.")
+        return bans
 
     def _load_history(self) -> PlayerHistory:
-        try:
-            with open(os.path.join(self._dir, HISTORY_FILE), "r", encoding="utf-8") as handle:
-                return PlayerHistory.from_json(json.load(handle))
-        except (OSError, ValueError):
-            return PlayerHistory()
+        data = safe_store.load_data(self._file(HISTORY_FILE), label=self._LABELS[HISTORY_FILE])
+        history = PlayerHistory.from_json(data)
+        if history.skipped:
+            safe_store.report_value(self._LABELS[HISTORY_FILE], self._file(HISTORY_FILE),
+                                    f"{history.skipped} player record(s) in wolfrat_player_history.json "
+                                    f"could not be read and were left out; the rest loaded.")
+        return history
 
     def _load_checks(self):
-        try:
-            with open(os.path.join(self._dir, CHECKS_FILE), "r", encoding="utf-8") as handle:
-                data = json.load(handle)
-        except (OSError, ValueError):
-            data = {}
-        if not isinstance(data, dict):
-            data = {}
+        data = safe_store.load_data(self._file(CHECKS_FILE), label=self._LABELS[CHECKS_FILE])
         return ip_checks.ChecksConfig.from_json(data.get("config")), ip_checks.VerdictCache.from_json(data.get("cache"))
 
     def _load_idle(self) -> idle_rules.IdleConfig:
+        return idle_rules.IdleConfig.from_json(
+            safe_store.load_data(self._file(IDLE_FILE), label=self._LABELS[IDLE_FILE]))
+
+    def _adopt_bans(self, merged) -> None:
+        """A second WolfRAT on this folder changed the list: take its changes in."""
+        other = BanList.from_json(merged)
+        self.bans.entries[:] = other.entries
+        self.bans.whitelist[:] = other.whitelist
         try:
-            with open(os.path.join(self._dir, IDLE_FILE), "r", encoding="utf-8") as handle:
-                return idle_rules.IdleConfig.from_json(json.load(handle))
-        except (OSError, ValueError):
-            return idle_rules.IdleConfig()
+            self._refresh_ban_table()
+        except Exception:
+            pass
+
+    def _adopt_history(self, merged) -> None:
+        self.history._players = PlayerHistory.from_json(merged)._players
+
+    def _retry_locked(self) -> None:
+        """A ban / history file that could not be opened at start (another
+        program held it): read it as soon as it can be, and keep anything
+        added meanwhile."""
+        for name, load, apply in ((BANS_FILE, self._load_bans, self._adopt_loaded_bans),
+                                  (HISTORY_FILE, self._load_history, self._adopt_loaded_history)):
+            if safe_store.is_locked(self._file(name)):
+                loaded = load()
+                if not safe_store.is_locked(self._file(name)):
+                    apply(loaded)
+                    self.log(f"{self._LABELS[name]} could be read again and is back in use")
+
+    def _adopt_loaded_bans(self, loaded: BanList) -> None:
+        added = [e for e in self.bans.entries if e not in loaded.entries]
+        added_white = [e for e in self.bans.whitelist if e not in loaded.whitelist]
+        self.bans.entries[:] = loaded.entries + added
+        self.bans.whitelist[:] = loaded.whitelist + added_white
+        self._dirty = True
+        try:
+            self._refresh_ban_table()
+        except Exception:
+            pass
+
+    def _adopt_loaded_history(self, loaded: PlayerHistory) -> None:
+        for key, rec in self.history._players.items():
+            loaded._players.setdefault(key, rec)
+        self.history._players = loaded._players
+        self.history.dirty = True
+
+    @staticmethod
+    def _merge_bans(base, disk, ours):
+        if not isinstance(disk, dict):
+            return ours
+        key = lambda e: (str(e.get("kind")), str(e.get("value", "")).lower())   # noqa: E731
+        return {k: safe_store.merge_lists((base or {}).get(k) or [], disk.get(k) or [], ours.get(k) or [], key)
+                for k in ("entries", "whitelist")}
+
+    @staticmethod
+    def _merge_history(base, disk, ours):
+        if not isinstance(disk, dict):
+            return ours
+        key = lambda r: str(r.get("name", "")).lower()   # noqa: E731
+        return {"players": safe_store.merge_lists((base or {}).get("players") or [],
+                                                  disk.get("players") or [], ours.get("players") or [], key)}
 
     def save(self) -> None:
         self.verdicts.dirty = False
-        for name, payload in ((BANS_FILE, self.bans.to_json()), (HISTORY_FILE, self.history.to_json()),
-                              (CHECKS_FILE, {"config": self.checks.to_json(), "cache": self.verdicts.to_json()}),
-                              (IDLE_FILE, self.idle_cfg.to_json())):
-            path = os.path.join(self._dir, name)
-            try:
-                tmp = path + ".tmp"
-                with open(tmp, "w", encoding="utf-8") as handle:
-                    json.dump(payload, handle)
-                for attempt in range(SAVE_RETRIES):
-                    try:
-                        os.replace(tmp, path)
-                        break
-                    except PermissionError:
-                        # WinError 32: OneDrive, antivirus or a second WolfRAT has the file open for a moment
-                        if attempt == SAVE_RETRIES - 1:
-                            raise
-                        time.sleep(0.1)
-            except OSError as exc:
-                self.log(f"Could not save {name}: {exc}")
+        files = (
+            (BANS_FILE, self.bans.to_json(), self._merge_bans, self._adopt_bans),
+            (HISTORY_FILE, self.history.to_json(), self._merge_history, self._adopt_history),
+            (CHECKS_FILE, {"config": self.checks.to_json(), "cache": self.verdicts.to_json()}, None, None),
+            (IDLE_FILE, self.idle_cfg.to_json(), None, None),
+        )
+        for name, payload, merge, adopt in files:
+            if not safe_store.save(self._file(name), payload, label=self._LABELS[name], indent=None,
+                                   merge=merge, adopt=adopt):
+                if safe_store.is_locked(self._file(name)):
+                    if name not in self._held_said:
+                        self._held_said.add(name)
+                        self.log(f"Not saving {name}: it could not be read at start, so WolfRAT "
+                                 f"will not write over it (see the settings files message)")
+                else:
+                    self.log(f"Could not save {name}: the file is busy or can't be written "
+                             f"(another program may have it open)")
         self._dirty = False
         self.history.dirty = False
 
@@ -1166,6 +1234,7 @@ class BansTab(QWidget):
         self.remove_btn.setEnabled(entry is not None)
 
     def _housekeeping(self):
+        self._retry_locked()
         gone = self.bans.purge_expired(self._clock())
         if gone:
             self.log(f"{gone} expired ban(s) dropped off the list")
