@@ -38,6 +38,14 @@ GONE_SECONDS = 30.0           # no server for this long closes the round
 RESUME_SECONDS = 120.0
 TICK_EVERY, SNAP_EVERY, SAVE_EVERY = 30.0, 60.0, 15.0
 
+
+def max_deaths(gap_seconds):
+    """The most deaths a real player can take between two looks ``gap_seconds`` apart: one
+    every two seconds, plus one.  Generous on purpose: the spawn death loop of 2026-12-13 ran
+    the server's death counter up at about 46 a second (Jointops_64Hz vault 'Spawn Death
+    Loop'; review-1215 04-players fault 1).  career.py uses the same numbers."""
+    return 1 + int(max(gap_seconds, 0.0) / 2.0)
+
 # wolfrat coop_guard.GAME_TYPES
 MODES = {0x0: 'DM', 0x1: 'KOTH', 0x8: 'FM', 0x10000: 'TDM', 0x10001: 'TKOTH', 0x10002: 'AD', 0x10004: 'CTF',
          0x10008: 'FB', 0x10010: 'AAS', 0x50010: 'CAC'}
@@ -106,11 +114,15 @@ SPAN_COLUMNS = ('first_s', 'last_s', 'seconds', 'spectator_s', 'at_end', 'xp', '
 
 def open_db(path):
     db = sqlite3.connect(path, timeout=30)
-    db.execute('PRAGMA journal_mode=WAL')
-    db.execute('PRAGMA synchronous=NORMAL')
-    db.executescript(SCHEMA)
-    db.execute("INSERT OR IGNORE INTO meta VALUES ('schema_version', ?)", (str(VERSION),))
-    db.commit()
+    try:
+        db.execute('PRAGMA journal_mode=WAL')
+        db.execute('PRAGMA synchronous=NORMAL')
+        db.executescript(SCHEMA)
+        db.execute("INSERT OR IGNORE INTO meta VALUES ('schema_version', ?)", (str(VERSION),))
+        db.commit()
+    except Exception:
+        db.close()              # a damaged file is let go of, so it can be moved aside
+        raise
     return db
 
 
@@ -167,6 +179,11 @@ class Tracker:
         self.seen_between = False  # an end board or a map load has been seen, so the next round is seen from its start
         self.heartbeat = 0.0
         self.closed = None         # (id, started, ended) of the round that has just ended
+        # (server, mission, game, last counters, last look times) of a round closed while it was
+        # still running (WolfRAT closed over RESUME_SECONDS, or the server unreadable for
+        # GONE_SECONDS): when the same round is found under way again, only what was gained
+        # since is counted, never the whole board a second time (04-players fault 22).
+        self.carry = None
 
     # ---- rounds ----------------------------------------------------------------------------------
 
@@ -179,7 +196,13 @@ class Tracker:
              frame.kill_limit, VERSION))
         self.round = {'id': cur.lastrowid, 'server': frame.server, 'mission': frame.mission, 'game': frame.game,
                       'started': frame.t, 'seconds': 0.0, 'last': {}, 'spans': {}, 'saved': {}, 'names': {},
-                      'next_tick': frame.t, 'next_snap': frame.t + SNAP_EVERY, 'saved_at': frame.t}
+                      'next_tick': frame.t, 'next_snap': frame.t + SNAP_EVERY, 'saved_at': frame.t, 'seen': {}}
+        carry, self.carry = self.carry, None
+        if carry is not None and not frame.over and carry[:3] == (frame.server, frame.mission, frame.game):
+            self.round['last'] = dict(carry[3])                   # the same round goes on: count from where it stopped
+            self.round['seen'] = dict(carry[4])
+            self.log('round %d goes on from round closed earlier: only what was gained since is counted'
+                     % self.round['id'])
         self.db.commit()
         if frame.players:
             self.log('round %d opened: %s (%s)%s' % (self.round['id'], frame.mission, MODES.get(frame.game, hex(frame.game)),
@@ -194,7 +217,7 @@ class Tracker:
         at_end = {}
         if frame is not None and reason == 'round_end':
             for p in frame.players:
-                if p.state in (IN_MATCH, ON_BOARD) and p.team:
+                if p.state in (IN_MATCH, ON_BOARD) and p.team and not p.spectator:
                     at_end[p.name.lower()] = p.team
             row.update(end_seen=1, winner=frame.winner, winner_source='server', draw_flag=frame.draw,
                        end_winner=frame.end_winner, time_remaining=frame.remaining,
@@ -203,6 +226,9 @@ class Tracker:
             row.update(self._extra(frame))
         self.prev_final = dict(r['last'])
         self.seen_between = True
+        self.carry = None
+        if reason == 'server_stopped':
+            self.carry = (r['server'], r['mission'], r['game'], dict(r['last']), dict(r.get('seen') or {}))
         if not r['spans']:                                         # nobody played (an empty server cycling maps)
             for table in ('round_ticks', 'snapshots', 'round_spans'):
                 self.db.execute('DELETE FROM %s WHERE round_id = ?' % table, (r['id'],))
@@ -279,9 +305,14 @@ class Tracker:
         same = (saved['server'] == frame.server and saved['mission'] == frame.mission and saved['game'] == frame.game
                 and not frame.over and 0 <= frame.t - saved['saved_at'] <= RESUME_SECONDS)
         if same:
+            saved.setdefault('seen', {})
             self.round = saved
             self.log('round %d carried on after a restart' % saved['id'])
         else:
+            if (saved['server'] == frame.server and saved['mission'] == frame.mission and saved['game'] == frame.game
+                    and not frame.over):
+                self.carry = (saved['server'], saved['mission'], saved['game'], dict(saved.get('last') or {}),
+                              dict(saved.get('seen') or {}))
             self.db.execute('UPDATE rounds SET ended = ?, seconds = ?, end_reason = ? WHERE id = ? AND ended IS NULL',
                             (saved['saved_at'], saved['seconds'], 'collector_stopped', saved['id']))
             self.db.execute("DELETE FROM meta WHERE key = 'open_round'")
@@ -342,6 +373,7 @@ class Tracker:
         r = self.round
         t = frame.t - r['started']
         live = set()
+        seen = r.setdefault('seen', {})
         for p in frame.players:
             if p.state not in (IN_MATCH, ON_BOARD):
                 continue
@@ -351,13 +383,20 @@ class Tracker:
             now = list(p.counters) + [p.hill]
             last = r['last'].get(p.key)
             r['last'][p.key] = now
+            looked = seen.get(p.key)                               # this slot's last look, when there was one
+            seen[p.key] = frame.t
             if last is None and self.prev_final.get(p.key) == now:
                 last = now                                         # last round's board, not wiped yet: nothing gained
             elif last is None or any(now[d - 1] < last[d - 1] for d in ONLY_UP):
                 last = [0] * (COUNTERS + 1)                        # a join, a team change or a Zero Score
             gained = [a - b for a, b in zip(now, last)]
             restored = self._restored(name_lower, gained, frame.t)
-            if not p.team:
+            if looked is not None:
+                self._cap_deaths(p.name, gained, frame.t - looked)
+            if not p.team or p.spectator:
+                # team 0 = a spectator (kong.c 243877); the spectator flag the server's own alive
+                # count skips (Game_CountAlivePlayersPerTeam @0x5001C0) is taken the same way, so
+                # a spectator with a team byte left set is on no team either (04-players fault 60)
                 continue
             key = '%s|%d' % (name_lower, p.team)
             span = r['spans'].get(key)
@@ -387,9 +426,22 @@ class Tracker:
                     span['ping_max'] = max(span['ping_max'], p.ping)
         for key in [k for k in r['last'] if k not in live]:        # gone: remember what they had, for a restore
             name_lower = r['names'].pop(key, None)
+            seen.pop(key, None)
             raw = r['last'].pop(key)
             if name_lower and any(raw[d - 1] for d in ONLY_UP):
                 r['saved'][name_lower] = {'raw': raw, 'until': frame.t + 3600.0, 'back': None}
+
+    def _cap_deaths(self, name, gained, gap):
+        """Never credit a jump of the death counter that no real player can make in ``gap``
+        seconds (the spawn death loop, 2026-12-13: +414 and +636 in minutes).  The jump is
+        not counted at all; the baseline still moves on to the new value (the caller has set
+        it), so the next look starts clean.  One line in the log names it."""
+        index = NAMED['deaths'] - 1
+        jump = gained[index]
+        if jump > max_deaths(gap):
+            gained[index] = 0
+            self.log('deaths of %s jumped by %d in %.1f s: not counted (no player can die that often; '
+                     'a spawn death loop?)' % (name, jump, gap))
 
     def _restored(self, name_lower, gained, t):
         """WolfRAT has just written a leaver's old stats back: take them off what was 'gained' this second.

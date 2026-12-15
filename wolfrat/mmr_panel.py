@@ -1,4 +1,5 @@
-"""The "Match records" box in the Players tab: one tick box (on by default) and a line that
+"""The "Match records" box in the Players tab: the records tick box (on by default), the team
+play tick box, three windows (Ratings table, Maps left out, Linked names) and a line that
 always says what the collector is doing, or why it is not doing it (Dale 2026-12-11).
 
 Owns the settings file and the ``MatchCollector`` (mmr_collector.py), which runs on its own
@@ -141,13 +142,20 @@ class MatchRecordsPanel(QGroupBox):
             text = "Off: no match records are being kept."
         else:
             text = self.collector.status
+        notice = getattr(self.collector, "notice", "")
+        if notice:
+            text += "\n" + notice
         ratings = getattr(self.collector, "ratings", None)
-        if ratings is not None:
+        if ratings is not None and self._ratings() is None:
+            text += "\nRatings (MMR): none yet - not one duel has been recorded on this PC."
+        elif ratings is not None:
             known = ratings.known()
             text += "\nRatings (MMR): %d player%s rated." % (known, "" if known == 1 else "s")
             linked = ratings.linked()
             if linked:
                 text += " %d with linked names." % linked
+            if not getattr(ratings, "settled", True):
+                text += " Still settling: there are so many records that the numbers take a few rounds to stand still."
         if getattr(self.collector, "links_managed_centrally", False):
             text += ("\nUsing the global TAC MMR: the numbers, the maps left out, team play and linked names are "
                      "the hub's. The settings here count again when the box is off.")
@@ -162,18 +170,29 @@ class MatchRecordsPanel(QGroupBox):
     def mmr_reply(self, name: str):
         """The !mmr answer for ``name`` (a list of coloured lines), or None when there are no
         ratings on this PC."""
-        ratings = getattr(self.collector, "ratings", None)
+        ratings = self._ratings()
         if ratings is None:
             return None
         from wolfrat import mmr_reply
         return mmr_reply.reply(ratings, name)
 
+    def _ratings(self):
+        """The collector's ratings, or None when there are none to speak of: no records open,
+        or not one duel in them (a WolfRAT that cannot read the server).  Every place that asks
+        "are there ratings?" asks this (04-players fault 19): ``!mmr``, ``!mycmd``, the phone."""
+        usable = getattr(self.collector, "usable_ratings", None)
+        if usable is not None:
+            return usable()
+        ratings = getattr(self.collector, "ratings", None)
+        has_any = getattr(ratings, "any", None)
+        return ratings if ratings is not None and (has_any is None or has_any()) else None
+
     def has_ratings(self) -> bool:
-        return getattr(self.collector, "ratings", None) is not None
+        return self._ratings() is not None
 
     def rating_parts(self, name: str):
         """"combat 1103, team play +52" or None (the web admin's player sheet shows it)."""
-        ratings = getattr(self.collector, "ratings", None)
+        ratings = self._ratings()
         return ratings.parts_text(name) if ratings is not None else None
 
     def balance_rating(self, name: str):

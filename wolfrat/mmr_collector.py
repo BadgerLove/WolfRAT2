@@ -3,9 +3,11 @@ to goes into wolfrat_matches.db (Dale 2026-12-11: "Collector was made for WR com
 it needs to start running as part of it").
 
 This is the collector that has run beside our own server since 2026-11-29
-(Jointops_64Hz/mmr/mmr_collector.py + mmr_core.py), moved into WolfRAT.  ``mmr_core.py`` here is
-that file unchanged, so the database is the same one, table for table.  It only collects: no
-rating is worked out here.
+(Jointops_64Hz/mmr/mmr_collector.py + mmr_core.py), moved into WolfRAT.  ``mmr_core.py`` here
+started as that file, so the database is the same one, table for table (WolfRAT's copy has
+moved on since: see its own history).  The rating is worked out from these records
+(mmr_rating.py) on a second thread with its own read-only connection, so the kill reading
+never waits for it (review-1215 04-players fault 18).
 
 Read-only on the server: the process comes from ``jo_players.LocalServerPlayers`` (the server
 WolfRAT's own admin connection goes to, opened with read rights only), so nothing here can
@@ -33,12 +35,13 @@ from __future__ import annotations
 
 import math
 import os
+import sqlite3
 import struct
 import threading
 import time
 from typing import Callable, Optional
 
-from wolfrat import jo_players, mmr_alts, mmr_core, mmr_rating, mmr_teamplay, server_process
+from wolfrat import game_modes, jo_players, mmr_alts, mmr_core, mmr_rating, mmr_teamplay, server_process
 from wolfrat.mmr_rating import Ratings
 from wolfrat.memory_feed import chat_code_matches
 from wolfrat.mmr_core import COUNTERS, Frame, Player
@@ -56,6 +59,9 @@ ZONES_EVERY = 5.0                  # how often the zones held are read for the t
 JOIN_KEEP = 60.0                   # how long a player counts as having just joined (joining())
 JOIN_GAP = 5.0                     # no look at the server for this long: who is on then did not just join
 COUNT_EVERY = 30.0                 # how often the "rounds kept" number in the status is counted again
+MIN_SALT = 16                      # bytes; a shorter scrambling key is replaced (an empty one scrambles nothing)
+RATER_WAIT = 2.0                   # seconds closing waits for a rating run (it has its own connection)
+DAMAGED_RETRY = 1.0                # a damaged records file has been put aside: open the new one at once
 
 SLOT_HEAD = 0x1A4                  # up to and including the team byte
 ACTIVE, LOCAL, NETPLAYER, STATE, NAME, NAME_LEN = 4, 5, 28, 32, 40, 32
@@ -135,6 +141,7 @@ class Reader:
         self.weapons = {}
         self.ips = {}              # player key -> hash
         self.info = {}             # slot index -> (name, key, ping) from the last full look
+        self.teams = set()         # the team bytes of the players at the last full look
         self.alive, self.pending, self.spawned = {}, {}, {}
 
     def attach(self):
@@ -239,6 +246,7 @@ class Reader:
                                   1 if spectator else 0))
             info[index] = (name, key, ping)
         self.info = info
+        self.teams = {p.team for p in players}
         if len(self.ips) > 512:
             self.ips = {p.key: p.ip for p in players}
         return Frame(now, '%d:%d' % (self._port(), self.pid), mission, game, 1 if over else 0, players, winner,
@@ -352,8 +360,11 @@ class Reader:
                                killer_multi_raw=raw[named['multi_kills'] - 1], killer_knife_raw=raw[named['knife_kills'] - 1])
                 except OSError:
                     pass
-                # DM, KOTH and Flag Me put everybody on team 1: only game types with 0x10000 have teams (recorder.py)
-                same = game & 0x10000 and row['victim_team'] and row.get('killer_team') == row['victim_team']
+                # Two-team game types (game_modes.has_teams): the 0x10000 bit, and King of the Hill, a
+                # two-team battle on our servers (Dale 2026-12-15) when players are on both sides.
+                # DM and Flag Me put everybody on team 1 (recorder.py): a kill there is never a team kill.
+                same = (game_modes.has_teams(game, self.teams) and row['victim_team']
+                        and row.get('killer_team') == row['victim_team'])
                 row['how'] = 'teamkill' if same else 'kill'
             elif attacker:                          # not a player: AI, or something else with a name
                 try:
@@ -378,6 +389,19 @@ def load_salt(folder):
             f.write(os.urandom(32))
     with open(path, 'rb') as f:
         return f.read()
+
+
+def is_damaged(exc) -> bool:
+    """True for SQLite's 'file is not a database' / 'database disk image is malformed': the file
+    itself is broken, so trying again every 30 s can never help.  A locked file, a full disk or
+    a slow one are not damage."""
+    if not isinstance(exc, sqlite3.DatabaseError):
+        return False
+    code = getattr(exc, 'sqlite_errorcode', None)
+    if code is not None and (code & 0xFF) in (11, 26):        # SQLITE_CORRUPT, SQLITE_NOTADB
+        return True
+    text = str(exc).lower()
+    return 'file is not a database' in text or 'malformed' in text
 
 
 def only_one(db_path):
@@ -443,6 +467,16 @@ class MatchCollector:
         # worked out (local_ratings ...) so unticking falls back at once.
         self.global_link = None
         self._playing_keys: dict = {}       # slot key -> name (lower case) at the last look
+        # The rating runs on its own thread once the collector's thread runs (start()); tests that
+        # drive step() / _open() directly get it worked out at once, on their thread.
+        self._background = False
+        self._rater: Optional[threading.Thread] = None
+        self._rate_wanted = threading.Event()
+        self._rater_stop = threading.Event()
+        self._damaged = None          # the error that showed the records file is broken: set it aside
+        # One plain sentence for the owner that stays in the box until WolfRAT restarts (the
+        # status line changes every second): a damaged file put aside, a scrambling key replaced.
+        self.notice = ""
 
     # ---- the numbers the features read (the hub's with global MMR on, else this PC's) ----------
     def _global_view(self):
@@ -529,6 +563,7 @@ class MatchCollector:
         self._thread = None
 
     def _run(self) -> None:
+        self._background = True
         while not self._stop.is_set():
             wait = ERROR_RETRY
             try:
@@ -537,7 +572,11 @@ class MatchCollector:
                 else:
                     wait = OPEN_RETRY
             except Exception as exc:                     # never let the thread die
-                self._say('match records stopped by an error, trying again in %d s: %r' % (ERROR_RETRY, exc))
+                if is_damaged(exc):
+                    self._damaged = exc                  # put aside at the next open (the lock held)
+                    wait = DAMAGED_RETRY
+                else:
+                    self._say('match records stopped by an error, trying again in %d s: %r' % (ERROR_RETRY, exc))
             finally:
                 self._close()
             self._stop.wait(wait)
@@ -554,30 +593,132 @@ class MatchCollector:
         if self._lock is None:
             self.status = "Another WolfRAT is already keeping the match records in this folder."
             return False
-        self._db = mmr_core.open_db(self._db_path)
+        if self._damaged is not None:
+            damaged, self._damaged = self._damaged, None
+            self._set_aside(damaged)
+        try:
+            self._db = mmr_core.open_db(self._db_path)
+        except Exception as exc:
+            if not is_damaged(exc) or not self._set_aside(exc):
+                raise
+            self._db = mmr_core.open_db(self._db_path)
         self._tracker = mmr_core.Tracker(self._db, self._log)
-        self._reader = Reader(load_salt(self._folder), players=self._players, log=self._log)
+        self._reader = Reader(self._salt(), players=self._players, log=self._log)
         self._reader.on_address = self._address
         self._rounds_kept, self._counted_at = None, 0.0
         self._rate()
         return True
 
+    def _salt(self) -> bytes:
+        """The key that scrambles the addresses.  One shorter than MIN_SALT bytes (an empty file
+        from a crash at the very first start scrambles nothing at all) is kept aside and a new
+        one made; names first seen before then are no longer matched by network to new ones."""
+        salt = load_salt(self._folder)
+        if len(salt) >= MIN_SALT:
+            return salt
+        path = os.path.join(self._folder, SALT_FILE)
+        try:
+            os.replace(path, path + '.short')
+        except OSError:
+            return salt
+        self._log('match records: the address scrambling key was %d bytes long, too short to hide '
+                  'anything; a new one has been made (the old one is %s.short)' % (len(salt), SALT_FILE))
+        self.notice = ("The key that scrambles players' addresses was too short, so WolfRAT made a new one. "
+                       "Names that joined before now are only linked by network to names that join again.")
+        return load_salt(self._folder)
+
+    def _set_aside(self, exc) -> bool:
+        """The records file is broken (``exc``): move it, with its -wal / -shm files, to a dated
+        name beside it and say so plainly; the next open starts a new, empty one.  False when it
+        could not be moved (then the error stands as it is)."""
+        stamp = time.strftime('%Y%m%d-%H%M%S', time.localtime(self._clock()))
+        stem, ending = os.path.splitext(self._db_path)
+        aside = '%s.damaged-%s%s' % (stem, stamp, ending)
+        try:
+            for suffix in ('', '-wal', '-shm'):
+                if os.path.exists(self._db_path + suffix):
+                    os.replace(self._db_path + suffix, aside + suffix)
+        except OSError as move_error:
+            self._say('match records: the records file is damaged (%s) and could not be moved aside (%s). '
+                      'Close WolfRAT, move %s out of its folder, and start WolfRAT again.'
+                      % (exc, move_error, DATABASE_FILE))
+            return False
+        name = os.path.basename(aside)
+        self.notice = ("The match records file was damaged, so WolfRAT put it aside as %s and started a new one. "
+                       "The ratings start again from the new records." % name)
+        self._log('match records: %s was damaged (%s); kept as %s, a new one started' % (DATABASE_FILE, exc, name))
+        self.local_ratings = None                # nothing from the old file is shown as current
+        return True
+
+    # ---- the rating: worked out on its own thread (04-players fault 18) --------------------------
     def _rate(self) -> None:
-        """Work the ratings out again from every duel kept (mmr_rating.py).  Done when the
-        records open and after each round that closes; a failure keeps the last ones."""
+        """Ask for the ratings to be worked out again (on the rating thread once start() has run).  What it is asked for is noted here, on
+        the collector's thread, so the same change does not ask twice."""
         self._rated_round = self._tracker.closed
         self._alts_version = self.alts.version
         self._rated_settings = self._settings_version
-        team_play, maps_out = self.team_play, self.maps_out
         try:
             self._ip_rows = self._count_ip_rows()
-            duels = mmr_rating.load_duels(self._db, maps_out)
-            links = mmr_alts.from_db(self._db, self.alts, mmr_rating.duel_counts(duels), self._clock())
-            stats = mmr_teamplay.load(self._db, links.main, maps_out)
+        except Exception:
+            pass
+        if not self._background:
+            self._work_out()
+            return
+        if self._rater is None or not self._rater.is_alive():
+            self._rater_stop.clear()
+            self._rater = threading.Thread(target=self._rate_loop, name="wolfrat-match-ratings", daemon=True)
+            self._rater.start()
+        self._rate_wanted.set()
+
+    def _rate_loop(self) -> None:
+        """The rating thread: its own connection to the records (SQLite in WAL mode lets it read
+        while the collector writes), so a long run never stops the kills being read."""
+        db = None
+        try:
+            while not self._rater_stop.is_set():
+                if not self._rate_wanted.wait(0.5):
+                    continue
+                self._rate_wanted.clear()
+                if self._rater_stop.is_set():
+                    break
+                if db is None:
+                    try:
+                        db = sqlite3.connect(self._db_path, timeout=30, check_same_thread=True)
+                        db.execute('PRAGMA query_only = 1')
+                    except Exception as exc:
+                        self._say('match records: the ratings could not be worked out (%r)' % (exc,))
+                        db = None
+                        continue
+                self._work_out(db)
+        finally:
+            if db is not None:
+                try:
+                    db.close()
+                except Exception:
+                    pass
+
+    def _stop_rater(self, wait: float = RATER_WAIT) -> None:
+        rater = self._rater
+        self._rater_stop.set()
+        self._rate_wanted.set()
+        if rater is not None and rater is not threading.current_thread():
+            rater.join(timeout=wait)
+        self._rater = None
+        self._rate_wanted.clear()
+
+    def _work_out(self, db=None) -> None:
+        """Work the ratings out again from every duel kept (mmr_rating.py).  Done when the
+        records open and after each round that closes; a failure keeps the last ones."""
+        db = db if db is not None else self._db
+        team_play, maps_out = self.team_play, self.maps_out
+        try:
+            duels = mmr_rating.load_duels(db, maps_out)
+            links = mmr_alts.from_db(db, self.alts, mmr_rating.duel_counts(duels), self._clock())
+            stats = mmr_teamplay.load(db, links.main, maps_out)
             team = mmr_teamplay.points(stats) if team_play else None
             ratings = Ratings.from_duels(duels, before=self.local_ratings, main=links.main, team=team)
-            names = dict(self._db.execute('SELECT name_lower, name FROM players'))
-            map_kills = dict(self._db.execute(
+            names = dict(db.execute('SELECT name_lower, name FROM players'))
+            map_kills = dict(db.execute(
                 "SELECT r.mission, COUNT(*) FROM kills k JOIN rounds r ON r.id = k.round_id"
                 " WHERE k.how = 'kill' AND r.mission <> '' GROUP BY r.mission"))
             self.names, self.links, self.team_stats, self.map_kills = names, links, stats, map_kills
@@ -630,15 +771,26 @@ class MatchCollector:
         except Exception:
             return False
 
+    def usable_ratings(self) -> Optional[Ratings]:
+        """The ratings, or None when there are none to speak of: no records open, or records with
+        not one duel in them (a WolfRAT that cannot read the server, records never kept).  Then
+        nothing says "NEW" for everybody and the balance does not take everybody for 950
+        (04-players fault 19)."""
+        ratings = self.ratings
+        if ratings is None:
+            return None
+        has_any = getattr(ratings, "any", None)
+        return ratings if has_any is None or has_any() else None
+
     def rating_text(self, name: str) -> Optional[str]:
         """What to show beside a player's name: the number, "NEW", or None when there are no
-        ratings at all (no records on this PC)."""
-        ratings = self.ratings
+        ratings at all (no records on this PC, or not one duel in them)."""
+        ratings = self.usable_ratings()
         return ratings.text(name) if ratings is not None else None
 
     def balance_rating(self, name: str) -> Optional[float]:
         """The player's rating for the team balance (auto_balance.py), None with no ratings."""
-        ratings = self.ratings
+        ratings = self.usable_ratings()
         return ratings.balance(name) if ratings is not None else None
 
     def _publish_live(self, frame, now: float) -> None:
@@ -740,6 +892,7 @@ class MatchCollector:
             return None
 
     def _close(self) -> None:
+        self._stop_rater(wait=30.0 if self._damaged is not None else RATER_WAIT)
         tracker = self._tracker
         if tracker is not None and tracker.round is not None and tracker.last_t is not None:
             try:
@@ -829,7 +982,7 @@ class MatchCollector:
                 'SELECT COUNT(*) FROM rounds WHERE ended IS NOT NULL'
                 ' AND EXISTS (SELECT 1 FROM round_spans s WHERE s.round_id = rounds.id)').fetchone()[0]
         current = self._tracker.round
-        playing = sum(1 for p in frame.players if p.state == mmr_core.IN_MATCH)
+        playing = sum(1 for p in frame.players if p.state == mmr_core.IN_MATCH and p.team and not p.spectator)
         if current is not None:
             doing = "round on %s, %d playing" % (frame.mission or "?", playing)
         elif frame.over:

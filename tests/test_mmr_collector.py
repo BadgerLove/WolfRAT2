@@ -422,7 +422,10 @@ def test_the_ratings_are_there_at_once_and_worked_out_again_after_each_round(tmp
     collector, _lines = collector_for(tmp_path, server)
     first = collector.ratings
     assert first is not None and first.known() == 0
-    assert collector.rating_text("Alpha") == "NEW"
+    # not one duel in the records = no ratings to speak of: no "NEW" for everybody, no 950 for
+    # the balance (04-players fault 19)
+    assert collector.rating_text("Alpha") is None and collector.balance_rating("Alpha") is None
+    assert collector.usable_ratings() is None
 
     collector.step(1000.0, {'next_full': 0.0, 'game': 0})
     seen_joining = collector.ratings
