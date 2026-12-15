@@ -260,6 +260,7 @@ class MemoryFeed:
         self._checked_pid = None        # process whose CHAT GET code was checked
         self._live = False
         self._why_not = ""
+        self._said_why: set = set()     # reasons already logged since it last worked
         self._ticks = 0
         self._map = MapWatch()
         self._roster = RosterWatch()
@@ -336,6 +337,7 @@ class MemoryFeed:
             if server.apply_memory_chat(lines):
                 if not self._live:
                     self._live = True
+                    self._said_why = set()
                     self.status = f"Reading chat, joins/leaves and map changes from the server's memory (process {pid})."
                     self._log(f"[MEMFEED] {self.status}")
             else:
@@ -394,9 +396,17 @@ class MemoryFeed:
                 pass
             if not quiet:
                 self._log(f"[MEMFEED] server memory not readable ({why}) - back to the 5 s admin poll")
-        elif why != self._why_not and not quiet and self._why_not == "":
-            # Once, the first time it can't start (WolfRAT on another PC, ...).
-            self._log(f"[MEMFEED] not reading the server's memory ({why}) - the 5 s admin poll is used")
+            self._said_why = {why}
+        elif not quiet and why not in self._said_why:
+            # Each reason once while it cannot start (WolfRAT on another PC, ...).
+            # Only the first reason was ever said: a later, different one (the
+            # exe check failing after a server update) went unseen (review
+            # 2026-12-15, Server 56).  A handful at most: the set is cleared
+            # when the memory read works again.
+            if len(self._said_why) < 8:
+                self._log(f"[MEMFEED] not reading the server's memory ({why}) - the 5 s admin "
+                          "poll is used")
+            self._said_why.add(why)
         if not quiet:
             self._why_not = why
         self.status = why

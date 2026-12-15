@@ -277,3 +277,15 @@ def test_the_sound_can_be_switched_off(qtbot, tmp_path):
     p._ranked_up("Bob", rank)
     assert toned == [] and len(said) == 1
     assert not p.tone_wanted()
+
+
+def test_a_refused_helper_copy_is_a_rank_tone_error(tmp_path, monkeypatch):
+    """Review 2026-12-15, Server 1: an antivirus that blocks the helper file
+    gave a raw PermissionError."""
+    monkeypatch.setattr(rt, "_bundled_bytes", b"MZ fake helper")
+
+    def refuse(src, dst):
+        raise PermissionError(13, "Access is denied", dst)
+    monkeypatch.setattr(rt.os, "replace", refuse)
+    with pytest.raises(rt.RankToneError, match="antivirus"):
+        rt.materialize_dll(str(tmp_path))

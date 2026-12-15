@@ -23,7 +23,9 @@ private vault.
 
 from __future__ import annotations
 
+import ctypes
 import struct
+import sys
 import time
 from dataclasses import dataclass, replace
 from typing import Optional
@@ -44,6 +46,10 @@ CHUTE_STOCK_AUTO = -14336       # the game's own: by itself after ~1.1 s
 STOCK = "stock"                 # the game's own automatic parachute
 ON = "on"                       # WolfRAT's spacebar parachute
 UNKNOWN = "unknown"             # code WolfRAT does not recognise: left alone
+# The read itself failed this time (review 2026-12-15, Server 34).  Not
+# "someone else's code": a click waits for the next good read, and nothing
+# is taken for a restart.
+UNREADABLE = "unreadable"
 
 
 class LivePatchError(Exception):
@@ -63,6 +69,13 @@ class ChuteState:
     @property
     def on(self) -> bool:
         return self.kind == ON
+
+
+def _rel32(source_end: int, target: int) -> bytes:
+    """A near jump's 4-byte offset, modulo 2^32 as the CPU reads it.  A
+    signed pack refused a cave above 2 GB (a Large Address Aware server) with
+    a raw error (review 2026-12-15, Server 30)."""
+    return struct.pack("<I", (target - source_end) & 0xFFFFFFFF)
 
 
 def _rel8(source_end: int, target: int) -> bytes:
@@ -117,13 +130,33 @@ def build_chute_cave(base: int, manual: int = CHUTE_MANUAL) -> tuple[bytes, int]
         code += bytes.fromhex("83c820")                         # or eax,20h   chute open
         code += bytes.fromhex("894624")                         # mov [esi+24h],eax
         labels["back"] = here()
-        code += bytes.fromhex("e9") + struct.pack("<i", CHUTE_BACK - (here() + 5))
+        code += bytes.fromhex("e9") + _rel32(here() + 5, CHUTE_BACK)
     head = CHUTE_TAG + struct.pack("<iiiiii", manual, 0, 0, 0, 0, 0)
     return head + bytes(code), entry
 
 
 def _jump_to(site: int, target: int) -> bytes:
-    return b"\xe9" + struct.pack("<i", target - (site + 5))
+    return b"\xe9" + _rel32(site + 5, target)
+
+
+def _free_cave(mem, cave: int) -> None:
+    """Give back a cave nothing jumps to (its write failed).  Every failed
+    put-back used to keep its 64 KB slice of the server's address space
+    (review 2026-12-15, Server 30).  ``mem.free_code`` when WolfRAT's memory
+    handle has it; otherwise VirtualFreeEx on its process handle."""
+    free = getattr(mem, "free_code", None)
+    try:
+        if free is not None:
+            free(cave)
+            return
+        handle = getattr(mem, "_handle", None)
+        if handle and sys.platform == "win32":
+            k = ctypes.WinDLL("kernel32", use_last_error=True)
+            k.VirtualFreeEx.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+                                        ctypes.c_uint32)
+            k.VirtualFreeEx(ctypes.c_void_p(handle), ctypes.c_void_p(cave), 0, 0x8000)
+    except Exception:
+        pass                          # a small leak is better than an error here
 
 
 def chute_state(mem) -> ChuteState:
@@ -131,7 +164,7 @@ def chute_state(mem) -> ChuteState:
     try:
         current = mem.read(CHUTE_SITE, len(CHUTE_STOCK))
     except Exception:
-        return ChuteState(UNKNOWN)
+        return ChuteState(UNREADABLE)
     if current == CHUTE_STOCK:
         return ChuteState(STOCK)
     if current[0] != 0xE9 or current[5:] != CHUTE_STOCK[5:]:
@@ -159,24 +192,33 @@ def chute_on(mem, manual: int = CHUTE_MANUAL) -> ChuteState:
     if before.kind == UNKNOWN:
         raise LivePatchError("WolfRAT does not recognise this server's parachute code "
                              "(different exe, or onHook changed it) - left alone.")
+    if before.kind == UNREADABLE:
+        raise LivePatchError("WolfRAT could not read the server's parachute code just now.")
     try:
         cave = mem.alloc_code(CHUTE_CAVE_SIZE)
     except Exception as exc:
         raise LivePatchError("Could not make room in the server for the parachute "
                              "(run WolfRAT as administrator?).") from exc
     if not cave or cave + CHUTE_CAVE_SIZE > 0xFFFFFFFF:
+        if cave:
+            _free_cave(mem, cave)
         raise LivePatchError("The server gave WolfRAT unusable memory for the parachute.")
-    blob, entry = build_chute_cave(cave, manual)
+    jumped = False
     try:
+        blob, entry = build_chute_cave(cave, manual)
         mem.write(cave, blob)                       # nothing jumps here yet
         if mem.read(cave, len(blob)) != blob:
             raise LivePatchError("The parachute code did not read back right - not switched on.")
         mem.write_code([(CHUTE_SITE, _jump_to(CHUTE_SITE, entry))])
+        jumped = True
     except LivePatchError:
         raise
     except Exception as exc:
         raise LivePatchError("Could not write the parachute into the server "
                              "(run WolfRAT as administrator?).") from exc
+    finally:
+        if not jumped and chute_state(mem).cave != cave:
+            _free_cave(mem, cave)                   # never jumped to: safe to give back
     after = chute_state(mem)
     if not after.on or after.cave != cave:
         raise LivePatchError("The spacebar parachute did not stick in the server.")
@@ -190,6 +232,8 @@ def chute_off(mem) -> ChuteState:
         return before
     if before.kind == UNKNOWN:
         raise LivePatchError("WolfRAT does not recognise this server's parachute code - left alone.")
+    if before.kind == UNREADABLE:
+        raise LivePatchError("WolfRAT could not read the server's parachute code just now.")
     try:
         mem.write_code([(CHUTE_SITE, CHUTE_STOCK[:5])])
     except Exception as exc:
@@ -207,6 +251,9 @@ def describe_chute(state: ChuteState) -> str:
     if state.kind == UNKNOWN:
         return ("WolfRAT does not recognise this server's parachute code (different exe, "
                 "or onHook changed it), so it leaves it alone.")
+    if state.kind == UNREADABLE:
+        return ("WolfRAT could not read the server's parachute code just now; it looks "
+                "again on the next check (every 5 s).")
     text = "On - players open the parachute with the space bar."
     if state.safety_net:
         text += " (Still the safety-net test version - WolfRAT puts the plain one back.)"
@@ -243,9 +290,15 @@ class ChuteKeeper:
     """
 
     RETRY_SECONDS = 60
+    # Put-back tries per server process before WolfRAT stops and says so: a
+    # put-back that keeps failing used to retry for ever (review 2026-12-15,
+    # Server 30).  Ticking the box again starts the count again.
+    MAX_REAPPLY_TRIES = 5
 
     def __init__(self):
         self.dirty = False
+        self._reapply_tries = 0          # failed put-backs in this server process
+        self._reapply_pid = None         # the process they count for
         self._gave_up_on = None          # cave a rewrite failed on: no retry storm
         self._reapply_retry_at = 0.0     # a failed put-back tries again from then
         self._reapply_error = ""         # reported once, not every retry
@@ -260,12 +313,27 @@ class ChuteKeeper:
         self._gave_up_on = None
         self._reapply_retry_at = 0.0
         self._reapply_error = ""
+        self._reapply_tries = 0
 
     def tick(self, mem, wish: ChuteWish, *, writable: bool, reapply: bool,
              pid=None) -> KeeperResult:
         """``pid``: the server process ``mem`` belongs to (None = unknown,
         today's behaviour)."""
-        result = self._tick(mem, wish, writable=writable, reapply=reapply, pid=pid)
+        if pid != self._reapply_pid:
+            self._reapply_pid, self._reapply_tries = pid, 0
+        try:
+            result = self._tick(mem, wish, writable=writable, reapply=reapply, pid=pid)
+        except Exception as exc:
+            # Anything that is not a LivePatchError (a code block WolfRAT
+            # could not lay out, a handle Windows took back...) is a failed
+            # write like any other: said once, paced, never escaping into the
+            # Weather tab's poll (review 2026-12-15, Server 30).
+            self.dirty = False
+            self._reapply_retry_at = time.monotonic() + self.RETRY_SECONDS
+            text = f"Spacebar parachute: could not write it ({exc.__class__.__name__}: {exc})."
+            note = "" if text == self._reapply_error else text
+            self._reapply_error = text
+            return KeeperResult(chute_state(mem), wish, note)
         if pid is not None and result.state.on:
             self._seen_on_pid = pid
         return result
@@ -273,6 +341,11 @@ class ChuteKeeper:
     def _tick(self, mem, wish: ChuteWish, *, writable: bool, reapply: bool,
               pid=None) -> KeeperResult:
         state = chute_state(mem)
+        if state.kind == UNREADABLE:
+            # One read that failed: a click stays pending and nothing is taken
+            # for a restart (it used to drop the click, then blame a restart;
+            # review 2026-12-15, Server 34).
+            return KeeperResult(state, wish, waiting=self.dirty)
         if state.kind == UNKNOWN:              # not ours to touch; keep the admin's tick
             self.dirty = False
             return KeeperResult(state, wish)
@@ -291,8 +364,10 @@ class ChuteKeeper:
                 state = chute_off(mem)
                 return KeeperResult(state, wish, "Spacebar parachute switched OFF - "
                                     "the normal parachute is back.")
-            except LivePatchError as exc:
-                return KeeperResult(state, ChuteWish(state.on), f"Spacebar parachute: {exc}")
+            except Exception as exc:
+                why = str(exc) if isinstance(exc, LivePatchError) else (
+                    f"could not write it ({exc.__class__.__name__}: {exc}).")
+                return KeeperResult(state, ChuteWish(state.on), f"Spacebar parachute: {why}")
         if wish.on and state.kind == STOCK:
             if pid is not None and pid == self._seen_on_pid:
                 # Same server process, no restart: someone switched it off.
@@ -309,18 +384,32 @@ class ChuteKeeper:
                 return KeeperResult(state, wish, waiting=True)
             if time.monotonic() < self._reapply_retry_at:
                 return KeeperResult(state, wish)
+            if self._reapply_tries >= self.MAX_REAPPLY_TRIES:
+                return KeeperResult(state, wish)        # given up on this server process
             try:
                 state = chute_on(mem)
-            except LivePatchError as exc:
-                # Stays ticked: a failed put-back is retried, never unticked.
+            except Exception as exc:
+                # Stays ticked: a failed put-back is retried a few times, never
+                # unticked.
+                self._reapply_tries += 1
                 self._reapply_retry_at = time.monotonic() + self.RETRY_SECONDS
-                note = "" if str(exc) == self._reapply_error else (
-                    f"Spacebar parachute: {exc} Still ticked - WolfRAT tries again "
+                why = str(exc) if isinstance(exc, LivePatchError) else (
+                    f"could not write it ({exc.__class__.__name__}: {exc}).")
+                if self._reapply_tries >= self.MAX_REAPPLY_TRIES:
+                    self._reapply_error = why
+                    return KeeperResult(
+                        chute_state(mem), wish,
+                        f"Spacebar parachute: {why} WolfRAT has tried "
+                        f"{self.MAX_REAPPLY_TRIES} times on this server and stops now; untick "
+                        "and tick the box to try again.")
+                note = "" if why == self._reapply_error else (
+                    f"Spacebar parachute: {why} Still ticked - WolfRAT tries again "
                     f"every {self.RETRY_SECONDS} s.")
-                self._reapply_error = str(exc)
-                return KeeperResult(state, wish, note)
+                self._reapply_error = why
+                return KeeperResult(chute_state(mem), wish, note)
             self._reapply_retry_at = 0.0
             self._reapply_error = ""
+            self._reapply_tries = 0
             return KeeperResult(state, wish, "Server restarted: spacebar parachute put back on.")
         if state.on and not wish.on:
             return KeeperResult(state, ChuteWish(True), "The spacebar parachute is already on in "
@@ -330,9 +419,11 @@ class ChuteKeeper:
                 return KeeperResult(state, wish, waiting=True)
             try:
                 state = chute_on(mem)
-            except LivePatchError as exc:
+            except Exception as exc:
                 self._gave_up_on = state.cave
-                return KeeperResult(state, wish, f"Spacebar parachute: {exc}")
+                why = str(exc) if isinstance(exc, LivePatchError) else (
+                    f"could not write it ({exc.__class__.__name__}: {exc}).")
+                return KeeperResult(state, wish, f"Spacebar parachute: {why}")
             return KeeperResult(state, wish, "Spacebar parachute: the safety-net test version "
                                 "was replaced by the plain one.")
         return KeeperResult(state, wish)
