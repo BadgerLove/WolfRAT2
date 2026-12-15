@@ -4164,6 +4164,16 @@ class SettingsTab(QWidget):
         self._loading = False
         self._server_values = {}       # key -> the value the server last reported
         self._wheel_guard = _WheelOnlyWhenFocused(self)
+        # One save of wolfrat_mods.json per threshold drag, not one per step
+        # (39 writes from 51 to 90: review 06-settings 6).
+        from functools import partial
+        self._threshold_saves = {}
+        for kind in ('vote', 'skip'):
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(self.DEBOUNCE_MS)
+            timer.timeout.connect(partial(self._save_mods_file, kind))
+            self._threshold_saves[kind] = timer
         self._build_ui()
 
     def _build_ui(self):
@@ -4779,6 +4789,10 @@ class SettingsTab(QWidget):
             if timer.isActive():
                 timer.stop()
                 self._send_debounced(key)
+        for kind, timer in getattr(self, "_threshold_saves", {}).items():
+            if timer.isActive():
+                timer.stop()
+                self._save_mods_file(kind)
 
     def hideEvent(self, event):
         self._flush_pending()
@@ -4995,7 +5009,7 @@ class SettingsTab(QWidget):
             return
         if self.mods_tab:
             self.mods_tab._vote_threshold = val
-        self._save_vote_settings()
+        self._threshold_saves['vote'].start()
 
     def load_skip_settings(self):
         """Load skip vote settings from mods config. Called on init."""
@@ -5052,7 +5066,7 @@ class SettingsTab(QWidget):
             return
         if self.mods_tab:
             self.mods_tab._skip_threshold = val
-        self._save_skip_settings()
+        self._threshold_saves['skip'].start()
 
 class ChatBotTab(QWidget):
     """Chat monitor and auto-moderation tab."""

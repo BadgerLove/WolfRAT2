@@ -226,6 +226,40 @@ def test_the_same_hour_can_be_sent_again_and_no_change_sends_nothing(qapp, tmp_p
     assert server.tod == [("TOD", "1200"), ("TOD", "1200")]
 
 
+# ---- 6: one save per drag ------------------------------------------------------------
+def test_dragging_a_threshold_saves_the_mods_file_once(qapp, tmp_path):
+    _server, tab = make(qapp, tmp_path)
+    saves = []
+
+    class Mods:
+        _vote_enabled, _vote_threshold, _skip_enabled, _skip_threshold = True, 51, True, 51
+        _vote_active = _skip_active = False
+
+        def _save_config(self):
+            saves.append(self._vote_threshold)
+
+    tab.mods_tab = Mods()
+    for value in range(52, 91):
+        tab.vote_threshold_spin.setValue(value)
+    assert saves == []
+    pump(qapp, 900)
+    assert saves == [90]
+
+
+# ---- 4: hand-edited vote values (core-files' loader, checked through this tab) ---------
+@pytest.mark.parametrize("text, expected", [
+    ('{"vote_threshold": "60"}', 51), ('{"vote_threshold": 100}', 90), ('{"vote_enabled": "false"}', 51),
+])
+def test_hand_edited_vote_values_never_crash_and_stay_in_range(qapp, tmp_path, text, expected):
+    (tmp_path / "wolfrat_mods.json").write_text(text, encoding="utf-8")
+    _server, tab = make(qapp, tmp_path)
+    tab.load_vote_settings()
+    assert tab._loading is False
+    assert 51 <= tab.vote_threshold_spin.value() <= 90
+    assert tab.vote_threshold_spin.value() == expected
+    assert tab.vote_enabled_cb.isChecked() is True
+
+
 # ---- 5: the threshold sum -----------------------------------------------------------
 def test_votes_needed_is_at_least_the_percentage_rounded_up():
     from wolfrat.app import votes_needed
