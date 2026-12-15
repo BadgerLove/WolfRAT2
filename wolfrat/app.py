@@ -1459,6 +1459,14 @@ class ConsoleTab(QWidget):
         if not self.server.is_connected:
             self.log("⚠ Not connected to server")
             return
+        words = cmd.split()
+        if (len(words) >= 3 and words[0].upper() == "MISSION" and words[1].upper() == "ADD"
+                and map_names.too_long(words[2])):
+            # 03-console 1 / 05 A1: warned BEFORE anything is sent (the command
+            # builder refuses it as well, as on every other route).
+            self.log(f"⚠ Not sent: {map_names.why(words[2])}")
+            QMessageBox.warning(self, "Console", f"Not sent.\n\n{map_names.why(words[2])}")
+            return
         submit_admin(
             self,
             lambda: self.server.execute_raw(cmd),

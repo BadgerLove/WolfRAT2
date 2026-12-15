@@ -43,6 +43,23 @@ def test_the_console_refuses_it_before_it_is_sent():
     raw_command(f"MISSION ADD {SHORT}")
 
 
+def test_the_console_warns_before_sending(qtbot, monkeypatch):
+    class Server:
+        is_connected = True
+        sent = []
+
+        def execute_raw(self, text):
+            self.sent.append(text)
+
+    warned = []
+    monkeypatch.setattr(app_module.QMessageBox, "warning", lambda *a, **k: warned.append(a[2]))
+    tab = app_module.ConsoleTab(Server())
+    qtbot.addWidget(tab)
+    tab.cmd_input.setText(f"MISSION ADD {LONG}")
+    tab._send_command()
+    assert tab.server.sent == [] and warned and "crashes the server" in warned[0]
+
+
 def test_import_leaves_out_long_names_comments_and_setting_lines():
     text = "\n".join([SHORT, LONG, "# TD-Old.bms", "; AS-Gone.npj", "Map1=TD-X.bms", "x" * 5000 + ".bms"])
     imported = map_list_import.parse_map_list(text, "list")
