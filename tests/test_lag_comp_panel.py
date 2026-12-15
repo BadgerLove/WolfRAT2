@@ -1234,7 +1234,7 @@ def test_closing_wolfrat_saves_what_was_learned(qtbot, tmp_path, monkeypatch):
 def test_a_broken_tune_file_is_said_once_and_the_page_starts(qtbot, tmp_path, monkeypatch):
     (tmp_path / pt.FILE_NAME).write_text("{oops", encoding="utf-8")
     p = _panel(qtbot, tmp_path, monkeypatch, lc.State(lc.STOCK))
-    assert p._tuner.players == {} and (tmp_path / (pt.FILE_NAME + ".bad")).exists()
+    assert p._tuner.players == {} and list(tmp_path.glob(pt.FILE_NAME + ".damaged-*"))
     assert "could not be read" in p.event_log_edit.toPlainText()
 
 
