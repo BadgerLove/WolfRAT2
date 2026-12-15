@@ -5252,6 +5252,8 @@ class StatsStore:
     def __init__(self, runtime: DesktopRuntime | None = None):
         self.runtime = runtime or DesktopRuntime.production()
         self._db = None
+        self._looked_at = {}   # name_lower -> monotonic time of the last update (death-loop guard)
+        self._clock = time.monotonic
         self._init_db()
 
     def _db_path(self):
@@ -5293,7 +5295,7 @@ class StatsStore:
                 self._db.commit()
                 self._init_db()  # recreate with new schema
         except Exception as e:
-            print(f"[StatsStore] DB init error: {e}")
+            wire_log(f"[KD] could not open wolfrat_stats.db: {e}")
 
     def update_player(self, name, kills, deaths, streak=0):
         """Upsert a player's stats. Accumulates across map changes."""
@@ -5309,13 +5311,27 @@ class StatsStore:
                 (name_key,)
             ).fetchone()
 
+            looked = self._clock()
+            gap = looked - self._looked_at.get(name_key, looked - 3600.0)
+            self._looked_at[name_key] = looked
             if existing:
                 old_k, old_d, old_bk, old_bd = existing
-                if kills < old_k - old_bk:
-                    # Map reset detected - old total becomes new baseline
-                    wire_log(f"[KD] Map reset detected for {name}: server K={kills} < stored K={old_k}, setting baseline to {old_k}")
+                # A new map is the server's kills OR deaths going down (04-players #16: a map
+                # ended on 0 kills lost its deaths when only kills were watched).
+                if kills < old_k - old_bk or deaths < old_d - old_bd:
+                    wire_log(f"[KD] Map reset detected for {name}: server K={kills} D={deaths}, "
+                             f"stored K={old_k} D={old_d} - setting the baseline to them")
                     old_bk = old_k
                     old_bd = old_d
+                else:
+                    # The spawn death loop (04-players #1): a jump in deaths the time since the
+                    # last look can't hold is never added; the baseline takes it up.
+                    from wolfrat.career import max_deaths
+                    gained = deaths - (old_d - old_bd)
+                    if gained > max_deaths(gap):
+                        wire_log(f"[KD] {name}: deaths jumped by {gained} in {gap:.0f} s "
+                                 f"(spawn death loop?) - not added")
+                        old_bd -= gained
                 # Accumulated = baseline + current server stats
                 total_k = old_bk + kills
                 total_d = old_bd + deaths
@@ -5342,7 +5358,7 @@ class StatsStore:
                   name, total_k, total_d, kd, streak, now, old_bk, old_bd))
             self._db.commit()
         except Exception as e:
-            print(f"[StatsStore] Update error: {e}")
+            wire_log(f"[KD] could not save {name}'s kills / deaths: {e}")
 
     def note_restored(self, name, kills, deaths):
         """A rejoining player's score just went back (keep_stats).  Their rejoin at
@@ -5361,7 +5377,7 @@ class StatsStore:
                     (existing[0] - kills, existing[1] - deaths, name_key))
                 self._db.commit()
         except Exception as e:
-            print(f"[StatsStore] Restore error: {e}")
+            wire_log(f"[KD] could not move {name}'s baseline after a restore: {e}")
 
     def get_player(self, name):
         """Look up a player by name (case-insensitive). Returns dict or None."""
@@ -5379,7 +5395,7 @@ class StatsStore:
                     'kd': row[3], 'best_streak': row[4], 'last_seen': row[5]
                 }
         except Exception as e:
-            print(f"[StatsStore] Lookup error: {e}")
+            wire_log(f"[KD] could not look up {name}: {e}")
         return None
 
     def get_top_players(self, limit=10):
@@ -7284,6 +7300,7 @@ class ModsTab(QWidget):
         self._mycomp_last = {}  # lowercase player name -> time of their last !mycomp
         self._mycmd_last = {}  # lowercase player name -> time of their last !mycmd
         self._mmr_last = {}    # lowercase player name -> time of their last !mmr
+        self._stats_last = {}  # lowercase player name -> time of their last !stats / !rank / !kd (04 #11)
         self.match_records_panel = None   # set by the main window: the ratings behind !mmr
         # !mycmd: (name, line) -> True when the line went to that player only
         # (MainWindow points it at the rank-sound helper), and the player
@@ -8103,9 +8120,24 @@ class ModsTab(QWidget):
         # !stats answer too; with nothing to read (WolfRAT not on the server's PC)
         # !stats and !kd fall back to the old kills/deaths line below.
         if cmd in ('!stats', '!rank', '!kd'):
+            # One answer per player every 10 s, as !mmr (04-players #11: ten !stats in a
+            # row filled public chat with 20 lines).  The phone is the owner: no wait.
+            if sender != WEB_ADMIN:
+                now_s = time.time()
+                if now_s - self._stats_last.get(sender, 0) < mmr_reply.COOLDOWN:
+                    wire_log(f"[MODS] {cmd}: {sender} on cooldown")
+                    return
+                self._stats_last[sender] = now_s
             career_panel = getattr(self, 'career_panel', None)
             target_name = ' '.join(args) if args else sender
             lines = None
+            switched_off = getattr(career_panel, 'switched_off', None)
+            if cmd == '!stats' and switched_off is not None and switched_off('!stats'):
+                # 04-players #10: the owner unticked '!stats command'; never answer it
+                # from the old kills / deaths store instead.
+                wire_log("[MODS] !stats: switched off on the Players tab")
+                tell_phone("!stats is switched off (Players tab > Stats).")
+                return
             if career_panel is not None:
                 lines = career_panel.reply('!rank' if cmd == '!rank' else '!stats', target_name, chat_limit())
             if lines is not None:
@@ -12215,6 +12247,7 @@ class MainWindow(QMainWindow):
         self.players_tab.stats_layout.addStretch(1)
         self.keep_stats_panel.set_watcher(self.career_panel.observe)
         self.career_panel.memory_source = lambda: getattr(self.keep_stats_panel, "_reader", None)
+        self.career_panel.waiting_reason = lambda: getattr(self.keep_stats_panel, "waiting_reason", "")
         self.mods_tab.career_panel = self.career_panel
 
         # Wire up cross-tab references

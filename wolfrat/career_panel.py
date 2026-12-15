@@ -193,6 +193,7 @@ class CareerPanel(QGroupBox):
         # The server handle the Save player stats box reads with (main window wiring): the best
         # streak comes from the kill feed in the order things happened (Dale 2026-12-15).
         self.memory_source: Callable[[], object] = lambda: None
+        self.waiting_reason: Callable[[], str] = lambda: ""     # why there's no server (04 #17)
         self._feed = KillFeedMemory(reader=_HandleReader(lambda: self.memory_source()))
         self._offsets: dict = {}          # name_lower -> (table version, XP beyond this PC's total)
         self._announced: dict = {}        # name_lower -> highest rank announced (global mode, this run)
@@ -286,6 +287,11 @@ class CareerPanel(QGroupBox):
             self._log(f"kill feed for the best streak failed: {exc}")
         if events:
             self.tracker.feed(events)
+
+    def switched_off(self, command: str) -> bool:
+        """The owner has stats tracking on and this command's box unticked: the command is
+        off, and nothing else (the old !kd line) answers in its place (04-players #10)."""
+        return self.tracking and not self._settings.get(command.lstrip("!"), False)
 
     def tone_wanted(self) -> bool:
         """Rank-up lines should go out with the sound for the promoted player."""
@@ -420,7 +426,12 @@ class CareerPanel(QGroupBox):
         players = self.store.count()
         table = f"{players} player{'' if players == 1 else 's'} in the table, {len(self._ranks)} ranks."
         if not self.linked():
-            return f"Waiting - needs the server running on this PC. {table}"
+            from wolfrat.keep_stats import waiting_text
+            try:
+                why = self.waiting_reason()
+            except Exception:
+                why = ""
+            return f"{waiting_text(why)} {table}"
         count = self.tracker.tracking
         return f"On - counting {count} player{'' if count == 1 else 's'}. {table}"
 
