@@ -68,6 +68,12 @@ MYCOMP_COOLDOWN = 30  # seconds between one player's !mycomp lines
 # Sender name of commands typed on the phone page (ModsTab.run_web_command).
 # Reserved: chat from a player with this name is ignored.
 WEB_ADMIN = 'web_admin'
+# Who said a chat line, and keeping the owner's pick on refreshing tables
+# (review 2026-12-15, patterns 11 and 12).
+from wolfrat import chat_speaker
+from wolfrat import table_selection
+# ModsTab._check_mod_command called with a bare line: find the speaker itself.
+_FIND_SPEAKER = object()
 LONG_CHAT_URL = ("https://github.com/BadgerLove/jo-server-patches/blob/main/"
                  "docs/patches/15-long-chat-server.md")
 from wolfrat.sounds import generate_all_sounds
@@ -1452,7 +1458,11 @@ class PlayersTab(QWidget):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSortingEnabled(False)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         layout.addWidget(self.table, 1)          # the list takes whatever room is left
+        # The owner's pick is kept by WHO it is (slot + name) across the 5 s
+        # refresh, never by row number (review 2026-12-15 pattern 12).
+        self._kept = table_selection.KeptSelection(self.table)
 
         # Admin actions
         actions_group = QGroupBox("Admin Actions")
@@ -1530,13 +1540,22 @@ class PlayersTab(QWidget):
         balance_page_layout.addWidget(balance_group)
         balance_page_layout.addStretch(1)
 
+    # Actions that ask first, naming the player (review 2026-12-15 pattern 12).
+    CONFIRM = {
+        "punt": ("Kick player", "Kick {name} off the server?"),
+        "ban": ("Ban player", "Ban {name}? Their name and address go on the ban list "
+                "and they are removed from the server."),
+        "kill": ("Kill player", "Kill {name}?"),
+        "zero": ("Zero score", "Set {name}'s score to zero?"),
+    }
+
     def _get_selected_player_target(self):
-        rows = self.table.selectionModel().selectedRows()
-        if not rows:
+        # The picked player in the newest list (kept by slot + name across
+        # refreshes), never 'whoever is in that row now'.
+        p = self._kept.picked()
+        if p is None:
             QMessageBox.information(self, "Select Player", "Please select a player from the list first.")
             return None
-        row = rows[0].row()
-        p = self.model.get_player_at(row)
         if p:
             try:
                 return player_entry_from_legacy(p)
@@ -1555,6 +1574,17 @@ class PlayersTab(QWidget):
 
         msg = self.msg_input.text().strip()
         display = player_target.name or str(player_target.server_id)
+
+        if action in self.CONFIRM:
+            title, question = self.CONFIRM[action]
+            if not table_selection.confirm(self, title, question.format(name=display)):
+                return
+            # The list kept refreshing while the question was open.
+            if not self._kept.still_there(player_target):
+                QMessageBox.information(
+                    self, title, f"{display} has left the server. Nothing was done."
+                )
+                return
 
         if action == "warn":
             # Send warning with custom message to player
@@ -1730,8 +1760,9 @@ class PlayersTab(QWidget):
         except Exception:
             self.balance_label.setText(f"Players: {len(players)}")
 
-        # Update model - view repaints automatically, zero flicker
-        self.model.update_players(players)
+        # Update model - view repaints automatically, zero flicker.  The
+        # owner's pick follows the player, or is cleared when he has gone.
+        self._kept.rebuild(players, lambda: self.model.update_players(players))
 
 
 class MissionsTab(QWidget):
@@ -4632,9 +4663,9 @@ class ChatBotTab(QWidget):
         self._build_ui()
 
     def reset_chat(self):
-        """Reset chat dedup state on reconnect."""
-        self._chat_initialized = False
-        self._seen_chat_raw = set()
+        """Reset the per-player counters on reconnect.  Which chat lines are new
+        is the server manager's job now (review 2026-12-15 pattern 7): no
+        first batch is skipped here any more (08-chat-bot 3.17)."""
         self._player_chat_times = {}
         self._spam_kick_cooldowns = {}
         self._swap_pending = set()
@@ -4866,25 +4897,11 @@ class ChatBotTab(QWidget):
         _forget_chat_ids_outside(self, messages)
 
     def update_chat(self, messages: list):
-        # Skip the first batch - those are old messages from before we connected
-        if not self._chat_initialized:
-            self._chat_initialized = True
-            self._seen_chat_ids = {m.get('id', m.get('raw', '')) for m in messages}
-            wire_log(f'CHAT: initialized with {len(self._seen_chat_ids)} existing messages')
-            return
-
-        # Only process messages we haven't seen before (by unique id)
-        new_messages = []
-        for msg in messages:
-            msg_id = msg.get('id', msg.get('raw', ''))
-            if msg_id and msg_id not in self._seen_chat_ids:
-                self._seen_chat_ids.add(msg_id)
-                new_messages.append(msg)
-
-
-        self._forget_chat_ids_outside(messages)
-
-        for msg in new_messages:
+        """The NEW chat lines, each once, with a checked speaker (the server
+        manager does both: review 2026-12-15 patterns 7 and 11)."""
+        for msg in messages or ():
+            if not isinstance(msg, dict):
+                continue
             text = msg.get('text', '')
             # A line of only spaces has no sender to read (the name guess
             # below crashed on it, abandoning the rest of the batch).
@@ -4901,14 +4918,20 @@ class ChatBotTab(QWidget):
             # words (the name guesses below would pin it on whoever it names).
             if msg.get('own'):
                 continue
+            # Who said it: a player on the server, matched by name (never the
+            # words before a colon), or nobody - a console line, a wrapped tail
+            # of someone's long line, a name no player here has.  Nobody's
+            # lines are shown, never acted on.  ``said`` is the words after
+            # the name, so a player's own name never trips the filter.
+            speaker, said = chat_speaker.speaker_and_said(msg, self.server.players)
+            if not speaker:
+                continue
 
             # Check for auto-swap trigger
             if self.auto_swap_cb.isChecked():
                 trigger = self.trigger_input.text().strip().lower()
-                if trigger and trigger in text.lower():
-                    # Try to extract player name from chat message
-                    # Format is usually: "PlayerName: message" or "PlayerName message"
-                    player_name = text.split(':')[0].strip() if ':' in text else (text.split() or [''])[0].strip()
+                if trigger and trigger in said.lower():
+                    player_name = speaker
                     # Find player in current player list
                     found = False
                     for p in self.server.players:
@@ -4951,9 +4974,8 @@ class ChatBotTab(QWidget):
 
             # Check for bad words (per-word action)
             for word, action in self.bad_words.items():
-                if word in text.lower():
-                    # Extract player name from chat message
-                    player_name = text.split(':')[0].strip() if ':' in text else (text.split() or [''])[0].strip()
+                if word in said.lower():
+                    player_name = speaker
                     # Find player in player list
                     player_target = None
                     display_name = player_name
@@ -5005,7 +5027,7 @@ class ChatBotTab(QWidget):
 
             # Anti-Spam Check
             if self.spam_cb.isChecked():
-                player_name = text.split(':')[0].strip() if ':' in text else (text.split() or [''])[0].strip()
+                player_name = speaker
                 if player_name and player_name != 'Server':
                     now = time.time()
                     # Cooldown: skip if this player was kicked in the last 30 seconds.
@@ -7190,14 +7212,13 @@ class ModsTab(QWidget):
         return self.roster.names()
 
     def reset_chat(self):
-        """Reset chat dedup state on reconnect."""
-        self._seen_chat_ids = set()  # for dedup
-        self._chat_initialized = False
+        """Nothing to reset: the server manager hands each chat line over once
+        (review 2026-12-15 pattern 7) and decides which window is old chat."""
 
     def on_connect(self):
-        """Called on reconnect. Reset dedup so first batch is skipped, then new messages process."""
-        self._seen_chat_ids = set()
-        self._chat_initialized = False
+        """Called on (re)connect.  The old 'skip the first batch' is gone: after
+        a map change the first lines of the new map are commands too (08-chat-bot
+        3.17); old chat after starting is held back by the server manager."""
 
     def _admin_operation_error(self, message):
         self.server._log(message)
@@ -7820,20 +7841,15 @@ class ModsTab(QWidget):
         _forget_chat_ids_outside(self, messages)
 
     def update_chat(self, messages):
-        """Monitor chat for mod commands. Skips first batch, then processes new messages.
-        Permanent dedup - same message never fires twice (prevents re-firing on reconnect)."""
-        if not self._chat_initialized:
-            self._chat_initialized = True
-            self._seen_chat_ids = {m.get('id', m.get('raw', '')) for m in messages}
-            wire_log(f"[MODS] Initialized: {len(messages)} messages in list (skipping first batch)")
-            return
+        """Mod and player commands in the NEW chat lines.
 
+        The server manager hands each line over once, with its checked
+        speaker (``speaker``: a player on the server, matched by name; None for
+        anything else) - review 2026-12-15 patterns 7 and 11."""
         processed = 0
-        for msg in messages:
-            msg_id = msg.get('id', msg.get('raw', ''))
-            if msg_id and msg_id in self._seen_chat_ids:
+        for msg in messages or ():
+            if not isinstance(msg, dict):
                 continue
-            self._seen_chat_ids.add(msg_id)
             text = msg.get('text', '')
             if msg.get('own'):
                 # One of WolfRAT's own lines, handed back by the server with no
@@ -7849,21 +7865,32 @@ class ModsTab(QWidget):
                 continue
             if text.strip():
                 wire_log(f"[MODS] New chat: {text[:200]}")
-            self._check_mod_command(text)
+            if msg.get('continued'):
+                # The wrapped tail of a long line: never a command, whatever
+                # it looks like ("  Dale: !next" is Griefer's words, 11-mods 3.2).
+                continue
+            speaker, said = chat_speaker.speaker_and_said(
+                msg, getattr(self.server, 'players', None) or ()
+            )
+            self._check_mod_command(text, speaker=speaker, said=said)
             processed += 1
 
         if processed:
             wire_log(f"[MODS] Processed {processed} messages")
 
-        self._forget_chat_ids_outside(messages)
-
-    def _check_mod_command(self, text, *, typed_on_phone=False, refusals=None):
+    def _check_mod_command(self, text, *, typed_on_phone=False, refusals=None,
+                           speaker=_FIND_SPEAKER, said=None):
         """Run a chat command, if ``text`` is one its sender may use.
 
-        A chat line counts only as "Name: !command".  A line with no name in
-        front came from the server console (WolfRAT's own lines, or another
-        admin tool's) and is never a command.  The phone's typed commands
-        come in through run_web_command (``typed_on_phone``), not from chat.
+        A chat line counts only as "Name: !command" where Name is a player on
+        the server (``speaker``, from the server manager; matched against the
+        player list, longest name first - never 'whatever is before the
+        colon').  A line whose front is nobody on the server came from the
+        console (WolfRAT's own lines, another admin tool's) or is a trick
+        ("a: !1", a colon in a name) and is never a command.  The phone's
+        typed commands come in through run_web_command (``typed_on_phone``),
+        not from chat.  Called with a bare line (no ``speaker``), the speaker
+        is found against ``self.server.players`` by the same rule.
 
         ``refusals``: the phone's list.  With it, the reason a command did
         not run is put there instead of being said in game chat.
@@ -7879,11 +7906,16 @@ class ModsTab(QWidget):
             # These contain '!' and ':' and would cause infinite command loops
             if text.strip().startswith('Unknown command:'):
                 return
-            if ':' not in text:
-                return  # a console line: never a command (see above)
-            # Has colon = sent by a player in-game
-            sender = text.split(':')[0].strip().lower()
-            message = text.split(':', 1)[1].strip()
+            if speaker is _FIND_SPEAKER:
+                speaker, said = chat_speaker.resolve(
+                    text, getattr(self.server, 'players', None) or ()
+                )
+            if not speaker:
+                if ':' in text and '!' in text.split(':', 1)[1]:
+                    wire_log(f"[MODS] Not a player on the server, not a command: {text[:120]}")
+                return  # a console line, or a name nobody here has: never a command
+            sender = str(speaker).strip().lower()
+            message = (said if said is not None else text).strip()
             if sender == WEB_ADMIN:
                 # That name is reserved for the phone page.
                 wire_log("[MODS] chat from a player named web_admin - ignored")
@@ -8346,8 +8378,8 @@ class ModsTab(QWidget):
             )
             return
 
-        # Map votes (!1 .. !5) are counted by the Map Voting tab's own raw-chat
-        # listener.  They are only listed in valid_commands so a voter is not
+        # Map votes (!1 .. !5) are counted by the Map Voting tab's own chat
+        # listener (MapVotingTab.on_chat).  They are only listed in valid_commands so a voter is not
         # whispered "Unknown command".  Do NOT forward them from here: this
         # path lower-cases the sender, and forwarding a second copy under a
         # different key is exactly what double-counted every vote up to v2.8.4.
@@ -8895,8 +8927,6 @@ class ModsTab(QWidget):
 class MapVotingTab(QWidget):
     """End-of-match map voting management."""
 
-    raw_chat_signal = pyqtSignal(str)
-
     def __init__(
         self,
         server: ServerManager,
@@ -8911,13 +8941,11 @@ class MapVotingTab(QWidget):
         )
         self.missions_tab = missions_tab
         self.server._map_voting_tab = self  # allow mods system to forward votes
-
-        # Session callbacks run on the serialized admin worker.  Always cross
-        # an explicit queued signal before touching vote state or Qt widgets.
-        self.raw_chat_signal.connect(
-            self._on_raw_chat, Qt.ConnectionType.QueuedConnection
-        )
-        self.server.set_raw_chat_callback(self.raw_chat_signal.emit)
+        # Votes are read from the main window's chat signal (on_chat), which
+        # carries each new chat line once with its checked speaker.  The old
+        # raw-chat listener re-read the server's whole 40-line chat window on
+        # every pass, so votes typed before the vote counted (13-map-voting
+        # fault 2) and 'a: !1' was a voter called 'a' (fault 1).
 
         self._vote_active = False
         self._vote_stage = 'idle'
@@ -10021,26 +10049,6 @@ class MapVotingTab(QWidget):
             f"Announce failure to queue {display}",
         )
 
-    def _on_raw_chat(self, data):
-        """Process raw chat payload directly for votes. Bypasses overlap detection."""
-        if not self._vote_active:
-            return
-        try:
-            import re
-            for line in data.split('\n'):
-                line = line.strip().rstrip('\r')
-                if not line:
-                    continue
-                # Match: PlayerName: !1 / !2 / !3 / !4 / !5
-                m = re.match(r'^(.+?):\s*(![12345])\s*$', line)
-                if m:
-                    sender = m.group(1).strip()
-                    cmd = m.group(2)
-                    if sender and sender != 'Server':
-                        self.on_vote(sender, int(cmd[1:]))
-        except Exception:
-            pass
-
     def on_vote(self, sender, opt):
         """Record one player's vote (!1 .. !5).
 
@@ -10069,24 +10077,26 @@ class MapVotingTab(QWidget):
         self.log(f"Vote recorded: {sender} -> {opt}")
 
     def on_chat(self, chat_messages):
+        """Votes from the NEW chat lines (the main window's chat signal).
+
+        Each line arrives once (so a line typed before the vote, or counted
+        by an earlier vote, never counts again) with its speaker checked
+        against the players on the server (so 'a: !1', a colon in a name or
+        the wrapped tail of a long line is nobody's vote).  A vote is a line
+        that is exactly the player's name, ':' and !1 .. !5."""
         if not self._vote_active:
             return
-
         if not isinstance(chat_messages, list):
             return
-
         for chat_msg in chat_messages:
-            try:
-                sender = chat_msg.get('name', '')
-                text = chat_msg.get('text', '').strip()
-
-                if sender == 'Server' or not sender:
-                    continue
-
-                if text in ['!1', '!2', '!3', '!4', '!5']:
-                    self.on_vote(sender, int(text[1:]))
-            except Exception:
+            speaker, said = chat_speaker.speaker_and_said(
+                chat_msg, getattr(self.server, 'players', None) or ()
+            )
+            if not speaker:
                 continue
+            said = said.strip()
+            if len(said) == 2 and said[0] == '!' and said[1] in '12345':
+                self.on_vote(speaker, int(said[1]))
 
 
 class WeaponsTab(QWidget):
