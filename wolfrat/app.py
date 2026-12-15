@@ -4066,10 +4066,40 @@ class MissionsTab(QWidget):
 
 
 
+class _WheelOnlyWhenFocused(QObject):
+    """Scrolling the Settings page with the mouse wheel must not change the
+    slider, number box or list under the pointer (each is a live server
+    setting): the wheel only works on a control that has the focus, otherwise
+    it scrolls the page (review 06-settings 3)."""
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.Wheel and not obj.hasFocus():
+            event.ignore()          # passed on to the scroll area
+            return True
+        return False
+
+
 class SettingsTab(QWidget):
-    """Server settings - matches original WolfRAT 0.95 layout.
-    LEFT: Toggles + Sliders | CENTER: Rules/Voting/Ping/Time/Passwords
-    RIGHT: Weapons Matrix | FAR RIGHT: OK/Cancel + Auto Refresh"""
+    """Server settings: tick boxes and limits on the left; ping limits, the
+    players' !vote / !skip, time of day and passwords in the middle.  Every
+    change goes to the server at once (numbers after an 800 ms pause), and the
+    5 s refresh shows the server's values without touching a control the owner
+    is changing."""
+
+    DEBOUNCE_MS = 800
+    NO_CHANGE = "(no change)"
+
+    SETTING_TIPS = {
+        "autoBalanceOnRecycle": "The game server's own team balance at each map change. This is "
+                                "not WolfRAT's auto-balance (that is on the Players tab).",
+        "friendlyFire": "Players can hurt their own team.",
+        "friendlyTags": "Names over your team mates' heads.",
+        "tracers": "Bullets leave visible tracer lines.",
+        "fatBullets": "Bullets hit as if they were bigger (easier hits).",
+        "oneShotKill": "Any hit kills.",
+        "maxFriendlyKills": "Max team kills: a player who kills this many of his own team is "
+                            "kicked by the game (0 = no limit).",
+    }
 
     CHECKBOX_SETTINGS = {
         "autoBalanceOnRecycle": "AutoBalance on Recycle",
@@ -4103,12 +4133,12 @@ class SettingsTab(QWidget):
         self._sliders = {}
 
         self._loading = False
-        self._auto_refresh = False
-        self._refresh_timer = QTimer(self)
-        self._refresh_timer.timeout.connect(self._do_refresh)
+        self._server_values = {}       # key -> the value the server last reported
+        self._wheel_guard = _WheelOnlyWhenFocused(self)
         self._build_ui()
 
     def _build_ui(self):
+        from functools import partial
         main_layout = QHBoxLayout(self)
         main_layout.setSpacing(6)
 
@@ -4123,7 +4153,7 @@ class SettingsTab(QWidget):
         row = 0
         for key, label in self.CHECKBOX_SETTINGS.items():
             cb = QCheckBox(label)
-            cb.setToolTip(f"Toggle {label}")
+            cb.setToolTip(self.SETTING_TIPS.get(key, f"Switch {label} on or off on the server now."))
             cb.stateChanged.connect(lambda state, k=key: self._on_toggle(k, state))
             toggle_layout.addWidget(cb, row, 0, 1, 2)
             self._checkboxes[key] = cb
@@ -4196,11 +4226,22 @@ class SettingsTab(QWidget):
             # Sync slider <-> spinbox (visual only, no server spam)
             slider.valueChanged.connect(spin.setValue)
             spin.valueChanged.connect(slider.setValue)
+            for control in (slider, spin):
+                control.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+                control.installEventFilter(self._wheel_guard)
+            tip = self.SETTING_TIPS.get(key)
+            if tip:
+                slider.setToolTip(tip)
+                spin.setToolTip(tip)
+            # A typed number goes to the server when the owner presses Enter
+            # or leaves the box, or 800 ms after the last key (review 06-settings 2).
+            spin.editingFinished.connect(partial(self._send_now_if_pending, key))
 
             # Debounce: only send to server 800ms after last change
             timer = QTimer(self)
             timer.setSingleShot(True)
-            timer.timeout.connect(lambda k=key: self._send_debounced(k))
+            timer.setInterval(self.DEBOUNCE_MS)
+            timer.timeout.connect(partial(self._send_debounced, key))
             self._debounce_timers[key] = timer
 
             # Track slider dragging state
@@ -4244,7 +4285,8 @@ class SettingsTab(QWidget):
         self.ping_min_val.setFixedWidth(80)
         _ping_min_timer = QTimer(self)
         _ping_min_timer.setSingleShot(True)
-        _ping_min_timer.timeout.connect(lambda k="MinPing": self._send_debounced(k))
+        _ping_min_timer.setInterval(self.DEBOUNCE_MS)
+        _ping_min_timer.timeout.connect(partial(self._send_debounced, "MinPing"))
         self._debounce_timers["MinPing"] = _ping_min_timer
         self.ping_min_val.valueChanged.connect(
             lambda v: self._on_spinbox_changed("MinPing", v))
@@ -4262,18 +4304,28 @@ class SettingsTab(QWidget):
         self.ping_max_val.setFixedWidth(80)
         _ping_max_timer = QTimer(self)
         _ping_max_timer.setSingleShot(True)
-        _ping_max_timer.timeout.connect(lambda k="MaxPing": self._send_debounced(k))
+        _ping_max_timer.setInterval(self.DEBOUNCE_MS)
+        _ping_max_timer.timeout.connect(partial(self._send_debounced, "MaxPing"))
         self._debounce_timers["MaxPing"] = _ping_max_timer
         self.ping_max_val.valueChanged.connect(
             lambda v: self._on_spinbox_changed("MaxPing", v))
         ping_layout.addWidget(self.ping_max_val, 3, 1)
         self._sliders["MaxPing"] = self.ping_max_val
 
+        for key, box in (("MinPing", self.ping_min_val), ("MaxPing", self.ping_max_val)):
+            box.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            box.installEventFilter(self._wheel_guard)
+            box.editingFinished.connect(partial(self._send_now_if_pending, key))
+
         ping_group.setLayout(ping_layout)
         center_col.addWidget(ping_group)
 
         # --- Voting ---
-        vote_group = QGroupBox("🌐 Map Voting")
+        # The players' own !vote / !skip; the Map Voting TAB is the separate
+        # end-of-map vote (review 06-settings 13).
+        vote_group = QGroupBox("Player votes (!vote / !yes)")
+        vote_group.setToolTip("Players' own map votes in chat. The Map Voting tab is the separate "
+                              "automatic vote at the end of a map.")
         vote_layout = QGridLayout()
 
         self.vote_enabled_cb = QCheckBox("Enable Map Voting (!vote / !yes)")
@@ -4336,6 +4388,9 @@ class SettingsTab(QWidget):
         self.vote_threshold_slider.valueChanged.connect(self.vote_threshold_spin.setValue)
         self.vote_threshold_spin.valueChanged.connect(self.vote_threshold_slider.setValue)
         self.vote_threshold_spin.valueChanged.connect(self._on_vote_threshold_changed)
+        for control in (self.vote_threshold_slider, self.vote_threshold_spin):
+            control.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            control.installEventFilter(self._wheel_guard)
         vote_layout.addWidget(self.vote_threshold_slider, 1, 1)
         vote_layout.addWidget(self.vote_threshold_spin, 1, 2)
 
@@ -4343,7 +4398,7 @@ class SettingsTab(QWidget):
         center_col.addWidget(vote_group)
 
         # --- Skip Vote ---
-        skip_group = QGroupBox("Skip Vote")
+        skip_group = QGroupBox("Player skip votes (!skip / !yes)")
         skip_layout = QGridLayout()
 
         self.skip_enabled_cb = QCheckBox("Enable Skip Voting (!skip / !yes)")
@@ -4406,6 +4461,9 @@ class SettingsTab(QWidget):
         self.skip_threshold_slider.valueChanged.connect(self.skip_threshold_spin.setValue)
         self.skip_threshold_spin.valueChanged.connect(self.skip_threshold_slider.setValue)
         self.skip_threshold_spin.valueChanged.connect(self._on_skip_threshold_changed)
+        for control in (self.skip_threshold_slider, self.skip_threshold_spin):
+            control.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            control.installEventFilter(self._wheel_guard)
         skip_layout.addWidget(self.skip_threshold_slider, 1, 1)
         skip_layout.addWidget(self.skip_threshold_spin, 1, 2)
 
@@ -4418,18 +4476,33 @@ class SettingsTab(QWidget):
 
         time_layout.addWidget(QLabel("Set Time of Day:"), 0, 0)
         self.tod_combo = QComboBox()
-        self.tod_combo.addItems(["Def", "0000", "0100", "0200", "0300", "0400", "0500",
+        self.tod_combo.addItems([self.NO_CHANGE, "0000", "0100", "0200", "0300", "0400", "0500",
                                   "0600", "0700", "0800", "0900", "1000", "1100",
                                   "1200", "1300", "1400", "1500", "1600", "1700",
                                   "1800", "1900", "2000", "2100", "2200", "2300"])
         self.tod_combo.currentTextChanged.connect(self._on_time_of_day)
         time_layout.addWidget(self.tod_combo, 0, 1)
+        tod_send = SatisfyingButton("Send")
+        tod_send.setToolTip("Send the picked time again (e.g. after the Weather or Sky "
+                            "features moved the clock).")
+        tod_send.clicked.connect(lambda: self._on_time_of_day(self.tod_combo.currentText()))
+        time_layout.addWidget(tod_send, 0, 2)
 
         time_layout.addWidget(QLabel("24hr passes in (min):"), 1, 0)
         self.game_pass_combo = QComboBox()
-        self.game_pass_combo.addItems(["Def", "5", "10", "15", "20", "30", "45", "60", "90", "120"])
+        self.game_pass_combo.addItems([self.NO_CHANGE, "5", "10", "15", "20", "30", "45", "60", "90", "120"])
         self.game_pass_combo.currentTextChanged.connect(self._on_time_rate)
         time_layout.addWidget(self.game_pass_combo, 1, 1)
+        rate_send = SatisfyingButton("Send")
+        rate_send.setToolTip("Send the picked speed again.")
+        rate_send.clicked.connect(lambda: self._on_time_rate(self.game_pass_combo.currentText()))
+        time_layout.addWidget(rate_send, 1, 2)
+        clock_tip = ("The game server cannot report its clock, so this list shows what you "
+                     "last picked, not the server's time. '(no change)' sends nothing.")
+        for combo in (self.tod_combo, self.game_pass_combo):
+            combo.setToolTip(clock_tip)
+            combo.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            combo.installEventFilter(self._wheel_guard)
 
         time_group.setLayout(time_layout)
         center_col.addWidget(time_group)
@@ -4489,6 +4562,15 @@ class SettingsTab(QWidget):
         pw_clr4.setEnabled(False)
         pw_layout.addWidget(pw_clr4, 3, 3)
 
+        # Passwords hidden on screen (streams, shared screens), with a Show
+        # tick (review 06-settings 9).
+        self._password_fields = (self.pw_server, self.pw_sideA, self.pw_sideB)
+        for field in self._password_fields:
+            field.setEchoMode(QLineEdit.EchoMode.Password)
+        self.pw_show_cb = QCheckBox("Show passwords")
+        self.pw_show_cb.toggled.connect(self._show_passwords)
+        pw_layout.addWidget(self.pw_show_cb, 4, 1)
+
         pw_group.setLayout(pw_layout)
         center_col.addWidget(pw_group)
 
@@ -4518,6 +4600,32 @@ class SettingsTab(QWidget):
 
     # ---- Settings action helpers ----
 
+    def _show_passwords(self, shown):
+        mode = QLineEdit.EchoMode.Normal if shown else QLineEdit.EchoMode.Password
+        for field in self._password_fields:
+            field.setEchoMode(mode)
+
+    def _put_back(self, key, reason=""):
+        """A change that did not reach the server: show the server's value
+        again and say so (review 06-settings 8)."""
+        value = self._server_values.get(key)
+        self._loading = True
+        try:
+            if value is not None:
+                if key in self._checkboxes:
+                    self._checkboxes[key].setChecked(bool(value))
+                elif key in self._sliders:
+                    control = self._sliders[key]
+                    (control[1] if isinstance(control, tuple) else control).setValue(int(value))
+        finally:
+            self._loading = False
+        self._pending_values.pop(key, None)
+        label = self.CHECKBOX_SETTINGS.get(key) or self.SLIDER_SETTINGS.get(key, (key,))[0]
+        text = f"{label} was NOT changed"
+        if reason:
+            text += f": {reason}"
+        self._show_feedback(text)
+
     def _on_toggle(self, key, state):
         if self._loading:
             return
@@ -4530,39 +4638,32 @@ class SettingsTab(QWidget):
                 f"{label} = {'ON' if val == '1' else 'OFF'}"
             ),
             f"Set {label}",
+            lambda message, k=key: self._put_back(k, message),
         )
 
-    def _on_slider(self, key, val):
-        """Direct send (for non-slider spinboxes like ping limits)."""
-        if self._loading:
-            return
-        label = self.SLIDER_SETTINGS.get(key, (key,))[0]
-        submit_admin(
-            self,
-            lambda: self.server.set_setting(key, str(val)),
-            lambda _result: self._show_feedback(f"{label} = {val}"),
-            f"Set {label}",
-        )
-
-    def _on_combo(self, key, val):
-        if self._loading or val == "Def":
-            return
-        submit_admin(
-            self,
-            lambda: self.server.set_setting(key, val),
-            lambda _result: self._show_feedback(f"{key} = {val}"),
-            f"Set {key}",
-        )
+    PASSWORD_NAMES = {
+        "serverPassword": "Server password",
+        "sideAPassword": "Side A password",
+        "sideBPassword": "Side B password",
+        "serverName": "Server title",
+    }
 
     def _set_password(self, key, value):
+        name = self.PASSWORD_NAMES.get(key, key)
+        field = {"serverPassword": self.pw_server, "sideAPassword": self.pw_sideA,
+                 "sideBPassword": self.pw_sideB, "serverName": self.pw_title}.get(key)
         submit_admin(
             self,
             lambda: self.server.set_setting(key, value),
-            lambda _result: self._show_feedback(
-                f"{key} = '{value}'" if value else f"{key} cleared"
-            ),
+            # never the password itself in the status bar (review 06-settings 9)
+            lambda _result: self._text_set(field, f"{name} set" if value else f"{name} cleared"),
             f"Set {key}",
         )
+
+    def _text_set(self, field, message):
+        if field is not None:
+            field.setModified(False)        # the refresh may show the server's value again
+        self._show_feedback(message)
 
     def _clear_password(self, key, field):
         submit_admin(
@@ -4574,10 +4675,11 @@ class SettingsTab(QWidget):
 
     def _password_cleared(self, key, field):
         field.clear()
-        self._show_feedback(f"{key} cleared")
+        field.setModified(False)
+        self._show_feedback(f"{self.PASSWORD_NAMES.get(key, key)} cleared")
 
     def _on_time_of_day(self, value):
-        if value == "Def" or self._loading:
+        if value in ("Def", self.NO_CHANGE) or self._loading:
             return
         submit_admin(
             self,
@@ -4591,7 +4693,7 @@ class SettingsTab(QWidget):
         )
 
     def _on_time_rate(self, value):
-        if value == "Def" or self._loading:
+        if value in ("Def", self.NO_CHANGE) or self._loading:
             return
         submit_admin(
             self,
@@ -4635,6 +4737,28 @@ class SettingsTab(QWidget):
         self._pending_values[key] = value
         self._debounce_timers[key].start()
 
+    def _send_now_if_pending(self, key):
+        """Enter pressed or the box left: send the waiting value now."""
+        timer = self._debounce_timers.get(key)
+        if timer is not None and timer.isActive():
+            self._send_debounced(key)
+
+    def _flush_pending(self):
+        """The tab is left or closed with a number still waiting its 800 ms:
+        send it now rather than later from a page nobody is looking at."""
+        for key, timer in list(getattr(self, "_debounce_timers", {}).items()):
+            if timer.isActive():
+                timer.stop()
+                self._send_debounced(key)
+
+    def hideEvent(self, event):
+        self._flush_pending()
+        super().hideEvent(event)
+
+    def closeEvent(self, event):
+        self._flush_pending()
+        super().closeEvent(event)
+
     def _send_debounced(self, key):
         if key not in self._pending_values:
             return
@@ -4649,6 +4773,8 @@ class SettingsTab(QWidget):
             lambda: self.server.set_setting(key, val),
             lambda _result: self._debounced_setting_applied(key, val),
             f"Set {key}",
+            lambda message, k=key, v=val: (self._put_back(k, message)
+                                           if self._pending_values.get(k) == v else None),
         )
 
     def _debounced_setting_applied(self, key, val):
@@ -4666,11 +4792,37 @@ class SettingsTab(QWidget):
 
     # ---- Update from server ----
 
+    def _being_edited(self, key) -> bool:
+        """True while the owner is changing this control: a slider held or
+        with a change waiting to go, or a number box with the keyboard focus.
+        The 5 s refresh must not put the old value back under him
+        (review 06-settings 1)."""
+        if self._slider_dragging.get(key):
+            return True
+        if key in self._pending_values:
+            return True
+        timer = self._debounce_timers.get(key)
+        if timer is not None and timer.isActive():
+            return True
+        control = self._sliders.get(key)
+        parts = control if isinstance(control, tuple) else (control,)
+        return any(part is not None and part.hasFocus() for part in parts)
+
+    def _fit_range(self, key, control, value):
+        """Show the server's real value even when it is outside WolfRAT's usual
+        range (Kill Limit 1000, Game Time 0): widen the control instead of
+        showing a clamped number a nudge would then send (review 06-settings 7)."""
+        parts = control if isinstance(control, tuple) else (control,)
+        for part in parts:
+            if value > part.maximum():
+                part.setMaximum(value)
+                part.setToolTip(f"The server holds {value}, above WolfRAT's usual range.")
+            elif value < part.minimum():
+                part.setMinimum(value)
+                part.setToolTip(f"The server holds {value}, below WolfRAT's usual range.")
+
     def update_settings(self, settings: dict):
         """Update all UI controls from server settings dict."""
-        all_keys = sorted(settings.keys())
-        print(f"[WolfRAT] SettingsTab.update_settings: {len(settings)} keys")
-        print(f"[WolfRAT] ALL SERVER KEYS: {all_keys}")
         # Build case-insensitive lookup (server sends CamelCase, we use camelCase)
         settings_lower = {k.lower(): v for k, v in settings.items()}
         self._loading = True
@@ -4679,8 +4831,9 @@ class SettingsTab(QWidget):
             for key, cb in self._checkboxes.items():
                 if key.lower() in settings_lower:
                     val = settings_lower[key.lower()]
-                    cb.setChecked(val.lower() in ("1", "true", "on"))
-                    print(f"[WolfRAT] Checkbox {key} = {val}")
+                    on = str(val).lower() in ("1", "true", "on")
+                    self._server_values[key] = on
+                    cb.setChecked(on)
 
             # Sliders
             for key, spin in self._sliders.items():
@@ -4702,15 +4855,16 @@ class SettingsTab(QWidget):
                                 self._map_voting_tab.update_game_time(total, remaining)
                         else:
                             val = int(float(raw_val))
+                        self._server_values[key] = val
+                        if self._being_edited(key):
+                            continue
+                        self._fit_range(key, spin, val)
                         if isinstance(spin, tuple):
                             spin[1].setValue(val)  # spinbox is index 1, slider auto-syncs
                         else:
                             spin.setValue(val)
-                        print(f"[WolfRAT] Slider {key} = {val}")
-                    except (ValueError, TypeError) as e:
-                        print(f"[WolfRAT] Slider {key} ERROR: {e}")
-                else:
-                    print(f"[WolfRAT] Slider {key} NOT FOUND (looking for {key.lower()})")
+                    except (ValueError, TypeError, OverflowError) as e:
+                        wire_log(f"Settings: {key} has an odd value from the server ({e})")
 
             # Passwords & Title
             pw_keys = {
@@ -4721,11 +4875,12 @@ class SettingsTab(QWidget):
             }
             for key, field in pw_keys.items():
                 if key.lower() in settings_lower:
-                    field.setText(settings_lower[key.lower()])
-
-            # Weapons
-
-
+                    # never under the owner's typing (review 06-settings 1)
+                    if field.hasFocus() or field.isModified():
+                        continue
+                    value = settings_lower[key.lower()]
+                    if field.text() != value:
+                        field.setText(value)
         finally:
             self._loading = False
 
@@ -7390,6 +7545,23 @@ class MissionsStore:
         return len(self._data.get('available', []))
 
 
+def votes_needed(total, percent) -> int:
+    """Yes votes a player !vote / !skip needs: at least ``percent`` % of the
+    ``total`` players, rounded up (75 % of 4 = 3).  It was one more than that
+    (int(total * pct / 100) + 1: 75 % of 4 needed all 4; review 06-settings 5).
+    A threshold that is not a number counts as 51 %, and it is held to 51-90
+    as the Settings tab shows it (review 06-settings 4)."""
+    try:
+        pct = int(percent)
+    except (TypeError, ValueError):
+        pct = 51
+    pct = min(90, max(51, pct))
+    try:
+        players = max(0, int(total))
+    except (TypeError, ValueError):
+        players = 0
+    return max(1, -(-players * pct // 100))
+
 class ModsTab(QWidget):
     """Moderator management - assign mods, track their commands."""
 
@@ -8551,7 +8723,7 @@ class ModsTab(QWidget):
             self._skip_total = player_count
             self._skip_voters.add(sender)  # starter auto-votes
             # Check if auto-vote already meets threshold (solo player)
-            threshold = int(self._skip_total * self._skip_threshold / 100) + 1
+            threshold = votes_needed(self._skip_total, self._skip_threshold)
             if len(self._skip_voters) >= threshold:
                 wire_log(f"[SKIP] Passed immediately ({len(self._skip_voters)}/{self._skip_total})")
                 self._start_skip_transition(
@@ -8584,7 +8756,7 @@ class ModsTab(QWidget):
                     if sender_is_player:
                         self._skip_voters.add(sender)
                         votes = len(self._skip_voters)
-                        threshold = int(self._skip_total * self._skip_threshold / 100) + 1
+                        threshold = votes_needed(self._skip_total, self._skip_threshold)
                         wire_log(f"[SKIP] {sender} voted yes. {votes}/{self._skip_total} (need {threshold}, {self._skip_threshold}%)")
                         if votes >= threshold:
                             self._start_skip_transition(
@@ -8609,7 +8781,7 @@ class ModsTab(QWidget):
                 return
             self._vote_voters.add(sender)
             votes = len(self._vote_voters)
-            threshold = int(self._vote_total * self._vote_threshold / 100) + 1
+            threshold = votes_needed(self._vote_total, self._vote_threshold)
             wire_log(f"[VOTE] {sender} voted yes. {votes}/{self._vote_total} (need {threshold}, {self._vote_threshold}%)")
             # Check if we hit threshold
             if votes >= threshold:
@@ -9111,7 +9283,7 @@ class ModsTab(QWidget):
         if not self._vote_active or getattr(self, '_vote_id', 0) != vote_id:
             return
         votes = len(self._vote_voters)
-        threshold = int(self._vote_total * self._vote_threshold / 100) + 1
+        threshold = votes_needed(self._vote_total, self._vote_threshold)
         needed = max(0, threshold - votes)
         if seconds == 20:
             self._send_mod_chat(
@@ -9136,7 +9308,7 @@ class ModsTab(QWidget):
         if not self._skip_active or getattr(self, '_skip_id', 0) != skip_id:
             return
         votes = len(self._skip_voters)
-        threshold = int(self._skip_total * self._skip_threshold / 100) + 1
+        threshold = votes_needed(self._skip_total, self._skip_threshold)
         needed = max(0, threshold - votes)
         if seconds == 20:
             self._send_mod_chat(
@@ -9155,7 +9327,7 @@ class ModsTab(QWidget):
             return
         votes = len(self._vote_voters)
         name = self._vote_map_name
-        threshold = int(self._vote_total * self._vote_threshold / 100) + 1
+        threshold = votes_needed(self._vote_total, self._vote_threshold)
         if votes >= threshold:
             wire_log(f"[VOTE] Passed on expiry: {name} ({votes}/{self._vote_total})")
             self._start_vote_transition(
@@ -9177,7 +9349,7 @@ class ModsTab(QWidget):
         if not self._skip_active:
             return
         votes = len(self._skip_voters)
-        threshold = int(self._skip_total * self._skip_threshold / 100) + 1
+        threshold = votes_needed(self._skip_total, self._skip_threshold)
         if votes >= threshold:
             wire_log(f"[SKIP] Passed on expiry ({votes}/{self._skip_total})")
             self._start_skip_transition(
