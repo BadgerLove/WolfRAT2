@@ -27,6 +27,34 @@ OUT_EXE = "jointops_wolfrat.exe"
 OUT_DLL = "binkw32_wolfrat.dll"
 BACKUP_EXE = "jointops_before_wolfrat.exe"
 BACKUP_DLL = "binkw32_before_wolfrat.dll"
+STEPS_TXT = "jointops_wolfrat_steps.txt"
+
+
+def free_backup_name(folder: str, name: str) -> str:
+    """``name`` if no file has it yet, else name_2, name_3...  The first backup
+    is the untouched original; a second patch round must never be told to
+    rename over it (review 2026-12-15, 01-server 11)."""
+    stem, ext = os.path.splitext(name)
+    candidate, n = name, 1
+    while os.path.exists(os.path.join(folder, candidate)):
+        n += 1
+        candidate = f"{stem}_{n}{ext}"
+    return candidate
+
+
+def backup_step(old: str, backup: str, first: str) -> str:
+    if backup == first:
+        return f"Rename {old} to {backup} (your backup)."
+    return (f"Rename {old} to {backup} (your backup of this round). Keep {first}: "
+            "it is your earlier backup, from before WolfRAT's first patch.")
+
+
+def write_words(exc: OSError, name: str, where: str) -> str:
+    """A failed write in plain words (review 2026-12-15, 01-server 59)."""
+    why = sp.os_reason(exc)
+    hint = (" If the folder is under Program Files, run WolfRAT as administrator."
+            if isinstance(exc, PermissionError) else "")
+    return f"Could not write {name} into the {where}: {why}.{hint}"
 
 SPEEDS = (32, 64, 125)
 SPEED_BYTE = {32: 0x04, 64: 0x02, 125: 0x01}
@@ -41,7 +69,7 @@ class PatchError(Exception):
 class Image:
     """A mutable exe or DLL, addressed by virtual address."""
 
-    def __init__(self, data: bytes):
+    def __init__(self, data: bytes, whole: bool = True):
         self.data = bytearray(data)
         try:
             pe = struct.unpack_from("<I", self.data, 0x3C)[0]
@@ -51,10 +79,14 @@ class Image:
             count = struct.unpack_from("<H", self.data, pe + 6)[0]
             first = pe + 24 + struct.unpack_from("<H", self.data, pe + 20)[0]
             self.base = struct.unpack_from("<I", self.data, pe + 24 + 28)[0]
+            self.stamp = struct.unpack_from("<I", self.data, pe + 8)[0]
             self.sections = []           # (name, header offset, va, vsize, raw size, raw offset)
             for i in range(count):
                 hdr = first + i * 40
                 vs, va, rs, ro = struct.unpack_from("<IIII", self.data, hdr + 8)
+                if whole and ro + rs > len(self.data):
+                    # review 2026-12-15 (01-server 36): a cut-short file crashed the page
+                    raise PatchError(f"This exe can't be used: {sp.CUT_SHORT}")
                 self.sections.append((bytes(self.data[hdr:hdr + 8]).rstrip(b"\0"), hdr,
                                       self.base + va, vs, rs, ro))
         except struct.error:
@@ -63,7 +95,9 @@ class Image:
     def offset(self, va: int, size: int = 1) -> Optional[int]:
         for _name, _hdr, start, vs, rs, ro in self.sections:
             if start <= va and va + size <= start + max(vs, rs):
-                return ro + va - start if va - start + size <= rs else None
+                if va - start + size > rs or ro + va - start + size > len(self.data):
+                    return None
+                return ro + va - start
         return None
 
     def read(self, va: int, size: int) -> Optional[bytes]:
@@ -192,11 +226,10 @@ def _fps_lock(img: Image) -> None:                                    # 11 (+ un
         img.put(va, prefix + struct.pack("<I", _GETTICKCOUNT), prefix + struct.pack("<I", _TIMEGETTIME), what)
 
 
-_SPAWN_GLOBAL, _SPAWN_GET, _SPAWN_STUB = 0x2550844, 0x726015, 0x7472C9
+_SPAWN_GLOBAL, _SPAWN_GET, _SPAWN_STUB = sp.SPAWN_GLOBAL, sp.SPAWN_GET, sp.SPAWN_STUB
 _SPAWN_SITES = {0x516BBA: "ecx", 0x517937: "eax", 0x517952: "ecx",
                 0x517960: "edx", 0x519FE7: "eax", 0x51A882: "eax"}
 _SPAWN_MODRM = {"eax": 0x80, "ecx": 0x81, "edx": 0x82}
-_SPAWN_STORE = {"eax": "89b824010000", "ecx": "89b924010000", "edx": "89ba24010000"}
 
 
 def _rel(src: int, dst: int, length: int = 5) -> bytes:
@@ -211,16 +244,12 @@ def _spawn_config(img: Image) -> None:                                # 12
     img.put(0x7D3B90, old_key + b"  = %i\n\0",
             new_key + b" " * (len(old_key) + 2 - len(new_key)) + b"= %i\n\0", what)
     img.put(0x54D13B, bytes.fromhex("8935") + struct.pack("<I", _SPAWN_GLOBAL), b"\x90" * 6, what)
-    get = (bytes.fromhex("6b3d") + struct.pack("<I", _SPAWN_GLOBAL) + bytes([62])
-           + bytes.fromhex("85ff7f05") + b"\xbf" + struct.pack("<I", 620) + b"\xc3")
+    get, code = sp.spawn12_code()                  # one copy, shared with the Patches check
     img.put(_SPAWN_GET, b"\xcc" * len(get), get, what)
-    stubs, at = {}, _SPAWN_STUB
-    for reg in ("eax", "ecx", "edx"):
-        stub = (b"\x57\xe8" + _rel(at + 1, _SPAWN_GET) + bytes.fromhex(_SPAWN_STORE[reg])
-                + b"\x5f\xc3")
+    stubs = {}
+    for reg, (at, stub) in code.items():
         img.put(at, b"\xcc" * len(stub), stub, what)
         stubs[reg] = at
-        at += len(stub)
     for va, reg in _SPAWN_SITES.items():
         old = b"\xc7" + bytes([_SPAWN_MODRM[reg]]) + bytes.fromhex("24010000") + struct.pack("<I", 620)
         img.put(va, old, b"\xe8" + _rel(va, stubs[reg]) + b"\x90" * 5, what)
@@ -248,15 +277,8 @@ def _map_cave_tail(img: Image, what: str) -> None:
         raise PatchError(f"{what}: this exe is not the build WolfRAT knows.")
 
 
-_SPEC_CAVE, _SPEC_END = 0x7BFA20, 0x7BFD00
-_SPEC_STUBS = bytes.fromhex(
-    "80bed7880100007439833d28194c0200753083bc243c050000017c2b8a073c0174163c0275218b0685c0"
-    "741b8a8062010000fec83c01760fc705f0fc7b0001000000e9763dd5ffe9f946d5ff00000000"
-    "833df0fc7b00007405c644240cff8b44240855e91d4dd4ff0000000000000000"
-    "833df0fc7b00007405c6442404ff0fb6442404e96dbec6ff0000000000000000"
-    "c705f0fc7b00000000005f31e1e8b9affaffe9ae46d5ff"
-)
-assert len(_SPEC_STUBS) == 0xA7
+_SPEC_CAVE, _SPEC_END = sp.SPEC_CAVE, 0x7BFD00
+_SPEC_STUBS = sp.SPEC_STUBS                       # one copy, shared with the Patches check
 
 
 def _jmp(frm: int, to: int) -> bytes:
@@ -269,25 +291,15 @@ def _spectator_chat(img: Image) -> None:                              # 14 S
     if not img.is_(_SPEC_CAVE - 0x10, bytes(_SPEC_END - _SPEC_CAVE + 0x10)):
         raise PatchError(f"{what}: the space it needs in the exe is already used.")
     img.put(_SPEC_CAVE, bytes(len(_SPEC_STUBS)), _SPEC_STUBS, what)
-    img.put(0x5137C7, bytes.fromhex("80bed788010000740d833d28194c02000f8488090000"),
-            _jmp(0x5137C7, 0x7BFA20).ljust(22, b"\x90"), what)
+    img.put(sp.SPECTATOR_VA, sp.SPECTATOR_STOCK, sp.SPECTATOR_ON, what)
     img.put(0x5047A0, bytes.fromhex("8b44240855"), _jmp(0x5047A0, 0x7BFA70), what)
     img.put(0x42B910, bytes.fromhex("0fb6442404"), _jmp(0x42B910, 0x7BFA90), what)
     img.put(0x51416D, bytes.fromhex("5f33cce806692500"), _jmp(0x51416D, 0x7BFAB0).ljust(8, b"\x90"), what)
 
 
-_CHAT_FLOOD = bytes.fromhex(
-    "56538b74240c89f1803900740341ebf829f183f9777604c646770031db83f93b76058a5e3b"
-    "b70156e83392cdff83c40484ff7403885e3b5b5ec3"
-)
-_CHAT_STRIP = bytes.fromhex(
-    "56578b442410506800fe7b00e89f86cdff83c408be00fe7b008b7c240cb93f0000008a0688"
-    "0784c0740846474975f3c607005f5ec3"
-)
-assert len(_CHAT_FLOOD) == 58 and len(_CHAT_STRIP) == 53
-_CHAT_SEND_VA = 0x49A9DC
-_CHAT_STRIPPED, _CHAT_PLAIN, _CHAT_COLOUR = (bytes.fromhex("8d4c240451"), bytes.fromhex("6800fe7b00"),
-                                             bytes.fromhex("5690909090"))
+_CHAT_FLOOD, _CHAT_STRIP = sp.CHAT_FLOOD, sp.CHAT_STRIP   # shared with the Patches check
+_CHAT_SEND_VA = sp.CHAT_SEND_VA
+_CHAT_STRIPPED, _CHAT_PLAIN, _CHAT_COLOUR = bytes.fromhex("8d4c240451"), sp.CHAT_PLAIN, sp.CHAT_COLOUR
 
 
 def _long_chat(img: Image, colour: bool) -> None:                     # 15
@@ -329,6 +341,15 @@ FP_STEP = ("With the server still stopped, open game.cfg in the server folder an
            "(1 = third person allowed, the game's normal). It is read at each map start.")
 
 
+OLD_2GB_WORDS = "Old '2 GB' patch values put back"
+
+
+def _revert_old_2gb(img: Image) -> None:                              # 04, the withdrawn version
+    """The public revert_memory_2gb.py: four fixed writes with fixed expected bytes."""
+    for va in sp.OLD_2GB_SITES:
+        img.put(va, sp.OLD_2GB_ON, sp.OLD_2GB_OFF, "Old '2 GB' patch")
+
+
 def _chat_colour(img: Image, colour: bool) -> None:
     """Long chat is already in: only switch colours on or off."""
     old, new = (_CHAT_PLAIN, _CHAT_COLOUR) if colour else (_CHAT_COLOUR, _CHAT_PLAIN)
@@ -338,15 +359,19 @@ def _chat_colour(img: Image, colour: bool) -> None:
 # ---- the hook DLL's memory (onHook sets it at start-up; never named to admins) ----
 
 def dll_memory(data: bytes) -> Optional[int]:
-    found = sp._HOOK_ARENA.search(data)
-    return struct.unpack("<I", found.group(1))[0] if found else None
+    """The size the DLL sets: the one match holding a real size, as the Patches
+    page reads it (review 2026-12-15, 01-server 20: the first match could be another value)."""
+    return sp.arena_in_dll(data)
 
 
 def patch_dll_memory(data: bytes, mb: int) -> bytes:
-    found = list(sp._HOOK_ARENA.finditer(data))
+    # The same rule as the Patches page (sp.arena_in_dll): the TAC DLLs hold the
+    # instruction pair three times, only one with a real size (review 2026-12-15,
+    # 01-server 20: every real TAC DLL refused 192 MB and 1 GB).
+    found = sp.arena_matches(data)
     if len(found) != 1:
         raise PatchError("Mission memory: WolfRAT does not know this server's binkw32.dll.")
-    img = Image(data)
+    img = Image(data, whole=False)
     start = found[0].start()
     size = struct.pack("<I", MEMORY[mb])
     img.data[start + 6:start + 10] = size          # mov [ebp-128h], size
@@ -383,10 +408,23 @@ class State:
     # the running server, when it differs from the file (a hook DLL at start-up)
     admin_fix_live: bool = False
     spawn_live_ticks: Optional[int] = None
+    # a hook DLL (onHook) in the folder, whether or not WolfRAT can read its size
+    hook_dll: bool = False
+    exe_memory_raw: Optional[int] = None     # the exe's own value, for a size with no name
+    old_2gb: Optional[bool] = None          # the withdrawn '2 GB' patch's four values
+    smart_resend: bool = False              # the running server has Smart Resend, guard on
+    stamp: int = 0                          # the exe's build stamp
 
     @property
     def known(self) -> bool:
         return self.admin_fix is not None and self.speed_site
+
+    @property
+    def memory_locked(self) -> bool:
+        """A hook DLL is here but WolfRAT cannot read the size it sets.  The exe's
+        value must stay the game's own, or the DLL refuses to start the server
+        (public note 04; review 2026-12-15, 01-server 2)."""
+        return self.hook_dll and not self.memory_in_dll
 
 
 def _mb(value: Optional[int]) -> Optional[int]:
@@ -400,12 +438,16 @@ def read_state(exe_path: str, live: Optional[sp.LiveRead] = None) -> State:
         with open(exe_path, "rb") as handle:
             data = handle.read()
     except OSError as exc:
-        raise PatchError(f"Could not read the server exe ({exc}).") from None
-    Image(data)                                    # a PatchError if it is not an exe
-    state = state_of(exe_path, sp.Exe(data), sp.read_cfg(os.path.dirname(exe_path)),
-                     sp.hook_arena(os.path.dirname(exe_path)))
+        raise PatchError(f"Could not read the server exe: {sp.os_reason(exc)}.") from None
+    Image(data)                                    # a PatchError if it is not an exe / cut short
+    folder = os.path.dirname(exe_path)
+    exe = sp.Exe(data)
+    state = state_of(exe_path, exe, sp.read_cfg(folder), sp.hook_arena(folder))
+    state.hook_dll = sp.hook_dll_present(folder)
     state.admin_fix_live = sp.admin_fix_live(live)
     state.spawn_live_ticks = sp.spawn_live_ticks(live)
+    resend = sp.check_smart_resend(exe, folder, live)
+    state.smart_resend = resend is not None and resend.level == sp.GOOD
     return state
 
 
@@ -417,15 +459,15 @@ def state_of(exe_path: str, exe: sp.Exe, cfg: dict, dll_value: Optional[int]) ->
     elif all(exe.is_(va, b) for va, b in sp._FPS_OFF):
         fps = False
     site = exe.read(0x516BBA, 10)
-    if site and site[0] == 0xE8:
+    if sp.spawn_config_in(exe):                    # the whole patch, not its first byte
         spawn = "config"
     elif site and site[:6] == bytes.fromhex("c78124010000"):
         spawn = "stock" if struct.unpack("<i", site[6:10])[0] == 620 else "fixed"
     else:
         spawn = "unknown"
-    first = exe.read(0x5137C7, 1)
     raw = exe.read(sp.ARENA_VA, 4)
-    exe_mb = _mb(struct.unpack("<I", raw)[0]) if raw else None
+    exe_raw = struct.unpack("<I", raw)[0] if raw else None
+    exe_mb = _mb(exe_raw)
     return State(
         exe_path=exe_path, admin_fix=admin, speed=sp.server_speed(exe),
         speed_site=sp.speed_site_ok(exe), hole_skip=sp.hole_skip(exe),
@@ -434,16 +476,17 @@ def state_of(exe_path: str, exe: sp.Exe, cfg: dict, dll_value: Optional[int]) ->
         memory_in_dll=dll_value is not None, laa=bool(exe.characteristics & 0x20),
         fps_lock=fps, spawn=spawn,
         kill_list=sp._two_way(exe, 0x504C2B, "80e201", "80e200"),
-        spectator={b"\xe9": True, b"\x80": False}.get(first),
+        spectator=sp.spectator_chat(exe),
         long_chat=sp.long_chat(exe), keep_claymores=sp.keep_device(exe, "claymore"),
         keep_at_mines=sp.keep_device(exe, "at_mine"), revive_fall=sp.revive_after_fall(exe),
-        first_person=sp.first_person_driver(exe), cfg=cfg)
+        first_person=sp.first_person_driver(exe), cfg=cfg,
+        exe_memory_raw=exe_raw, old_2gb=sp.old_2gb_patch(exe), stamp=exe.stamp)
 
 
 @dataclass
 class Choice:
     speed: int = 64
-    memory: int = 512
+    memory: Optional[int] = 512     # None = leave the memory value as it is
     laa: bool = True
     fps_lock: bool = True
     spawn: bool = True
@@ -455,6 +498,7 @@ class Choice:
     keep_at_mines: bool = False
     revive_fall: bool = False
     first_person: bool = False
+    revert_2gb: bool = False        # put back the withdrawn '2 GB' patch's four values
 
 
 def wants_fps_lock(choice: Choice) -> bool:
@@ -464,8 +508,12 @@ def wants_fps_lock(choice: Choice) -> bool:
 
 
 def speed_allowed(state: State, hz: int) -> tuple:
-    """(allowed, reason shown when it is not).  64 and 125 Hz need hole-skip."""
+    """(allowed, reason shown when it is not).  64 and 125 Hz need hole-skip.
+    Staying at the exe's own speed (or going down) is always allowed: the rule
+    is for raising it (review 2026-12-15, 01-server 35)."""
     if hz == 32 or state.hole_skip or state.hole_room:
+        return True, ""
+    if state.speed is not None and hz <= state.speed:
         return True, ""
     return False, (f"{hz} Hz needs hole-skip, and this exe has something else where hole-skip "
                    "goes, so WolfRAT cannot add it.")
@@ -486,9 +534,16 @@ def hole_plan(state: State, hz: int) -> str:
 def default_choice(state: State) -> Choice:
     """Start from what the server has, with the safe extras ticked."""
     speed = state.speed if state.speed in SPEEDS else 64
+    # No memory button when WolfRAT cannot name the setting or a hook DLL sets it
+    # unreadably: memory is then only touched if the admin picks one (review
+    # 2026-12-15, 01-server 2 and 35).  Never under a hook DLL it cannot read.
+    if state.memory_locked or state.memory is None:
+        memory = None
+    else:
+        memory = max(state.memory, 512)
     return Choice(
         speed=speed,
-        memory=max(state.memory or 512, 512),
+        memory=memory,
         laa=True,
         fps_lock=True,
         # set at start-up already: patch 12 would take that over, so only on request
@@ -515,6 +570,8 @@ class Result:
     changed: list                   # what WolfRAT changed, admin's words
     steps: list                     # what the admin does next
     report: sp.Report               # the Patches page's check of the copy
+    steps_file: str = ""            # the steps, written beside the copy ("" if that failed)
+    built: bool = True              # False = nothing was written, only game.cfg to set
 
 
 def plan_exe(data: bytes, state: State, choice: Choice) -> tuple:
@@ -539,9 +596,16 @@ def plan_exe(data: bytes, state: State, choice: Choice) -> tuple:
         _hole_tune(img, state.hole_settings, choice.speed)
     if hole:
         changed.append(hole)
-    if not state.memory_in_dll and choice.memory != state.memory:
+    if choice.memory is not None and state.memory_locked:
+        # a hook DLL WolfRAT cannot read: a changed exe value stops it starting the server
+        raise PatchError(MEMORY_LOCKED)
+    if (choice.memory is not None and not state.memory_in_dll
+            and choice.memory != state.memory):
         _exe_memory(img, choice.memory)
         changed.append(f"Mission memory {MEMORY_WORDS[choice.memory]}")
+    if choice.revert_2gb and state.old_2gb:
+        _revert_old_2gb(img)
+        changed.append(OLD_2GB_WORDS)
     if (choice.laa or choice.memory == 1024) and not state.laa:
         img.set_laa()
         changed.append("Large Address Aware")
@@ -584,9 +648,30 @@ def cfg_lines(state: State, choice: Choice) -> list:
     the admin adds them while the server is stopped (Dale: a running server
     holds game.cfg and it cannot be changed)."""
     lines = []
-    if wants_fps_lock(choice) and sp._cfg_int(state.cfg, "lock_framerate") != 7:
+    # only missing / not a number / 0 / 1 (the Patches page's rule): 8 and 16 are
+    # real settings (review 2026-12-15, 01-server 24)
+    if wants_fps_lock(choice) and sp.fps_lock_needs_line(state.cfg):
         lines.append("lock_framerate = 7")
     return lines
+
+
+MEMORY_LOCKED = ("Mission memory: this server has a hook DLL (binkw32.dll, e.g. onHook) that sets the "
+                 "memory itself, and WolfRAT cannot read which size it sets. WolfRAT leaves the memory "
+                 "as it is: changing it in the exe would stop that DLL starting the server.")
+COPY_NAME = (f"{OUT_EXE} is the copy WolfRAT builds, so WolfRAT will not build over it. Stop the "
+             f"server, rename {OUT_EXE} to jointops.exe (keep your backup), then choose that and "
+             "press Build again.")
+LAUNCHER = "jotacstarter.exe"
+LAUNCHER_STEP = ("This folder has the TAC launcher (jotacstarter.exe). It may put its own jointops.exe "
+                 "back when you press Host: after the server starts, check the Patches page shows the "
+                 "new patches.")
+
+
+def launcher_beside(exe_path: str) -> bool:
+    """The TAC launcher sits in the server folder.  Whether it replaces a patched
+    exe on Host is unsettled (review 2026-12-15, 01-server 37): the vault says it
+    did on 2.10.27, the live exe on 12-08 was a patched one started by it."""
+    return os.path.exists(os.path.join(os.path.dirname(exe_path), LAUNCHER))
 
 
 CFG_WHY = {
@@ -596,16 +681,26 @@ CFG_WHY = {
 
 def build(exe_path: str, choice: Choice, live: Optional[sp.LiveRead] = None) -> Result:
     """Write the patched copy (and DLL) beside the server's exe.  Raises PatchError."""
+    if os.path.basename(exe_path).lower() == OUT_EXE:
+        # the copy itself: it would be replaced in place, or (server running from it)
+        # every write is refused (review 2026-12-15, 01-server 11)
+        raise PatchError(COPY_NAME)
     state = read_state(exe_path, live)
     folder = os.path.dirname(exe_path)
-    with open(exe_path, "rb") as handle:
-        data = handle.read()
+    try:
+        with open(exe_path, "rb") as handle:
+            data = handle.read()
+    except OSError as exc:
+        raise PatchError(f"Could not read the server exe: {sp.os_reason(exc)}.") from None
     new_exe, changed = plan_exe(data, state, choice)
 
     new_dll = b""
-    if state.memory_in_dll and choice.memory != state.memory:
-        with open(os.path.join(folder, "binkw32.dll"), "rb") as handle:
-            new_dll = patch_dll_memory(handle.read(), choice.memory)
+    if state.memory_in_dll and choice.memory is not None and choice.memory != state.memory:
+        try:
+            with open(os.path.join(folder, "binkw32.dll"), "rb") as handle:
+                new_dll = patch_dll_memory(handle.read(), choice.memory)
+        except OSError as exc:
+            raise PatchError(f"Could not read binkw32.dll: {sp.os_reason(exc)}.") from None
         changed.append(f"Mission memory {MEMORY_WORDS[choice.memory]}")
 
     lines = cfg_lines(state, choice)
@@ -615,14 +710,13 @@ def build(exe_path: str, choice: Choice, live: Optional[sp.LiveRead] = None) -> 
     exe_changed = new_exe != data
     out_exe = os.path.join(folder, OUT_EXE) if exe_changed else ""
     out_dll = os.path.join(folder, OUT_DLL) if new_dll else ""
-    try:
-        if out_exe:
-            _write(out_exe, new_exe)
-        if out_dll:
-            _write(out_dll, new_dll)
-    except OSError as exc:
-        raise PatchError(f"Could not write into the server folder ({exc}). "
-                         "Run WolfRAT as administrator if the server is under Program Files.") from None
+    for path, blob in ((out_exe, new_exe), (out_dll, new_dll)):
+        if not path:
+            continue
+        try:
+            _write(path, blob)
+        except OSError as exc:
+            raise PatchError(write_words(exc, os.path.basename(path), "server folder")) from None
 
     planned = dict(state.cfg)
     for line in lines:
@@ -632,10 +726,10 @@ def build(exe_path: str, choice: Choice, live: Optional[sp.LiveRead] = None) -> 
     exe_name = os.path.basename(exe_path)
     steps = ["Stop the game server."]
     if out_exe:
-        steps.append(f"Rename {exe_name} to {BACKUP_EXE} (your backup).")
+        steps.append(backup_step(exe_name, free_backup_name(folder, BACKUP_EXE), BACKUP_EXE))
         steps.append(f"Rename {OUT_EXE} to {exe_name}.")
     if out_dll:
-        steps.append(f"Rename binkw32.dll to {BACKUP_DLL} (your backup).")
+        steps.append(backup_step("binkw32.dll", free_backup_name(folder, BACKUP_DLL), BACKUP_DLL))
         steps.append(f"Rename {OUT_DLL} to binkw32.dll.")
     if lines:
         said = "  and  ".join(f"{line}  ({CFG_WHY[line.split(' =')[0]]})" for line in lines)
@@ -645,15 +739,46 @@ def build(exe_path: str, choice: Choice, live: Optional[sp.LiveRead] = None) -> 
     if FP_WORDS in changed and sp._cfg_int(state.cfg, sp.FP_KEY) != 0:
         steps.append(FP_STEP)                # the admin's choice, so a step, not a required line
     steps.append("Start the server. The Patches page will show the new patches.")
-    return Result(out_exe, out_dll, changed, steps, report)
+    if launcher_beside(exe_path):
+        steps.append(LAUNCHER_STEP)
+    built = bool(out_exe or out_dll)
+    steps_file = _write_steps(folder, changed, steps) if built else ""
+    return Result(out_exe, out_dll, changed, steps, report, steps_file, built)
+
+
+def steps_text(changed: list, steps: list) -> str:
+    """The steps as plain text: kept beside the copy so they survive the server
+    stopping and WolfRAT closing (review 2026-12-15, 01-server 4)."""
+    import datetime
+    lines = [f"WolfRAT built a patched copy on {datetime.datetime.now():%Y-%m-%d %H:%M}.",
+             "Changes: " + (", ".join(changed) or "game.cfg only") + ".", "", "To swap it in:"]
+    lines += [f"{n}. {step}" for n, step in enumerate(steps, 1)]
+    return "\r\n".join(lines) + "\r\n"
+
+
+def _write_steps(folder: str, changed: list, steps: list) -> str:
+    path = os.path.join(folder, STEPS_TXT)
+    try:
+        _write(path, steps_text(changed, steps).encode("utf-8"))
+    except OSError:
+        return ""                           # the page still shows the steps
+    return path
 
 
 def _write(path: str, data: bytes) -> None:
-    """Write beside, then move into place, so a half-written copy never has the name."""
+    """Write beside, then move into place, so a half-written copy never has the name.
+    A failed write leaves no .part file behind (review 2026-12-15, 01-server 59)."""
     temp = path + ".part"
-    with open(temp, "wb") as handle:
-        handle.write(data)
-    os.replace(temp, path)
+    try:
+        with open(temp, "wb") as handle:
+            handle.write(data)
+        os.replace(temp, path)
+    except OSError:
+        try:
+            os.remove(temp)
+        except OSError:
+            pass
+        raise
 
 
 def _check_copy(exe_path: str, new_dll: bytes, cfg: dict) -> sp.Report:
