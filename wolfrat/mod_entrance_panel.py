@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QGroupBox,
                              QPlainTextEdit, QPushButton, QSpinBox, QVBoxLayout)
 
 from wolfrat import chat_markup
+from wolfrat import safe_store
 from wolfrat import manual_mode
 from wolfrat.chat_preview import ChatPreview
 from wolfrat.colour_codes import show_colour_codes
@@ -157,13 +158,12 @@ class ModEntrancePanel(QGroupBox):
         self._refresh_status()
 
     # ------------------------------------------------------------ settings
+    _LABEL = "Moderator entrance settings (wolfrat_mod_entrance.json)"
+
     def _load(self):
-        try:
-            with open(self._path, encoding="utf-8") as handle:
-                data = json.load(handle)
-        except (OSError, ValueError):
-            data = {}
-        last = data.get("last_announced") if isinstance(data, dict) else None
+        # safe_store (review-1215 17-core pattern 1).
+        data = safe_store.load_data(self._path, label=self._LABEL)
+        last = data.get("last_announced")
         if not isinstance(last, dict):
             last = {}
         last = {str(k).lower(): float(v) for k, v in last.items() if isinstance(v, (int, float))}
@@ -173,13 +173,8 @@ class ModEntrancePanel(QGroupBox):
         self.engine.prune()
         data = self.engine.config.to_dict()
         data["last_announced"] = self.engine.last_announced
-        tmp = self._path + ".tmp"
-        try:
-            with open(tmp, "w", encoding="utf-8") as handle:
-                json.dump(data, handle, indent=2)
-            os.replace(tmp, self._path)
-        except OSError as exc:
-            self._log(f"Could not save the moderator entrance settings: {exc}")
+        if not safe_store.save(self._path, data, label=self._LABEL):
+            self._log("Could not save the moderator entrance settings (the log says why).")
 
     # ------------------------------------------------------------------ UI
     def _build(self):

@@ -54,6 +54,8 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Optional
 
+from wolfrat import safe_store
+
 FILE_NAME = "wolfrat_first_blood_map.json"
 SAME_MAP_TOLERANCE = 120.0          # seconds between the two start estimates
 START_DRIFT = 90.0                  # a start estimate that moved more is written again
@@ -149,13 +151,13 @@ class FirstBloodStore:
     def path(self) -> str:
         return self._path
 
+    _LABEL = "First blood memory (wolfrat_first_blood_map.json)"
+
     def _load(self) -> Optional[MapRecord]:
-        try:
-            with open(self._path, "r", encoding="utf-8") as handle:
-                data = json.load(handle)
-        except (OSError, ValueError):
-            return None
-        if not isinstance(data, dict) or not data.get("map"):
+        # safe_store (review-1215 17-core pattern 1): BOM-tolerant, a damaged
+        # file kept aside.  Short-lived state: no owner action needed.
+        data = safe_store.load_data(self._path, label=self._LABEL)
+        if not data.get("map"):
             return None
         try:
             start = data.get("start")
@@ -176,13 +178,7 @@ class FirstBloodStore:
         if self.record is None:
             return
         self.record.updated = self._clock()
-        temporary = self._path + ".tmp"
-        try:
-            with open(temporary, "w", encoding="utf-8") as handle:
-                json.dump(asdict(self.record), handle, indent=2)
-            os.replace(temporary, self._path)
-        except OSError:
-            pass
+        safe_store.save(self._path, asdict(self.record), label=self._LABEL, backup=False)
 
     # ---- what WolfRAT does ---------------------------------------------------
     def new_map(self, map_name: str, start: Optional[float], pid: Optional[int]) -> None:

@@ -53,8 +53,10 @@ from dataclasses import dataclass, field
 from typing import Callable, Iterable, Optional
 
 from wolfrat import lag_comp as lc
+from wolfrat import safe_store
 
 FILE_NAME = "wolfrat_player_tune.json"
+LABEL = "Auto-tune per player (wolfrat_player_tune.json)"
 FILE_VERSION = 3                      # 3 = the recent-shots window, one entry per player
 
 OFF, WATCH, ON = lc.TUNE_OFF, lc.TUNE_WATCH, lc.TUNE_APPLY
@@ -710,17 +712,22 @@ class PlayerTuner:
 
     # ------------------------------------------------------------ the file
     def load(self) -> None:
-        try:
-            with open(self.path, encoding="utf-8") as fh:
-                data = json.load(fh)
-        except FileNotFoundError:
-            return
-        except Exception as exc:                        # unreadable or not JSON
-            self._broken(exc)
-            return
-        try:
-            if not isinstance(data, dict) or not isinstance(data.get("players"), dict):
+        # safe_store (review-1215 17-core pattern 1): BOM-tolerant; a damaged
+        # file is kept as .damaged-<date> (an older one is never written over)
+        # and, if it can't be moved, never saved over.
+        def players_table(data):
+            if not isinstance(data.get("players"), dict):
                 raise ValueError("no players table")
+        got = safe_store.load(self.path, label=LABEL, check=players_table)
+        if got.status == safe_store.MISSING:
+            return
+        if got.status != safe_store.OK:
+            self.players = {}
+            self.problem = got.message
+            self._log("Auto-tune per player: " + self.problem)
+            return
+        data = got.data
+        try:
             file_ver = data.get("version", 1)
             self.players = {str(n): PlayerEntry.from_json(str(n), d)
                             for n, d in data["players"].items()}
@@ -848,15 +855,11 @@ class PlayerTuner:
                   f"under the old rule")
 
     def _broken(self, exc: Exception) -> None:
-        """Start empty, and keep the file that could not be read as .bad."""
+        """Start empty, and keep the file that could not be read (safe_store:
+        ``.damaged-<date>``, the owner told, never saved over if it can't move)."""
         self.players = {}
-        bad = self.path + ".bad"
-        try:
-            os.replace(self.path, bad)
-        except OSError:
-            pass
-        self.problem = (f"{os.path.basename(self.path)} could not be read ({exc}) - kept as "
-                        f"{os.path.basename(bad)}, starting with nothing learned.")
+        got = safe_store.set_aside(self.path, label=LABEL, reason=str(exc))
+        self.problem = got.message + " Starting with nothing learned."
         self._log("Auto-tune per player: " + self.problem)
 
     def save(self, now: Optional[float] = None) -> bool:
@@ -868,16 +871,12 @@ class PlayerTuner:
         data = {"version": FILE_VERSION,
                 "saved": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
                 "players": {n: e.to_json() for n, e in sorted(self.players.items())}}
-        tmp = self.path + ".tmp"
-        try:
-            os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(data, fh, indent=1)
-            os.replace(tmp, self.path)
-        except OSError as exc:
-            if str(exc) != self._save_error:
-                self._save_error = str(exc)
-                self._log(f"Auto-tune per player: could not save {FILE_NAME} ({exc}).")
+        if not safe_store.save(self.path, data, label=LABEL, indent=1):
+            why = ("it could not be read at start and is not written over" if safe_store.is_locked(self.path)
+                   else "the log says why")
+            if why != self._save_error:
+                self._save_error = why
+                self._log(f"Auto-tune per player: could not save {FILE_NAME} ({why}).")
             return False
         self._save_error = ""
         self._dirty = False

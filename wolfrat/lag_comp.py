@@ -1903,17 +1903,18 @@ class HistoryBook:
     while it runs, so a crash loses nothing."""
 
     KEEP = 60
+    LABEL = "Lag compensation history (wolfrat_lag_comp_history.json)"
 
     def __init__(self, path):
         import json
         self._json = json
         self.path = path
-        try:
-            with open(path, encoding="utf-8") as fh:
-                rows = json.load(fh)
-            self.rows = rows if isinstance(rows, list) else []
-        except Exception:
-            self.rows = []
+        # safe_store (review-1215 17-core pattern 1): a damaged file is kept
+        # aside and the owner told; a row that is not a record is left out.
+        from wolfrat import safe_store
+        self._store = safe_store
+        rows = safe_store.load_data(path, label=self.LABEL, expect=list, default=list)
+        self.rows = [row for row in rows if isinstance(row, dict)]
 
     def record(self, pid: int, stats: Stats, settings: Settings, now: Optional[float] = None,
                player_tune: Optional[dict] = None) -> bool:
@@ -1996,11 +1997,8 @@ class HistoryBook:
                 new[k] = new.get(k, 0) + earlier.get(k, 0)
             new["earlier"] = earlier
 
-    def save(self) -> None:
-        tmp = str(self.path) + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            self._json.dump(self.rows, fh, indent=1)
-        os.replace(tmp, self.path)
+    def save(self) -> bool:
+        return self._store.save(self.path, self.rows, label=self.LABEL, indent=1)
 
 
 class EventLogger:

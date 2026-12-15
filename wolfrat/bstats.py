@@ -44,9 +44,12 @@ def _get_client_id(data_dir: Path):
         data_dir.mkdir(parents=True, exist_ok=True)
         identity_path = data_dir / "bstats_id.txt"
         if identity_path.exists():
-            return identity_path.read_text(encoding="utf-8").strip()
+            identity = identity_path.read_text(encoding="utf-8-sig", errors="replace").strip()
+            if identity:                 # an empty file (a cut-short write) gets a new id
+                return identity
         identity = str(uuid.uuid4())
-        identity_path.write_text(identity, encoding="utf-8")
+        from wolfrat import safe_store   # temp file + swap (review-1215 17-core pattern 1)
+        safe_store.save_text(identity_path, identity, label="Telemetry id (bstats_id.txt)")
         return identity
     except Exception:
         return str(uuid.uuid4())

@@ -17,6 +17,8 @@ import os
 from dataclasses import dataclass
 from typing import Optional
 
+from wolfrat import safe_store
+
 FILE_NAME = "wolfrat_time_left.json"
 MIN_MINUTES, MAX_MINUTES = 1, 240
 MAX_TRIES = 5                    # failed attempts to put the length back, then WolfRAT gives up
@@ -63,15 +65,15 @@ class TimeRestore:
         self._last_left: dict = {}       # server -> minutes left at the last look (not saved)
 
     # ---- the file -----------------------------------------------------------
+    _LABEL = "Phone time-left changes (wolfrat_time_left.json)"
+
     def _read(self) -> dict:
-        if not self._path or not os.path.exists(self._path):
+        # safe_store (review-1215 17-core pattern 1): BOM-tolerant, a damaged
+        # file kept aside.  Short-lived state.
+        if not self._path:
             return {}
-        try:
-            with open(self._path, "r", encoding="utf-8") as handle:
-                data = json.load(handle)
-        except (OSError, ValueError):
-            return {}
-        servers = data.get("servers") if isinstance(data, dict) else None
+        data = safe_store.load_data(self._path, label=self._LABEL)
+        servers = data.get("servers")
         if not isinstance(servers, dict):
             return {}
         found = {str(key): Pending.from_json(value) for key, value in servers.items()}
@@ -80,14 +82,10 @@ class TimeRestore:
     def _write(self) -> None:
         if not self._path:
             return
-        try:
-            tmp = self._path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as handle:
-                json.dump({"servers": {key: entry.to_json()
-                                       for key, entry in self._pending.items()}}, handle, indent=2)
-            os.replace(tmp, self._path)
-        except OSError:
-            pass                         # it still holds until WolfRAT closes
+        # A failed write: it still holds until WolfRAT closes (logged by safe_store).
+        safe_store.save(self._path, {"servers": {key: entry.to_json()
+                                                 for key, entry in self._pending.items()}},
+                        label=self._LABEL, backup=False)
 
     # ---- what the bridge asks -------------------------------------------------
     def pending(self, server: str) -> Optional[Pending]:

@@ -23,6 +23,7 @@ from PyQt6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QLabel, QSpinBox,
 
 from wolfrat import coop_guard
 from wolfrat import manual_mode
+from wolfrat import safe_store
 from wolfrat.auto_balance import (DEFAULT_GAP, DEFAULT_TRIGGER, FAIR_SCORE, MODE_JOINTOPS, MODE_LABELS,
                                   MODE_OFF, MODE_WOLFRAT, START_HOLD_SECONDS, TEAM_NAMES, VOLUNTEER,
                                   Balancer, Move, Note, Place, Say, Tell, is_team_game, teams)
@@ -90,22 +91,26 @@ class AutoBalancePanel(QWidget):
         self.refresh_status()
 
     # ---- settings file ----------------------------------------------------------
+    _LABEL = "Auto balance settings (wolfrat_balance.json)"
+
     def _load(self) -> dict:
-        try:
-            with open(self._path) as f:
-                data = json.load(f)
-            return data if isinstance(data, dict) else {}
-        except (OSError, ValueError):
-            return {}
+        # safe_store + one check per value (review-1215 04-players 34,
+        # 17-core pattern 1): a damaged file is kept aside and the owner told
+        # (no silent switch-off); a gap outside 2-6 or not a number gets the
+        # default.
+        data = safe_store.load_data(self._path, label=self._LABEL)
+        if "gap" in data:
+            data["gap"] = safe_store.pick(data, "gap", DEFAULT_GAP, int, label=self._LABEL)
+            if not 2 <= data["gap"] <= 6:
+                safe_store.pick({"gap": None}, "gap", DEFAULT_GAP, int, label=self._LABEL)
+                data["gap"] = DEFAULT_GAP
+        return data
 
     def _save(self) -> None:
-        try:
-            with open(self._path, "w") as f:
-                json.dump({"mode": self.mode, "gap": self.balancer.gap,
-                           "skill": self.balancer.skill_on, "trigger": self.balancer.trigger,
-                           "place": self._place_wanted, "last_on": self.last_on}, f, indent=2)
-        except OSError:
-            pass
+        safe_store.save(self._path, {"mode": self.mode, "gap": self.balancer.gap,
+                                     "skill": self.balancer.skill_on, "trigger": self.balancer.trigger,
+                                     "place": self._place_wanted, "last_on": self.last_on},
+                        label=self._LABEL)
 
     # ---- UI -------------------------------------------------------------------------
     def _build(self) -> None:

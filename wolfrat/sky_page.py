@@ -25,6 +25,7 @@ from PyQt6.QtWidgets import (
 )
 
 from wolfrat import map_timeline
+from wolfrat import safe_store
 from wolfrat import sky
 from wolfrat import weather_dynamic as dyn
 from wolfrat.weather_wildlife_page import scroll_column
@@ -927,15 +928,45 @@ class SkyPage(QWidget):
             self._script = "unknown"            # ask again now and then
 
     # ------------------------------------------------------------- settings
+    _LABEL = "Sky colours and map rules (wolfrat_sky.json)"
+
     def _load(self) -> dict:
-        try:
-            if self._file.exists():
-                data = json.loads(self._file.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    return data
-        except Exception:
-            pass
-        return {}
+        """safe_store + one check per value (review-1215 14-weather 2,
+        17-core pattern 1): a damaged file is kept aside and the owner told; a
+        value of the wrong kind falls back to its own default, one unusable
+        sky is left out, and WolfRAT still opens."""
+        data = safe_store.load_data(self._file, label=self._LABEL)
+        pick = safe_store.pick
+        for key, default in (("mods", False), ("announce", True), ("last_minute", False)):
+            if key in data:
+                data[key] = pick(data, key, default, bool, label=self._LABEL)
+        if "minutes" in data:
+            value = pick(data, "minutes", None, int, lo=0, label=self._LABEL)
+            if value is None:
+                del data["minutes"]
+            else:
+                data["minutes"] = value
+        for key in ("editor", "own", "maps"):
+            if key in data and not isinstance(data[key], dict):
+                pick(data, key, {}, dict, label=self._LABEL)          # one log line
+                del data[key]
+        if "editor" in data:
+            try:
+                sky.Look.from_json(data["editor"])
+            except Exception:
+                pick({"editor": None}, "editor", {}, dict, label=self._LABEL)
+                del data["editor"]
+        own = {}
+        for key, look in (data.get("own") or {}).items():
+            try:
+                if isinstance(look, dict):
+                    sky.Look.from_json(look)
+                    own[key] = look
+            except Exception:
+                pick({key: None}, key, {}, dict, label=self._LABEL)
+        if "own" in data:
+            data["own"] = own
+        return data
 
     def _save(self, *_):
         if not hasattr(self, "fade_spin"):
@@ -949,7 +980,5 @@ class SkyPage(QWidget):
             "own": {k: {"label": s.label, **s.look.to_json()} for k, s in self._own.items()},
             "maps": dict(self._map_rules),
         }
-        try:
-            self._file.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        except Exception as exc:
-            self._log(f"Sky: could not save settings ({exc}).")
+        if not safe_store.save(self._file, data, label=self._LABEL):
+            self._log("Sky: could not save settings (the log says why).")

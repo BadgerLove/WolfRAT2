@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
 )
 
 from wolfrat import map_timeline
+from wolfrat import safe_store
 from wolfrat import weather
 from wolfrat import whisper
 from wolfrat import server_link
@@ -165,15 +166,7 @@ class WeatherTab(QWidget):
         # Other pages that work on the same server handle (the Live patches
         # page): wants_write() / server_tick(memory, writable) / no_server(text)
         self._server_tickers = []
-        try:
-            if self._settings_file.exists():
-                saved = json.loads(self._settings_file.read_text(encoding="utf-8"))
-                if isinstance(saved, dict):
-                    self._settings.update(
-                        {k: v for k, v in saved.items() if k in self._settings}
-                    )
-        except Exception:
-            pass
+        self._load_settings()
 
         self._build_ui()
         self._timer = QTimer(self)
@@ -444,6 +437,25 @@ class WeatherTab(QWidget):
             self.log_list.takeItem(0)
         wire_log(f"[WEATHER] {message}")
 
+    _LABEL = "Weather settings, map rules and timed steps (wolfrat_weather.json)"
+
+    def _load_settings(self):
+        """safe_store + one check per value (review-1215 14-weather 2,
+        17-core pattern 1): a damaged file is kept aside and the owner told
+        (never wiped at the first poll); a value of the wrong kind falls back
+        to its own default instead of stopping WolfRAT opening."""
+        saved = safe_store.load_data(self._settings_file, label=self._LABEL)
+        for key, default in list(self._settings.items()):
+            if key in saved:
+                self._settings[key] = safe_store.pick(saved, key, default, type(default),
+                                                      lo=0 if type(default) is int else None,
+                                                      label=self._LABEL)
+        try:
+            weather_dynamic.DynamicConfig.from_json(self._settings.get("dynamic"))
+        except Exception:
+            safe_store.pick({"dynamic": None}, "dynamic", {}, dict, label=self._LABEL)
+            self._settings["dynamic"] = {}
+
     def _save(self, *_):
         self._settings.update({
             "mods_enabled": self.mods_cb.isChecked(),
@@ -462,10 +474,8 @@ class WeatherTab(QWidget):
             "timelines": map_timeline.timelines_to_json(self.dynamic_page.timelines()),
             "wildlife": self.wildlife_page.config(),
         })
-        try:
-            self._settings_file.write_text(json.dumps(self._settings, indent=2), encoding="utf-8")
-        except Exception as exc:
-            wire_log(f"[WEATHER] could not save settings: {exc}")
+        if not safe_store.save(self._settings_file, self._settings, label=self._LABEL):
+            wire_log("[WEATHER] could not save settings (see the line above)")
 
     def _detach(self):
         if self._memory is not None:

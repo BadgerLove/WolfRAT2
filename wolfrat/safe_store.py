@@ -375,7 +375,7 @@ def _damaged(path: str, label: str, reason: str, default, expect=None, check=Non
             _states[key] = _State(stamp=_stamp(path), known=True, held=_LOCKED)
         _report(Problem(label, path, "damaged", message))
         return Loaded(_fresh(default), DAMAGED, None, message)
-    backup = _from_bak(path, expect, check)
+    backup = None if expect is _NO_BAK else _from_bak(path, expect, check)
     if backup is not None:
         message = (f"{label} could not be read ({reason}). WolfRAT used the last good copy "
                    f"({os.path.basename(path)}.bak) instead. The unreadable file was kept as "
@@ -391,6 +391,17 @@ def _damaged(path: str, label: str, reason: str, default, expect=None, check=Non
                               base=copy.deepcopy(data) if backup is not None else None)
     _report(Problem(label, path, "damaged", message, kept_as=kept))
     return Loaded(data, DAMAGED, kept, message)
+
+
+def set_aside(path, *, label: str, reason: str, default=None) -> Loaded:
+    """A page found the contents unusable after reading them: keep the file
+    as ``.damaged-<date>``, tell the owner, hold saves (as :func:`load` does).
+    No ``.bak`` fallback here: the page decided the data is not usable."""
+    return _damaged(str(path), label, reason, default if default is not None else dict,
+                    expect=_NO_BAK, check=None)
+
+
+_NO_BAK = object()
 
 
 def load_data(path, **kwargs):
