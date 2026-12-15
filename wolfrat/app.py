@@ -11297,7 +11297,29 @@ class WeaponsTab(QWidget):
         self._live_weapons = []              # the server's list, kept while a rule is shown
         self._rule_view = None               # match of the rule the grid shows, None = the server
         self._loaded_map = None              # () -> map the server has loaded (memory), or None
+        self._read_at = None                 # 07 A4: when the server's list was last read
+        self._connected_view = True
         self._build_ui()
+        # 07 A4: the grid says 'the server now', so the list is read again
+        # every 45 s while this tab is on screen (changes from the console,
+        # another admin tool or the server's own console used to never show).
+        self._reread_timer = QTimer(self)
+        self._reread_timer.timeout.connect(self._reread_weapons)
+        self._reread_timer.start(45000)
+
+    def _reread_weapons(self):
+        if not self.isVisible() or not getattr(self.server, "is_connected", False):
+            return
+        try:
+            self.server.refresh_weapons(quiet=True)
+        except Exception:
+            pass   # disconnected meanwhile: the next read tries again
+
+    def set_connected(self, connected):
+        """07 A4: grey the grid and say so while the link is down."""
+        self._connected_view = bool(connected)
+        self.weapon_table.setEnabled(self._connected_view)
+        self._refresh_grid_source()
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
@@ -11383,8 +11405,12 @@ class WeaponsTab(QWidget):
         self.map_enabled_cb = QCheckBox("Set the weapons for each map when it loads")
         self.map_enabled_cb.setToolTip(
             "When the server goes to a new map, WolfRAT sends that map's saved weapons\n"
-            "(within a few seconds, before the spawn timer runs out). Players already\n"
-            "holding a weapon keep it until they die.")
+            "before it loads (WolfRAT's own switches always; a map that ends by itself\n"
+            "only when WolfRAT runs on the server's PC - otherwise a few seconds after\n"
+            "the load). Players already holding a weapon keep it until they die.\n\n"
+            "While this is ticked it overrides the server's own (game.cfg) weapon\n"
+            "settings on every map; pick 'My saved default weapons' below to keep\n"
+            "your normal list on maps without a rule.")
         self.map_enabled_cb.toggled.connect(self._on_map_enabled)
         col.addWidget(self.map_enabled_cb)
 
@@ -11393,8 +11419,19 @@ class WeaponsTab(QWidget):
         self.map_no_rule_combo = QComboBox()
         for key, label in map_weapons.NO_RULE_LABELS.items():
             self.map_no_rule_combo.addItem(label, key)
+        self.map_no_rule_combo.setToolTip(
+            "Every weapon Yes: maps without a rule get every weapon.\n"
+            "Keep the last map's weapons: nothing is sent (the game keeps the last\n"
+            "map's list - it does not reset at a map change).\n"
+            "My saved default weapons: the list saved with 'Save as default'.")
         self.map_no_rule_combo.currentIndexChanged.connect(self._on_map_no_rule)
         row.addWidget(self.map_no_rule_combo)
+        default_btn = SatisfyingButton("Save as default")
+        default_btn.setToolTip(
+            "Save the weapons the server has now as your default for maps without\n"
+            "a rule (e.g. your game.cfg list), used with 'My saved default weapons'.")
+        default_btn.clicked.connect(self._save_default_weapons)
+        row.addWidget(default_btn)
         row.addStretch()
         col.addLayout(row)
 
@@ -11425,7 +11462,7 @@ class WeaponsTab(QWidget):
         copy_btn.clicked.connect(self._copy_map_rule)
         buttons.addWidget(copy_btn)
         remove_btn = SatisfyingButton("Remove rule")
-        remove_btn.setToolTip("Delete the selected map's rule")
+        remove_btn.setToolTip("Delete the highlighted map's rule")
         remove_btn.clicked.connect(self._remove_map_rule)
         buttons.addWidget(remove_btn)
         apply_btn = SatisfyingButton("Apply now")
@@ -11469,10 +11506,22 @@ class WeaponsTab(QWidget):
         keep = None
         table.blockSignals(True)
         table.setRowCount(0)
+        try:
+            known = [name for name, _label in (self._map_list() if self._map_list else [])]
+        except Exception:
+            known = []
         for i, rule in enumerate(rules):
             table.insertRow(i)
             shown = rule.match if not rule.label else f"{rule.label}  ({rule.match})"
-            table.setItem(i, 0, QTableWidgetItem(shown))
+            item = QTableWidgetItem(shown)
+            if known and not map_weapons.rule_matches_a_map(rule, known):
+                # 05 B4 / 07: a renamed map (or an old partial rule such as
+                # 'western') matches no map file now: say so.
+                item.setText(f"{shown}  - no map with this file name on the server")
+                item.setForeground(QColor("#ff8060"))
+                item.setToolTip("Rules match the exact map file name. Copy this rule to the "
+                                "map's new name, then remove it.")
+            table.setItem(i, 0, item)
             table.setItem(i, 1, QTableWidgetItem(rule.summary()))
             table.setItem(i, 2, QTableWidgetItem(rule.saved))
             if viewed and map_weapons.map_key(rule.match) == viewed:
@@ -11539,9 +11588,20 @@ class WeaponsTab(QWidget):
     def _refresh_grid_source(self):
         rule = self._viewed_rule()
         if rule is None:
-            self.weapon_group.setTitle("Weapons Availability - the server now")
+            # 07 A4: when it was read, and greyed when not connected.
+            if not getattr(self, "_connected_view", True):
+                self.weapon_group.setTitle("Weapons Availability - not connected")
+                when = (f" (read at {self._read_at})" if getattr(self, "_read_at", None) else "")
+                self.grid_source_label.setText(
+                    f"Not connected: this is the server's list as last read{when}.")
+                self.show_server_btn.setVisible(False)
+                return
+            read = getattr(self, "_read_at", None)
+            self.weapon_group.setTitle("Weapons Availability - the server"
+                                       + (f" (read at {read})" if read else ""))
             self.grid_source_label.setText(
-                "Showing the weapons the server has right now. Changes go straight to the server. "
+                "Showing the weapons the server had when WolfRAT last read them (every "
+                "45 s, and after every change). Changes go straight to the server. "
                 "Click a map in Map Weapons above to see or change its saved weapons.")
             self.show_server_btn.setVisible(False)
             return
@@ -11605,6 +11665,8 @@ class WeaponsTab(QWidget):
             what = f"rule '{rule.match}' ({rule.summary()})"
         else:
             what = "no rule: " + map_weapons.NO_RULE_LABELS[keeper.config.no_rule].lower()
+            if keeper.config.no_rule == map_weapons.NO_RULE_DEFAULT and not keeper.config.default:
+                what += " (none saved yet: every weapon Yes)"
         state = "" if keeper.config.enabled else "  [off]"
         self.map_current_label.setText(f"Current map: {self._display_name(current)}  ->  {what}{state}")
 
@@ -11622,25 +11684,100 @@ class WeaponsTab(QWidget):
         current = current or map_weapons.current_map_from_missions(missions)
         before = self.map_weapons.current_map
         self.map_weapons.on_next(map_weapons.next_map_from_missions(missions))
-        self.map_weapons.on_map(current)
+        self.map_weapons.on_map(current, map_weapons.current_half(missions))
         if current and current != before:
             self._refresh_map_current()
             self._refresh_grid_source()
+
+    def _offer_all_yes(self, why, reason):
+        """07 A1: Map Weapons turned off / 'keep the last map's weapons' /
+        the playing map's rule removed: the server keeps its restricted list on
+        every map after this (the game does not reset it at a map change:
+        Game_ApplySessionSettingsToGlobals @0x551500 only on a session's
+        first map, Kong.c L315733; vault Development/Map Weapons.md). Ask."""
+        if self.map_weapons is None:
+            return
+        entries = list(getattr(self.server, "weapon_entries", None) or ())
+        limited = [e for e in entries if e.mode is not WeaponMode.ALWAYS]
+        if entries and not limited:
+            return                                   # every weapon is Yes already
+        if not getattr(self.server, "is_connected", False):
+            self.map_status_label.setText(
+                "Last: not connected - the server keeps the weapons it has now.")
+            return
+        count = f"{len(limited)} weapon(s) are not Yes" if entries else "it may still have a map's restricted list"
+        answer = QMessageBox.question(
+            self, "Map Weapons",
+            f"{why}\n\nThe server keeps the weapons it has now ({count}) on every map "
+            "after this: the game does not reset them at a map change.\n\n"
+            "Put every weapon back to Yes now?")
+        if answer == QMessageBox.StandardButton.Yes:
+            self.map_weapons.all_yes_now(reason)
+            self.server._log(f"[MAP WEAPONS] every weapon back to Yes ({reason})")
+        else:
+            self.map_status_label.setText("Last: the server keeps the weapons it has now.")
 
     def _on_map_enabled(self, checked):
         if self.map_weapons is not None:
             self.map_weapons.set_enabled(checked)
             self.server._log(f"[MAP WEAPONS] {'on' if checked else 'off'}")
             self._refresh_map_current()
+            if not checked:
+                self._offer_all_yes("Map Weapons is off now.", "Map Weapons turned off")
 
     def _on_map_no_rule(self, _index):
         if self.map_weapons is not None:
-            self.map_weapons.set_no_rule(self.map_no_rule_combo.currentData())
+            choice = self.map_no_rule_combo.currentData()
+            self.map_weapons.set_no_rule(choice)
             self._refresh_map_current()
+            keeper = self.map_weapons
+            if (choice == map_weapons.NO_RULE_LEAVE and keeper.config.enabled
+                    and map_weapons.rule_for(keeper.current_map, keeper.config.rules) is None):
+                self._offer_all_yes("Maps without a rule now keep the last map's weapons.",
+                                    "maps without a rule keep the last list")
+
+    def _save_default_weapons(self):
+        """07 A7: the server's list now = the default for maps without a rule."""
+        keeper = self.map_weapons
+        entries = list(getattr(self.server, "weapon_entries", None) or ())
+        if keeper is None or not entries:
+            QMessageBox.information(self, "Map Weapons",
+                                    "Connect to the server first: WolfRAT needs its weapon list.")
+            return
+        count = keeper.save_default(entries)
+        index = self.map_no_rule_combo.findData(map_weapons.NO_RULE_DEFAULT)
+        if index >= 0:
+            self.map_no_rule_combo.setCurrentIndex(index)
+        self.server._log(f"[MAP WEAPONS] saved the server's {count} weapons as the default for maps without a rule")
+        self.map_status_label.setText(
+            f"Last: saved the server's weapons as your default for maps without a rule")
+        self._refresh_map_current()
+
+    def _busy_switching(self, title):
+        """07 A10: between a round's end and the next load the server already
+        has the NEXT map's weapons; Save / Apply would mix the two maps."""
+        keeper = self.map_weapons
+        upcoming = keeper.preparing_next() if keeper is not None else None
+        if upcoming is None:
+            return False
+        QMessageBox.information(
+            self, title,
+            f"The round has ended and the weapons for the next map "
+            f"({self._display_name(upcoming)}) are already on the server. "
+            "Wait until it has loaded, then try again.")
+        return True
+
+    def _picked_rule_row(self):
+        """The highlighted rule's row, or -1 (07 A13: currentRow() acted on a
+        rule that was no longer highlighted)."""
+        rows = self.map_rules_table.selectionModel().selectedRows()
+        return rows[0].row() if rows else -1
 
     def _save_map_rule(self):
         keeper = self.map_weapons
         if keeper is None:
+            return
+        if self._busy_switching("Save for this map"):
             return
         self._show_server_weapons()                  # it saves the server's weapons: show those
         current = keeper.current_map
@@ -11651,10 +11788,7 @@ class WeaponsTab(QWidget):
                                     "and its weapon list.")
             return
         existing = map_weapons.rule_for(current, keeper.config.rules)
-        if existing is not None and map_weapons.map_key(existing.match) != map_weapons.map_key(current):
-            match = existing.match           # a partial rule (say "western") covers this map: update that one
-        else:
-            match = current
+        match = existing.match if existing is not None else current   # exact names only now
         rule = keeper.save_rule(current, entries, label=self._display_name(current), match=match)
         self.server._log(f"[MAP WEAPONS] saved rule '{rule.match}': {rule.summary()}")
         self.map_status_label.setText(
@@ -11671,7 +11805,7 @@ class WeaponsTab(QWidget):
                                     "then click 'Save for this map'.")
             return
         from wolfrat.map_weapons_copy_dialog import CopyRuleDialog
-        row = self.map_rules_table.currentRow()
+        row = self._picked_rule_row()
         if 0 <= row < len(keeper.config.rules):
             source = keeper.config.rules[row]
         else:
@@ -11690,19 +11824,27 @@ class WeaponsTab(QWidget):
 
     def _remove_map_rule(self):
         keeper = self.map_weapons
-        row = self.map_rules_table.currentRow()
+        row = self._picked_rule_row()
         if keeper is None or row < 0 or row >= len(keeper.config.rules):
             return
         rule = keeper.config.rules[row]
         answer = QMessageBox.question(self, "Map Weapons", f"Remove the weapons rule for '{rule.match}'?")
         if answer != QMessageBox.StandardButton.Yes:
             return
+        playing = self._rule_is_live(rule)
         keeper.remove_rule(rule.match)
         self.server._log(f"[MAP WEAPONS] removed rule '{rule.match}'")
         self._refresh_map_rules()
+        if playing and keeper.config.no_rule == map_weapons.NO_RULE_LEAVE:
+            self._offer_all_yes("The rule for the map being played is removed.",
+                                "the playing map's rule removed")
+        elif playing:
+            keeper.apply_now()   # the map now gets 'maps without a rule'
 
     def _apply_map_rule_now(self):
         if self.map_weapons is not None:
+            if self._busy_switching("Apply now"):
+                return
             self.map_weapons.apply_now()
 
     def _note_manual_weapon_change(self):
@@ -11740,8 +11882,10 @@ class WeaponsTab(QWidget):
         """The authoritative ADMDEF list returned by retail.  Shown unless the grid
         is showing a saved map's rule (then it only keeps the rows in step)."""
         self._live_weapons = list(weapons)
+        self._read_at = time.strftime("%H:%M:%S")
         rule = self._viewed_rule()
         self._render_weapons(self._live_weapons if rule is None else self._rule_entries(rule))
+        self._refresh_grid_source()
 
     def _render_weapons(self, weapons):
         weapons = list(weapons)
@@ -11816,15 +11960,17 @@ class WeaponsTab(QWidget):
         if rule is not None:
             self._edit_rule(rule, {weapon.name: mode}, single=weapon)
             return
-        self._note_manual_weapon_change()
+        def done(_result):
+            # 07 A12: marked as a hand change only once the server took it.
+            self._note_manual_weapon_change()
+            self.server._log(f"ADMDEF {weapon.admdef_id} is now {mode.value}")
+
         submit_admin(
             self,
             lambda: self.server.set_weapon(weapon.admdef_id, mode),
-            lambda _result: self.server._log(
-                f"ADMDEF {weapon.admdef_id} is now {mode.value}"
-            ),
+            done,
             f"Change weapon ADMDEF {weapon.admdef_id}",
-            lambda _message: self.server.refresh_weapons(),
+            lambda _message: when_connected(self.server, self.server.refresh_weapons),
         )
 
     def _set_all_weapons(self, mode):
@@ -11833,15 +11979,16 @@ class WeaponsTab(QWidget):
             self._edit_rule(rule, {w.name: mode for w in self._weapons_by_row}, all_mode=mode)
             self._render_weapons(self._rule_entries(rule))
             return
-        self._note_manual_weapon_change()
+        def done(_result):
+            self._note_manual_weapon_change()   # 07 A12: only once the server took it
+            self.server._log(f"Every weapon is now {mode.value}")
+
         submit_admin(
             self,
             lambda: self.server.set_all_weapons(mode),
-            lambda _result: self.server._log(
-                f"Every weapon is now {mode.value}"
-            ),
+            done,
             "Change every weapon",
-            lambda _message: self.server.refresh_weapons(),
+            lambda _message: when_connected(self.server, self.server.refresh_weapons),
         )
 
 
@@ -12685,6 +12832,8 @@ class MainWindow(QMainWindow):
         self.signals.connected_signal.connect(self.mods_tab.on_connect)
         self.signals.connected_signal.connect(lambda: self.missions_tab.set_connected(True))   # review-1215 05 A15
         self.signals.disconnected_signal.connect(lambda: self.missions_tab.set_connected(False))
+        self.signals.connected_signal.connect(lambda: self.weapons_tab.set_connected(True))   # 07 A4
+        self.signals.disconnected_signal.connect(lambda: self.weapons_tab.set_connected(False))
         self.signals.connected_signal.connect(self.phone_bridge.schedule_publish)
         self.signals.connected_signal.connect(lambda: sounds.play("connect"))
         self.signals.disconnected_signal.connect(lambda: self.set_connected(False, 'Disconnected'))
