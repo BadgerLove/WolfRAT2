@@ -44,6 +44,9 @@ from wolfrat import mycmd
 from wolfrat import mmr_reply
 from wolfrat import single_instance
 from wolfrat import window_size
+from wolfrat import crash_report
+from wolfrat import page_guard
+from wolfrat import update_swap
 from wolfrat.weather_tab import WeatherTab, scroll_column
 from wolfrat import mod_grant
 from wolfrat.mod_entrance_panel import ModEntrancePanel
@@ -588,37 +591,12 @@ def _web_admin_urls(port, lan_ips):
     return "\n".join(lines)
 
 
-def _build_update_batch(dest_path, current_exe, log_path):
-    """Build the self-update batch script.
+# The update batch lives in update_swap.py (review 2026-12-15): paths go to cmd
+# as environment variables, the old exe is kept as .old, a failure says so.
 
-    Waits for the old exe to free by retrying the ``move`` itself, rather than
-    polling a hard-coded process image name. ``move /y`` fails while the target
-    is still locked and succeeds the instant the process exits, so it tests the
-    actual file. This is immune to the exe having been renamed (the old
-    ``tasklist`` filter for ``WolfRAT2.exe`` never matched a renamed exe, so the
-    swap raced the still-locked file) and to a second WolfRAT copy running
-    elsewhere (which used to hang the tasklist wait forever). Bounded to 150
-    attempts so it can never loop indefinitely.
-    """
-    return (
-        '@echo off\n'
-        f'echo [%date% %time%] Update started >> "{log_path}"\n'
-        'set /a tries=0\n'
-        ':retry\n'
-        f'move /y "{dest_path}" "{current_exe}" >> "{log_path}" 2>&1\n'
-        'if not errorlevel 1 goto done\n'
-        'set /a tries+=1\n'
-        'if %tries% geq 150 (\n'
-        f'    echo [%date% %time%] ERROR: exe still locked after 150 tries, giving up >> "{log_path}"\n'
-        '    goto done\n'
-        ')\n'
-        'ping -n 2 127.0.0.1 >nul\n'
-        'goto retry\n'
-        ':done\n'
-        f'echo [%date% %time%] Update complete, launching >> "{log_path}"\n'
-        f'start "" "{current_exe}"\n'
-        'del "%~f0"\n'
-    )
+# main()'s crash reporter and window, for the page guard and the error notice.
+_ACTIVE_REPORTER = None
+_ACTIVE_WINDOW = None
 
 
 def coop_swaps_blocked(server) -> bool:
@@ -679,6 +657,41 @@ def schedule_once(owner: QObject, delay_ms: int, callback):
     timer.timeout.connect(timer.deleteLater)
     timer.start(delay_ms)
     return timer
+
+
+# Refresh / a direct server call with no admin link (review 2026-12-15, 17-core
+# pattern 4): a plain line for the owner, never the crash box.
+NOT_CONNECTED = "Not connected to a server - connect on the Server tab first."
+
+
+def tell_not_connected(widget=None, what=""):
+    """Say 'Not connected' on the status bar and beside the button. Returns the text."""
+    text = f"{what}: {NOT_CONNECTED}" if what else NOT_CONNECTED
+    wire_log(f"[NOT CONNECTED] {text}")
+    try:
+        if isinstance(widget, QWidget):
+            show = getattr(widget.window(), "show_feedback", None)
+            if callable(show):
+                show(text)
+            if widget.isVisible():
+                from PyQt6.QtWidgets import QToolTip
+                QToolTip.showText(widget.mapToGlobal(widget.rect().center()), text, widget)
+    except Exception:
+        pass
+    return text
+
+
+def when_connected(server, action, widget=None, what=""):
+    """``action()`` when the admin link is up; otherwise (or when it drops on
+    the way) 'Not connected' instead of an error. None when not run."""
+    if not getattr(server, "is_connected", False):
+        tell_not_connected(widget, what)
+        return None
+    try:
+        return action()
+    except ConnectionError:
+        tell_not_connected(widget, what)
+        return None
 
 
 class ServerTab(QWidget):
@@ -786,7 +799,8 @@ class ServerTab(QWidget):
         btn_layout.addWidget(self.disconnect_btn)
 
         self.refresh_btn = SatisfyingButton("Refresh All")
-        self.refresh_btn.clicked.connect(lambda: self.server.refresh_all())
+        self.refresh_btn.clicked.connect(lambda: when_connected(
+            self.server, self.server.refresh_all, self.refresh_btn, "Refresh All"))
         self.refresh_btn.setEnabled(False)
         btn_layout.addWidget(self.refresh_btn)
 
@@ -1521,7 +1535,8 @@ class PlayersTab(QWidget):
         balance_btn_layout.addWidget(self.shuffle_btn)
 
         refresh_btn = QPushButton("Refresh")
-        refresh_btn.clicked.connect(self.server.refresh_players)
+        refresh_btn.clicked.connect(lambda: when_connected(
+            self.server, self.server.refresh_players, refresh_btn, "Refresh"))
         balance_btn_layout.addWidget(refresh_btn)
 
         balance_layout.addLayout(balance_btn_layout)
@@ -1878,7 +1893,8 @@ class MissionsTab(QWidget):
         # Bottom buttons
         avail_btns = QHBoxLayout()
         refresh_avail_btn = SatisfyingButton("Refresh")
-        refresh_avail_btn.clicked.connect(self.server.refresh_available_maps)
+        refresh_avail_btn.clicked.connect(lambda: when_connected(
+            self.server, self.server.refresh_available_maps, refresh_avail_btn, "Refresh"))
         avail_btns.addWidget(refresh_avail_btn)
 
         self.rescan_btn = SatisfyingButton("Rescan Maps")
@@ -1935,7 +1951,8 @@ class MissionsTab(QWidget):
         # Rotation buttons
         rot_btns = QHBoxLayout()
         refresh_rot_btn = SatisfyingButton("Refresh")
-        refresh_rot_btn.clicked.connect(self.server.refresh_missions)
+        refresh_rot_btn.clicked.connect(lambda: when_connected(
+            self.server, self.server.refresh_missions, refresh_rot_btn, "Refresh"))
         rot_btns.addWidget(refresh_rot_btn)
 
         setnext_btn = SatisfyingButton("Queue Next")
@@ -2214,9 +2231,10 @@ class MissionsTab(QWidget):
         self.rescan_btn.setEnabled(True)
         if isinstance(outcome, map_rescan.Result):
             self.server._log(outcome.line())
-            # The server's list has new numbers now: read both lists again.
-            self.server.refresh_available_maps()
-            self.server.refresh_missions()
+            # The server's list has new numbers now: read both lists again
+            # (link gone meanwhile: a plain line, and the warning below still shows).
+            when_connected(self.server, self.server.refresh_available_maps, None, "Rescan Maps")
+            when_connected(self.server, self.server.refresh_missions, None, "Rescan Maps")
             if outcome.too_long:
                 QMessageBox.warning(
                     self, "Rescan Maps",
@@ -2369,7 +2387,7 @@ class MissionsTab(QWidget):
             self.server._log(
                 "Cannot open mission actions: row has no queue identity"
             )
-            self.server.refresh_missions()
+            when_connected(self.server, self.server.refresh_missions, self, "Map list")
             return
         filename = mission.filename
         name = self._parse_mission_name(filename)
@@ -2482,7 +2500,7 @@ class MissionsTab(QWidget):
                 self.server._log(
                     "Cannot run selected map: mission row has no identity"
                 )
-                self.server.refresh_missions()
+                when_connected(self.server, self.server.refresh_missions, self, "Run Now")
                 return
             self._switch_to_mission(mission)
 
@@ -2515,7 +2533,7 @@ class MissionsTab(QWidget):
                 self.server._log(
                     "Cannot queue selected map: mission row has no identity"
                 )
-                self.server.refresh_missions()
+                when_connected(self.server, self.server.refresh_missions, self, "Queue Next")
                 return
             self._queue_mission(mission)
 
@@ -2564,7 +2582,7 @@ class MissionsTab(QWidget):
             self.server._log(
                 "Cannot remove selected map: mission row has no identity"
             )
-            self.server.refresh_missions()
+            when_connected(self.server, self.server.refresh_missions, self, "Remove")
             return
         self._remove_mission(mission)
 
@@ -4326,7 +4344,8 @@ class SettingsTab(QWidget):
 
     def _do_refresh(self):
         """Re-fetch settings from server."""
-        self.server.refresh_settings()
+        if when_connected(self.server, self.server.refresh_settings, self, "Refresh") is None:
+            return
         self._show_feedback("Settings refreshed")
 
     def _on_slider_pressed(self, key):
@@ -10151,7 +10170,8 @@ class WeaponsTab(QWidget):
 
         update_list_btn = SatisfyingButton("Update List from Server")
         update_list_btn.setToolTip("Refresh weapons list from server")
-        update_list_btn.clicked.connect(self.server.refresh_weapons)
+        update_list_btn.clicked.connect(lambda: when_connected(
+            self.server, self.server.refresh_weapons, update_list_btn, "Update List from Server"))
         weapon_layout.addWidget(update_list_btn)
 
 
@@ -11212,35 +11232,122 @@ class WebAdminTab(QWidget):
 
 
 class DownloadWorker(QThread):
+    """Downloads the update to ``<dest>.part``, checks it (update_swap.check_download:
+    the whole length, version.json's exe_size / exe_sha256 when published, an exe
+    header, a sane size), and only then names it ``dest``. Cancel = a stop flag the
+    read loop checks (never QThread.terminate on a thread running Python).
+    progress: 0-100, or -1 once when the server sends no length."""
+
     progress = pyqtSignal(int)
     finished = pyqtSignal(str)
     error = pyqtSignal(str)
 
-    def __init__(self, url, dest):
+    def __init__(self, url, dest, expected_size=None, expected_sha256=None):
         super().__init__()
         self.url = url
         self.dest = dest
+        self.expected_size = expected_size
+        self.expected_sha256 = expected_sha256
+        self._stop = threading.Event()
+
+    def cancel(self):
+        self._stop.set()
+
+    @property
+    def cancelled(self):
+        return self._stop.is_set()
 
     def run(self):
+        import hashlib
+        part = self.dest + '.part'
         try:
             import urllib.request
             req = urllib.request.Request(self.url, headers={'User-Agent': 'Mozilla/5.0'})
-            with urllib.request.urlopen(req, timeout=10) as response, open(self.dest, 'wb') as out_file:
-                total_size = int(response.getheader('Content-Length', 0))
-                downloaded = 0
-                chunk_size = 8192
-                while True:
-                    chunk = response.read(chunk_size)
+            digest = hashlib.sha256()
+            head = b''
+            downloaded = 0
+            with urllib.request.urlopen(req, timeout=10) as response, open(part, 'wb') as out_file:
+                try:
+                    total_size = int(response.getheader('Content-Length') or 0)
+                except ValueError:
+                    total_size = 0
+                if total_size <= 0:
+                    self.progress.emit(-1)
+                last = -1
+                while not self._stop.is_set():
+                    chunk = response.read(65536)
                     if not chunk:
                         break
+                    if len(head) < 2:
+                        head += chunk[:2 - len(head)]
+                    digest.update(chunk)
                     out_file.write(chunk)
                     downloaded += len(chunk)
                     if total_size > 0:
-                        percent = int((downloaded / total_size) * 100)
-                        self.progress.emit(percent)
+                        percent = min(100, int((downloaded / total_size) * 100))
+                        if percent != last:
+                            last = percent
+                            self.progress.emit(percent)
+            if self._stop.is_set():
+                self._forget(part)
+                return
+            update_swap.check_download(
+                head=head, got=downloaded, content_length=total_size,
+                expected_size=self.expected_size, expected_sha256=self.expected_sha256,
+                sha256_hex=digest.hexdigest())
+            os.replace(part, self.dest)
             self.finished.emit(self.dest)
-        except Exception as e:
-            self.error.emit(str(e))
+        except update_swap.BadDownload as error:
+            self._forget(part)
+            self.error.emit(str(error))
+        except OSError as error:
+            self._forget(part)
+            if self._stop.is_set():
+                return
+            folder = os.path.dirname(self.dest)
+            if isinstance(error, PermissionError) or getattr(error, 'winerror', None) == 5:
+                self.error.emit(
+                    f"WolfRAT could not save the update in its own folder ({folder}). "
+                    "If WolfRAT is in Program Files, move it to a folder you own (or run it "
+                    "as administrator once). Nothing was changed.")
+            else:
+                self.error.emit(f"The download failed: {error}. Nothing was changed.")
+        except Exception as error:
+            self._forget(part)
+            if not self._stop.is_set():
+                self.error.emit(f"The download failed: {error}. Nothing was changed.")
+
+    @staticmethod
+    def _forget(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+class _VersionCheckSignals(QObject):
+    """The version check's answer, back on the window's thread."""
+    answered = pyqtSignal(object, bool)     # version.json (dict), manual check?
+    failed = pyqtSignal(str, bool)
+
+
+def _fetch_version_json(url, signals, manual, timeout=10):
+    """Worker thread: version.json, never on the window's thread (17-core
+    fault 18: a slow or dead site froze the window for 5-20 s)."""
+    try:
+        import urllib.request
+        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read(1_000_000))
+        if not isinstance(data, dict):
+            raise ValueError("the update information is not in the expected form")
+        outcome = (signals.answered, (data, manual))
+    except Exception as error:
+        outcome = (signals.failed, (str(error), manual))
+    try:
+        outcome[0].emit(*outcome[1])
+    except RuntimeError:            # the window closed meanwhile
+        pass
 
 
 class MainWindow(QMainWindow):
@@ -11254,6 +11361,24 @@ class MainWindow(QMainWindow):
         self.runtime = runtime or DesktopRuntime.production()
         self._started = False
         self._shutdown = False
+        # Pages / parts that could not be built (page_guard.py): their tab says
+        # why, and one notice lists them after the window opens.
+        self.broken_pages = []
+        crash_log = self.runtime.path(crash_report.LOG_NAME)
+        self.crash_reporter = (
+            _ACTIVE_REPORTER
+            if _ACTIVE_REPORTER is not None and _ACTIVE_REPORTER.log_path == crash_log
+            else crash_report.CrashReporter(crash_log, MainWindow._CURRENT_VERSION))
+        self._closing_for_update = False
+        self._version_signals = _VersionCheckSignals(self)
+        self._version_signals.answered.connect(self._on_version_answer)
+        self._version_signals.failed.connect(self._on_version_failed)
+        self._version_checking = False
+        self.dl_worker = None
+        MissionsStore = self._guarded("Map list store", "MissionsStore",
+                                      "wolfrat_missions.json", widget=False)
+        StatsStore = self._guarded("Player stats", "StatsStore", "wolfrat_stats.db", widget=False)
+        WolfWebServer = self._guarded("Web Admin server", "WolfWebServer", widget=False)
         self._web_led_timer = QTimer(self)
         self._web_led_timer.setSingleShot(True)
         self._web_led_timer.timeout.connect(self._refresh_web_led)
@@ -11287,7 +11412,9 @@ class MainWindow(QMainWindow):
         self.server = ServerManager()
         # Chat, joins/leaves and map changes from the server's memory when it
         # runs on this PC (memory_feed.py); the 5 s poll otherwise.
-        self.memory_feed = memory_feed.MemoryFeed(self.server, log=wire_log)
+        self.memory_feed = self._page(
+            "Server memory chat reader",
+            lambda: memory_feed.MemoryFeed(self.server, log=wire_log), widget=False)
         self.signals = LogSignals()
         self.missions_store = MissionsStore(self.runtime)
         self.stats_store = StatsStore(self.runtime)
@@ -11316,8 +11443,11 @@ class MainWindow(QMainWindow):
         # (ban list, kick/ban/warn, private lines, weather, lag comp, Manual
         # mode) run on this thread through one queued signal, and what only
         # this window knows is published to the web server as one snapshot.
-        self.phone_bridge = PhoneBridge(self, self.web_server, parent=self)
-        self.phone_bridge.attach()
+        def _phone_bridge():
+            bridge = PhoneBridge(self, self.web_server, parent=self)
+            bridge.attach()
+            return bridge
+        self.phone_bridge = self._page("Phone page link", _phone_bridge, widget=False)
         # A map list going on the server: the page follows it map by map.
         self.missions_tab.on_feed_changed = self.phone_bridge.publish_soon
         # The page's alerts: kicks, bans and warnings the server took (chat
@@ -11365,7 +11495,9 @@ class MainWindow(QMainWindow):
         self.signals.settings_signal.connect(self.settings_tab.update_settings)
         self.signals.settings_signal.connect(self.server_tab.update_settings)
         self.signals.weapons_signal.connect(self.weapons_tab.update_weapons)
-        self._start_map_weapons()
+        self.map_weapons = None
+        self._page("Map Weapons", self._start_map_weapons, files=("wolfrat_map_weapons.json",),
+                   widget=False)
         # Link settings tab to map voting tab for GameTime sync
         self.settings_tab._map_voting_tab = self.map_voting_tab
         self.signals.settings_signal.connect(lambda s: self._update_title(s.get('servername', '')))
@@ -11420,7 +11552,123 @@ class MainWindow(QMainWindow):
         else:
             self.setWindowTitle("WolfRAT 2.10.44 - Joint Operations Server Admin")
 
+    # ---- one bad page never stops WolfRAT opening (page_guard.py) --------
+    def _page(self, label, make, files=(), widget=True):
+        """``make()``, or a 'could not load' stand-in when it raises."""
+        return page_guard.build(
+            label, make, files=files, widget=widget, broken=self.broken_pages,
+            reporter=self.crash_reporter, folder=str(self.runtime.data_dir),
+            note=page_guard.DEPENDS.get(label, ""), log=wire_log)
+
+    def _guarded(self, label, class_name, *files, widget=True):
+        """The class ``class_name`` (this module's), built through ``_page``."""
+        cls = globals()[class_name]
+
+        def make(*args, **kwargs):
+            return self._page(label, lambda: cls(*args, **kwargs), files=files, widget=widget)
+        return make
+
+    def broken_pages_text(self):
+        lines = ["Some parts of WolfRAT could not be opened. Each shows a 'could not load' "
+                 "page instead; everything else opened and works.", ""]
+        for label, reason, files, note in self.broken_pages:
+            line = f"- {label}: {reason}"
+            if files:
+                line += f" (reads {', '.join(files)})"
+            lines.append(line)
+            if note:
+                lines.append(f"   {note}")
+        lines += ["", "If a settings file was damaged (a crash or power cut while it was being "
+                  "saved, or an edit by hand), rename or remove it and restart WolfRAT. "
+                  f"The files are in: {self.runtime.data_dir}",
+                  "", f"The details are in {crash_report.LOG_NAME} in the same folder."]
+        return "\n".join(lines)
+
+    def _show_broken_pages(self):
+        """One notice after the window opens. Never modal: WolfRAT keeps running."""
+        if not self.broken_pages or self._shutdown:
+            return
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("WolfRAT: some pages could not load")
+        box.setText(self.broken_pages_text())
+        box.setWindowModality(Qt.WindowModality.NonModal)
+        box.setModal(False)
+        box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self._broken_pages_box = box
+        box.show()
+
+    def _check_last_update(self):
+        """The last Update could not be put in place: say so (17-core fault 19),
+        and clear a downloaded file left behind."""
+        if not getattr(sys, 'frozen', False):
+            return
+        folder = os.path.dirname(os.path.abspath(sys.executable))
+        reason = update_swap.take_failed_marker(folder)
+        update_swap.remove_leftover(folder)
+        if reason is None:
+            return
+        text = (f"The last update could not be put in place ({reason}). You are still on "
+                f"v{self._CURRENT_VERSION}. Press 'Check for Updates' to try again. "
+                f"The steps are in {update_swap.LOG_NAME} in WolfRAT's folder.")
+        wire_log(f"Update: the last update was NOT applied - {reason}")
+        try:
+            self.server_tab.log(text)
+        except Exception:
+            pass
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Update not applied")
+        box.setText(text)
+        box.setWindowModality(Qt.WindowModality.NonModal)
+        box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        box.show()
+
     def _build_ui(self):
+        # Every page and panel below is built through a guard (page_guard.py,
+        # review 2026-12-15 pattern 2): one that raises becomes a 'could not
+        # load' page and the rest of WolfRAT opens. The names are rebound here
+        # so the construction lines further down stay exactly as they were.
+        guard = self._guarded
+        ServerTab = guard("Server", "ServerTab", "wolfrat_servers.json")
+        ConsoleTab = guard("Console", "ConsoleTab")
+        PlayersTab = guard("Players", "PlayersTab")
+        MissionsTab = guard("Missions", "MissionsTab", "wolfrat_rotations.json")
+        SettingsTab = guard("Settings", "SettingsTab", "wolfrat_mods.json")
+        WeaponsTab = guard("Weapons", "WeaponsTab")
+        ChatBotTab = guard("Chat Bot", "ChatBotTab", "wolfrat_chat.json")
+        MessagesTab = guard("Messages", "MessagesTab", "wolfrat_messages.json",
+                            "wolfrat_private_welcome.json")
+        SpreeTab = guard("Sprees", "SpreeTab", "wolfrat_sprees.json")
+        ModsTab = guard("Mods", "ModsTab", "wolfrat_mods.json", "wolfrat_mod_grant.json",
+                        "wolfrat_mod_entrance.json")
+        MapVotingTab = guard("Map Voting", "MapVotingTab", "wolfrat_recently_played.json")
+        WebAdminTab = guard("Web Admin", "WebAdminTab", "wolfrat_web.json")
+        WeatherTab = guard("Weather/Wildlife", "WeatherTab", "wolfrat_weather.json",
+                           "wolfrat_sky.json", "wolfrat_missions.json")
+        ServerLinkPanel = guard("Server link", "ServerLinkPanel")
+        ServerPatchesPanel = guard("Server patches", "ServerPatchesPanel")
+        LivePatchesPanel = guard("Live patches", "LivePatchesPanel", "wolfrat_live_patches.json")
+        LagCompPanel = guard("Lag comp", "LagCompPanel", "wolfrat_lag_comp.json",
+                             "wolfrat_lag_comp_history.json", "wolfrat_player_tune.json")
+        ServerPatcherPanel = guard("Server patcher", "ServerPatcherPanel")
+        ClientPatcherPanel = guard("Client patcher", "ClientPatcherPanel",
+                                   "wolfrat_client_patcher.json")
+        ManualModePanel = guard("Manual mode", "ManualModePanel", "wolfrat_manual_mode.json")
+        BansTab = guard("Bans", "BansTab", "wolfrat_bans.json", "wolfrat_player_history.json",
+                        "wolfrat_ip_checks.json", "wolfrat_idle.json")
+        NowPlayingTab = guard("Now Playing", "NowPlayingTab")
+        AutoBalancePanel = guard("Auto-balance", "AutoBalancePanel", "wolfrat_balance.json")
+        KeepStatsPanel = guard("Keep stats", "KeepStatsPanel", "wolfrat_keep_stats.json")
+        ScoreboardTimePanel = guard("Scoreboard time", "ScoreboardTimePanel",
+                                    "wolfrat_scoreboard_time.json")
+        CareerPanel = guard("Career (ranks)", "CareerPanel", "wolfrat_career.json",
+                            "wolfrat_career.db")
+        MatchRecordsPanel = guard("Match records", "MatchRecordsPanel", "wolfrat_matches.json",
+                                  "wolfrat_matches.db")
+        GlobalStatsPanel = guard("Global TAC stats", "GlobalStatsPanel", "wolfrat_global.json",
+                                 "wolfrat_global.db")
+
         central = QWidget()
         self.setCentralWidget(central)
         layout = QVBoxLayout(central)
@@ -11550,10 +11798,13 @@ class MainWindow(QMainWindow):
         # does what its admin clicks.
         self._manual_mode_dialog_open = False
         manual_mode.state.reset()
-        manual_mode.state.configure(
-            self.runtime.path("wolfrat_manual_mode.json"),
-            log=lambda text: self.server._log(text),
-        )
+        try:
+            manual_mode.state.configure(
+                self.runtime.path("wolfrat_manual_mode.json"),
+                log=lambda text: self.server._log(text),
+            )
+        except Exception as error:      # a damaged file must not stop the window opening
+            wire_log(f"[PAGES] Manual mode settings could not be read: {error}")
         self.manual_mode_panel = ManualModePanel(
             self._manual_mode_switch)
         self.server_tab.add_manual_mode_panel(self.manual_mode_panel)
@@ -11591,7 +11842,8 @@ class MainWindow(QMainWindow):
         self.server._bans_tab = self.bans_tab  # Players tab + mods' !ban go through the list
         # Now Playing: looks at the match through the Bans tab's read-only handle.
         self.now_playing_tab = NowPlayingTab(
-            reader=getattr(self.bans_tab, "_reader", None),
+            reader=(None if page_guard.is_broken(self.bans_tab)
+                    else getattr(self.bans_tab, "_reader", None)),
             server_info=self._now_playing_info,
         )
         self.messages_tab.bans_tab = self.bans_tab  # where-from line reads its connection checks
@@ -11607,7 +11859,9 @@ class MainWindow(QMainWindow):
             return family or vote_rules.game_mode(self.map_voting_tab._current_map)
 
         # Private replies ride on the Weather tab's writable handle (whisper.py).
-        self.whisperer = whisper.Whisperer(self.weather_tab.writable_memory)
+        self.whisperer = self._page(
+            "Private replies", lambda: whisper.Whisperer(self.weather_tab.writable_memory),
+            widget=False)
         self.mods_tab.whisperer = self.whisperer
         self._whisper_timer = QTimer(self)
         self._whisper_timer.timeout.connect(self._whisper_tick)
@@ -11759,12 +12013,12 @@ class MainWindow(QMainWindow):
         # same helper carries !mycmd's private answers, so it is loaded whether
         # or not the rank sound is ticked (the career panel still decides the
         # sound itself before it queues a rank-up line).
-        self.rank_tone = rank_tone.RankTone(
+        self.rank_tone = self._page("Rank sounds and private lines", lambda: rank_tone.RankTone(
             str(self.runtime.data_dir),
             enabled=lambda: True,
             quiet=manual_mode.quiet,
             log=_career_log,
-        )
+        ), widget=False)
         self.weather_tab.add_server_ticker(self.rank_tone)
         # !mycmd: the answer goes to the one player through the helper, no sound.
         self.mods_tab.private_line = lambda name, text: self.rank_tone.queue_line(
@@ -11983,8 +12237,16 @@ class MainWindow(QMainWindow):
             self.web_admin_tab.start_configured_server()
         if self.runtime.auto_connect_enabled:
             self._autoconnect_timer.start(500)
-        # Check for updates in background (non-blocking, silent if up to date)
-        QTimer.singleShot(2000, self._auto_check_updates)
+        if self.broken_pages:
+            schedule_once(self, 0, self._show_broken_pages)
+        try:
+            self._check_last_update()
+        except Exception as error:
+            wire_log(f"Update: could not check the last update: {error}")
+        # Check for updates in background (non-blocking, silent if up to date).
+        # Not in an isolated run (tests, the smoke check): no outside contact there.
+        if self.runtime.auto_connect_enabled or self.runtime.telemetry_enabled:
+            schedule_once(self, 2000, self._auto_check_updates)
 
     # ---- Manual mode ----------------------------------------------------
     def _manual_mode_before_connect(self, host, port):
@@ -12126,39 +12388,55 @@ class MainWindow(QMainWindow):
 
     def _auto_check_updates(self):
         """Silent startup check — only pop up if update available."""
-        try:
-            import urllib.request, json
-            req = urllib.request.Request(self._VERSION_URL, headers={'User-Agent': 'Mozilla/5.0'})
-            resp = urllib.request.urlopen(req, timeout=5)
-            data = json.loads(resp.read())
-            wolfrat_data = data.get('wolfrat', {})
-            latest_version = wolfrat_data.get('version', self._CURRENT_VERSION)
-            if self._is_newer(latest_version, self._CURRENT_VERSION):
-                self._show_update_dialog(wolfrat_data, latest_version)
-        except Exception:
-            pass  # Silent on failure
+        self._run_version_check(manual=False)
 
     def _check_for_updates(self):
         """Manual check — show popup either way."""
+        self._run_version_check(manual=True)
+
+    def _run_version_check(self, manual):
+        """version.json is fetched on a worker; the answer comes back by signal
+        (17-core fault 18: the window froze for 5-20 s on a slow site)."""
+        if self._shutdown or self._version_checking:
+            return
+        self._version_checking = True
+        if manual:
+            try:
+                self.update_btn.setEnabled(False)
+                self.update_btn.setText("Checking...")
+            except Exception:
+                pass
+        threading.Thread(
+            target=_fetch_version_json,
+            args=(self._VERSION_URL, self._version_signals, manual),
+            name="wolfrat-version-check", daemon=True,
+        ).start()
+
+    def _version_check_done(self):
+        self._version_checking = False
         try:
-            import urllib.request, json
-            req = urllib.request.Request(
-                self._VERSION_URL,
-                headers={'User-Agent': 'Mozilla/5.0'}
-            )
-            resp = urllib.request.urlopen(req, timeout=5)
-            data = json.loads(resp.read())
+            self.update_btn.setEnabled(True)
+            self.update_btn.setText("Check for Updates")
+        except Exception:
+            pass
 
-            wolfrat_data = data.get('wolfrat', {})
-            latest_version = wolfrat_data.get('version', self._CURRENT_VERSION)
+    def _on_version_answer(self, data, manual):
+        self._version_check_done()
+        if self._shutdown:
+            return
+        wolfrat_data = data.get('wolfrat', {}) if isinstance(data, dict) else {}
+        if not isinstance(wolfrat_data, dict):
+            wolfrat_data = {}
+        latest_version = wolfrat_data.get('version', self._CURRENT_VERSION)
+        if self._is_newer(latest_version, self._CURRENT_VERSION):
+            self._show_update_dialog(wolfrat_data, latest_version)
+        elif manual:
+            QMessageBox.information(self, 'Up to Date', 'You are running the latest version of WolfRAT.')
 
-            if self._is_newer(latest_version, self._CURRENT_VERSION):
-                self._show_update_dialog(wolfrat_data, latest_version)
-            else:
-                QMessageBox.information(self, 'Up to Date', 'You are running the latest version of WolfRAT.')
-
-        except Exception as e:
-            QMessageBox.warning(self, 'Update Check Failed', f'Could not check for updates.\n\nError: {e}')
+    def _on_version_failed(self, error, manual):
+        self._version_check_done()
+        if manual and not self._shutdown:
+            QMessageBox.warning(self, 'Update Check Failed', f'Could not check for updates.\n\nError: {error}')
 
     def _show_update_dialog(self, wolfrat_data, latest_version):
         """Show the update dialog with scrollable changelog."""
@@ -12206,37 +12484,72 @@ class MainWindow(QMainWindow):
 
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._start_update_download(
-                wolfrat_data.get('exe_url', 'https://fmj-squad.com/downloads/WolfRAT2.exe')
+                wolfrat_data.get('exe_url', 'https://fmj-squad.com/downloads/WolfRAT2.exe'),
+                wolfrat_data,
             )
 
-    def _start_update_download(self, url):
+    def _update_folder(self):
+        """Where the update is downloaded: next to the exe (same drive as the swap,
+        no Windows user name in the path); the data folder when run from source."""
+        if getattr(sys, 'frozen', False):
+            return os.path.dirname(os.path.abspath(sys.executable))
+        return str(self.runtime.data_dir)
+
+    def _start_update_download(self, url, wolfrat_data=None):
         if not url:
             QMessageBox.warning(self, 'Error', 'No download URL provided in the update config.')
+            return
+        if self.dl_worker is not None and self.dl_worker.isRunning():
+            return
+        busy = self._busy_on_server_text()
+        if busy and QMessageBox.question(
+                self, 'Update WolfRAT',
+                f"{busy}\n\nUpdating closes WolfRAT, which stops it half way. Update anyway?",
+        ) != QMessageBox.StandardButton.Yes:
             return
 
         from PyQt6.QtWidgets import QProgressDialog
         self.progress_dialog = QProgressDialog('Downloading update...', 'Cancel', 0, 100, self)
         self.progress_dialog.setWindowTitle('Updating WolfRAT')
         self.progress_dialog.setWindowModality(Qt.WindowModality.WindowModal)
-        self.progress_dialog.setAutoClose(True)
+        self.progress_dialog.setAutoClose(False)
         self.progress_dialog.show()
 
-        import tempfile
-        dest_path = os.path.join(tempfile.gettempdir(), 'WolfRAT2_update.exe')
+        expected_size, expected_sha256 = update_swap.expected_from(wolfrat_data)
+        dest_path = os.path.join(self._update_folder(), update_swap.UPDATE_FILE)
 
-        self.dl_worker = DownloadWorker(url, dest_path)
-        self.dl_worker.progress.connect(self.progress_dialog.setValue)
+        self.dl_worker = DownloadWorker(url, dest_path, expected_size, expected_sha256)
+        self.dl_worker.progress.connect(self._on_download_progress)
         self.dl_worker.finished.connect(self._on_download_finished)
         self.dl_worker.error.connect(self._on_download_error)
-        self.progress_dialog.canceled.connect(self.dl_worker.terminate)
+        self.progress_dialog.canceled.connect(self.dl_worker.cancel)
         self.dl_worker.start()
 
+    def _on_download_progress(self, percent):
+        dialog = getattr(self, 'progress_dialog', None)
+        if dialog is None:
+            return
+        if percent < 0:
+            dialog.setRange(0, 0)           # no length from the server: a moving bar
+        else:
+            dialog.setValue(percent)
+
+    def _close_progress_dialog(self):
+        dialog = getattr(self, 'progress_dialog', None)
+        if dialog is None:
+            return
+        try:
+            dialog.canceled.disconnect()    # closing the box must not count as Cancel
+        except (TypeError, RuntimeError):
+            pass
+        dialog.close()
+
     def _on_download_error(self, err):
-        self.progress_dialog.close()
+        self._close_progress_dialog()
         QMessageBox.warning(self, 'Download Failed', f'Failed to download update:\n\n{err}')
 
     def _on_download_finished(self, dest_path):
-        self.progress_dialog.close()
+        self._close_progress_dialog()
 
         if not getattr(sys, 'frozen', False):
             QMessageBox.information(self, 'Update', 'Update downloaded! (Running from source, skipping update).')
@@ -12244,12 +12557,19 @@ class MainWindow(QMainWindow):
 
         current_exe = os.path.abspath(sys.executable)
         exe_dir = os.path.dirname(current_exe)
-        bat_path = os.path.join(exe_dir, '_update.bat')
-        log_path = os.path.join(exe_dir, '_update.log')
+        bat_path = os.path.join(exe_dir, update_swap.BATCH_NAME)
 
-        bat_content = _build_update_batch(dest_path, current_exe, log_path)
-        with open(bat_path, 'w') as f:
-            f.write(bat_content)
+        # Paths go to cmd as environment variables, never as batch text
+        # (update_swap.py: a u-umlaut or % in a folder name stopped the swap).
+        try:
+            update_swap.write_batch(bat_path)
+        except OSError as error:
+            QMessageBox.warning(
+                self, 'Update not applied',
+                f"WolfRAT could not write in its own folder ({exe_dir}): {error}\n\n"
+                "If WolfRAT is in Program Files, move it to a folder you own (or run it "
+                "as administrator once), then update again. Nothing was changed.")
+            return
 
         import subprocess
         # CREATE_NO_WINDOW only. Combining it with DETACHED_PROCESS stops the
@@ -12264,12 +12584,21 @@ class MainWindow(QMainWindow):
             k: v for k, v in os.environ.items()
             if not (k.startswith('_PYI') or k.startswith('_MEI'))
         }
-        subprocess.Popen(
-            ['cmd', '/c', bat_path],
-            creationflags=subprocess.CREATE_NO_WINDOW,
-            env=clean_env
-        )
+        env = update_swap.update_env(
+            clean_env, new_path=dest_path, exe_path=current_exe, batch_path=bat_path)
+        try:
+            subprocess.Popen(
+                update_swap.batch_command(),
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                env=env
+            )
+        except OSError as error:
+            QMessageBox.warning(
+                self, 'Update not applied',
+                f"WolfRAT could not start the update step: {error}\n\nNothing was changed.")
+            return
         wire_log('Update: exiting for swap')
+        self._closing_for_update = True
         QApplication.quit()
 
     def flash_sync_led(self):
@@ -12373,6 +12702,12 @@ class MainWindow(QMainWindow):
             )
         except Exception as error:
             wire_log(f"Could not save the window size: {error}")
+        # Gone from the screen at once; the waits below (connection, web server,
+        # telemetry) then never look like a hung window (17-core fault 23).
+        try:
+            self.hide()
+        except Exception:
+            pass
         for timer in self.findChildren(QTimer):
             timer.stop()
 
@@ -12386,11 +12721,15 @@ class MainWindow(QMainWindow):
             ("career database", self.career_panel.shutdown),
             # what auto-tune per player has learned (saved at most once a minute)
             ("lag comp auto-tune", self.lag_comp_panel.shutdown),
+            # its worker thread (17-core fault 22: close() had no caller)
+            ("map weapons", self._close_map_weapons),
+            ("update download", self._stop_update_download),
         ]
         if self.runtime.telemetry_enabled:
             from wolfrat import bstats
 
-            cleanups.append(("telemetry", bstats.bstats_stop))
+            # Daemon threads: wait half a second at most, not up to 6 s each.
+            cleanups.append(("telemetry", lambda: bstats.bstats_stop(join_timeout=0.5)))
 
         for label, cleanup in cleanups:
             try:
@@ -12398,9 +12737,46 @@ class MainWindow(QMainWindow):
             except Exception as error:
                 wire_log(f"Shutdown could not stop {label}: {error}")
 
-    def closeEvent(self, event):
-        """Clean shutdown."""
+    def _close_map_weapons(self):
+        keeper = getattr(self, "map_weapons", None)
+        if keeper is not None and not page_guard.is_broken(keeper):
+            keeper.close()
 
+    def _stop_update_download(self):
+        worker = self.dl_worker
+        if worker is not None and worker.isRunning():
+            worker.cancel()
+            worker.wait(1000)
+
+    def _busy_on_server_text(self):
+        """What WolfRAT is still putting on the server (a map list, a weapon set),
+        or None (17-core fault 22)."""
+        parts = []
+        try:
+            feed = self.missions_tab._feed_busy_text()
+        except Exception:
+            feed = None
+        if isinstance(feed, str) and feed:
+            parts.append(feed)
+        keeper = getattr(self, "map_weapons", None)
+        applying = getattr(keeper, "applying", None) if keeper is not None else None
+        if isinstance(applying, str) and applying:
+            parts.append(f"WolfRAT is still setting the weapons for {applying}.")
+        return " ".join(parts) or None
+
+    def closeEvent(self, event):
+        """Clean shutdown. Asks first while a map list or a weapon set is still
+        going onto the server (closing would leave it half done)."""
+
+        if not self._shutdown and not self._closing_for_update:
+            busy = self._busy_on_server_text()
+            if busy and QMessageBox.question(
+                    self, 'Close WolfRAT',
+                    f"{busy}\n\nClosing now stops it half way, and the server keeps what it "
+                    "got so far. Close anyway?",
+            ) != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
         self.shutdown()
         event.accept()
 
@@ -12502,10 +12878,14 @@ def schedule_desktop_smoke(
                 "web_stopped": not window.web_server.is_running,
                 "retail_disconnected": not window.server.is_connected,
                 **resources,
+                # The page guard lets the window open with a broken page; the
+                # build check must still fail on one.
+                "pages_built": not window.broken_pages,
             }
             payload = {
                 "ok": all(checks.values()),
                 "tab_count": window.tabs.count(),
+                "broken_pages": [entry[0] for entry in window.broken_pages],
                 "resources": resources,
                 "checks": checks,
             }
@@ -12565,8 +12945,15 @@ def main(argv=None, runtime: DesktopRuntime | None = None):
     runtime = runtime or launch.runtime
     wire_log("=== WolfRAT 2.10.44 STARTED ===")
 
-    # Catch-all exception handler for debugging
-    import traceback
+    # Every unexpected error: appended to wolfrat_crash.log (UTF-8, dated, with
+    # the version), from the window and from background threads; while WolfRAT
+    # runs, one non-modal notice with a count, never a box that stops it
+    # (crash_report.py, review 2026-12-15 faults 9, 16, 17, 27).
+    global _ACTIVE_REPORTER
+    reporter = crash_report.CrashReporter(
+        runtime.path(crash_report.LOG_NAME), MainWindow._CURRENT_VERSION,
+        parent=lambda: _ACTIVE_WINDOW)
+    _ACTIVE_REPORTER = reporter
 
     def write_smoke_failure(error):
         payload = {
@@ -12581,28 +12968,19 @@ def main(argv=None, runtime: DesktopRuntime | None = None):
         except Exception:
             pass
 
-    def excepthook(exc_type, exc_value, exc_tb):
-        tb = ''.join(traceback.format_exception(exc_type, exc_value, exc_tb))
-        print(f"\n=== CRASH ===\n{tb}\n============")
-        try:
-            with open(runtime.path("wolfrat_crash.log"), 'w') as f:
-                f.write(tb)
-        except Exception:
-            pass
-        if launch.smoke_test:
-            write_smoke_failure(exc_value)
-            application = QApplication.instance()
-            if application is not None:
-                application.exit(1)
-            return
-        try:
-            QMessageBox.critical(None, "WolfRAT Crash", f"An error occurred:\n\n{tb[-1000:]}")
-        except Exception:
-            pass
-    sys.excepthook = excepthook
+    def smoke_failure(error):
+        write_smoke_failure(error)
+        application = QApplication.instance()
+        if application is not None:
+            application.exit(1)
+
+    if launch.smoke_test:
+        reporter.smoke_failure = smoke_failure
+    reporter.install()
 
     try:
         app = QApplication(list(launch.qt_argv))
+        reporter.attach_qt()
         # One WolfRAT per folder.  Never in the smoke run (the tests and the
         # build check use it), and before anything connects to the server.
         if not launch.smoke_test and not single_instance.claim(
@@ -12615,6 +12993,9 @@ def main(argv=None, runtime: DesktopRuntime | None = None):
             write_smoke_failure(error)
             return 1
         raise
+    global _ACTIVE_WINDOW
+    _ACTIVE_WINDOW = window
+    reporter.window_up = True
 
     if runtime.telemetry_enabled:
         try:
