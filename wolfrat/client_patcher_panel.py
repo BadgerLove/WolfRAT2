@@ -17,7 +17,8 @@ from wolfrat import client_patcher as C
 from wolfrat import server_patches as sp
 from wolfrat.protocol import wire_log
 from wolfrat.server_patcher import PatchError
-from wolfrat.server_patcher_panel import _NOTE, _TEXT, _WARN, _doc, _note
+from wolfrat.server_patcher_panel import (_NOTE, _TEXT, _WARN, CANNOT_TELL_TIP, STEAM_NOTE, UNPROVEN,
+                                          UNPROVEN_TIP, _doc, _note)
 
 INTRO = ("For players: pick your game's exe (whatever it is called). WolfRAT writes a patched "
          "copy beside it and never changes the one you picked.")
@@ -27,9 +28,11 @@ NOT_KNOWN = "WolfRAT does not recognise this exe, so it will not patch it."
 TICKS = (   # key, label, doc page, what it does
     ("laa", "4 GB fix (Large Address Aware)", "05-large-address-aware.md",
      "Lets the game use up to 4 GB of memory on 64-bit Windows."),
-    ("vehicle", "Vehicle weapon fix", "02-vehicle-weapon-restore.md",
+    # version 2 (the single player fix) is checked in an emulator, not yet in a game
+    # (public note 02 status line; review 2026-12-15, 01-server 25)
+    ("vehicle", "Vehicle weapon fix" + UNPROVEN, "02-vehicle-weapon-restore.md",
      "Getting out of a vehicle gives you back the weapon you were holding, not the one you "
-     "last died with."),
+     "last died with. This version is checked against the game's code, not yet in a real game."),
     ("spectator", "Spectator mode 2", "13-spectator-hud-client.md",
      "When spectating: chat, blue/red name tags and a health bar over every player, and T/Y "
      "chat works. Your chat only reaches players on servers with the spectator chat patch. "
@@ -89,6 +92,20 @@ class ClientPatcherPanel(QWidget):
             note = _note(what)
             box.addWidget(note)
             self.boxes[key], self.notes[key] = check, note
+        if "vehicle" in self.boxes:
+            self.boxes["vehicle"].setToolTip(UNPROVEN_TIP)
+        # the withdrawn '2 GB' patch (public note 04): only on an exe that carries it
+        row = QHBoxLayout()
+        self.old_2gb_box = QCheckBox("Put back the old '2 GB' patch's values")
+        self.old_2gb_box.setToolTip(sp.OLD_2GB_WORDS + " On a player's game the camera angle "
+                                    "limit is the one that can be noticed.")
+        row.addWidget(self.old_2gb_box)
+        row.addStretch(1)
+        row.addWidget(_doc("04-memory-2gb.md"))
+        self.old_2gb_row = QWidget()
+        self.old_2gb_row.setLayout(row)
+        self.old_2gb_row.setVisible(False)
+        box.addWidget(self.old_2gb_row)
         page.addWidget(group)
 
         bottom = QHBoxLayout()
@@ -97,6 +114,11 @@ class ClientPatcherPanel(QWidget):
         self.build_btn.clicked.connect(self.build)
         bottom.addWidget(self.build_btn)
         bottom.addStretch(1)
+        # review 2026-12-15 (01-server 57): the page was read only when an exe was chosen
+        self.reread_btn = QPushButton("Read again")
+        self.reread_btn.setToolTip("Read the chosen exe again (after you swapped the copy in).")
+        self.reread_btn.clicked.connect(self.refresh)
+        bottom.addWidget(self.reread_btn)
         page.addLayout(bottom)
         self.result_lbl = QLabel()
         self.result_lbl.setWordWrap(True)
@@ -150,8 +172,16 @@ class ClientPatcherPanel(QWidget):
             self._status(str(exc), warn=True)
             self._enable(False)
             return
+        except Exception as exc:                  # never a crash box for a strange file
+            wire_log(f"[PATCHER] could not read client exe {self.path}: {exc!r}")
+            self.state = None
+            self._status("WolfRAT could not read this exe (a damaged or unusual file).", warn=True)
+            self._enable(False)
+            return
         if not self.state.known:
-            self._status(NOT_KNOWN, warn=True)
+            steam = self.state.stamp == sp.BUILD_STAMP_1757
+            self.state = None
+            self._status(STEAM_NOTE if steam else NOT_KNOWN, warn=True)
             self._enable(False)
             return
         self._status("", warn=False)
@@ -167,6 +197,9 @@ class ClientPatcherPanel(QWidget):
         for check in self.boxes.values():
             check.setEnabled(on)
         self.build_btn.setEnabled(on)
+        if not on:
+            self.old_2gb_row.setVisible(False)
+            self.old_2gb_box.setChecked(False)
 
     def _show(self, state: C.State, choice: C.Choice):
         have = {"laa": state.laa, "vehicle": bool(state.vehicle),
@@ -174,6 +207,10 @@ class ClientPatcherPanel(QWidget):
         for key, label, _doc_page, what in TICKS:
             check, note = self.boxes[key], self.notes[key]
             blocked = C.why_not(state, key) if key in ("spectator", "grass") else ""
+            if key == "grass" and state.grass is None:
+                # WolfRAT cannot tell: greyed, never "nothing to build" (review
+                # 2026-12-15, 01-server 21)
+                blocked = CANNOT_TELL_TIP
             removable = key == "grass"            # grass can be taken out again (Dale)
             check.setChecked(have[key] or (getattr(choice, key) and not blocked))
             check.setEnabled((removable or not have[key]) and not blocked)
@@ -185,9 +222,14 @@ class ClientPatcherPanel(QWidget):
                                    if key == "vehicle" and state.vehicle_old else ""))
             note.setText(blocked or what)
             note.setStyleSheet(_WARN if blocked else _NOTE)
+        # unticked: whether to tick it by default is Dale's call (review 2026-12-15)
+        self.old_2gb_row.setVisible(bool(state.old_2gb))
+        self.old_2gb_box.setChecked(False)
 
     def choice(self) -> C.Choice:
-        return C.Choice(**{key: self.boxes[key].isChecked() for key in self.boxes})
+        choice = C.Choice(**{key: self.boxes[key].isChecked() for key in self.boxes})
+        choice.revert_2gb = bool(self.state and self.state.old_2gb) and self.old_2gb_box.isChecked()
+        return choice
 
     # ------------------------------------------------------------------
     def build(self):
@@ -195,10 +237,12 @@ class ClientPatcherPanel(QWidget):
             return
         try:
             self.result = C.build(self.path, self.choice())
-        except PatchError as exc:
+        except Exception as exc:                  # a PatchError, or a file that changed under us
             self.result = None
-            wire_log(f"[PATCHER] client copy not built: {exc}")
-            self.result_lbl.setText(f'<span style="color:#ff6050">{html.escape(str(exc))}</span>')
+            text = str(exc) if isinstance(exc, PatchError) else \
+                "WolfRAT could not build from this exe (a damaged or unusual file)."
+            wire_log(f"[PATCHER] client copy not built: {exc!r}")
+            self.result_lbl.setText(f'<span style="color:#ff6050">{html.escape(text)}</span>')
             return
         result = self.result
         wire_log(f"[PATCHER] built client {result.exe_path} changes: {', '.join(result.changed)}")

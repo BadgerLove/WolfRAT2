@@ -665,3 +665,303 @@ def test_page_fits_1024x768(qapp, tmp_path):
     for group in panel.findChildren(QGroupBox):
         assert group.height() >= group.minimumSizeHint().height()
     tabs.hide()
+
+
+# ---- review 2026-12-15 (01-server): the fixes ----------------------------------
+
+def onhook_dll_unknown() -> bytes:
+    """A hook DLL whose memory instruction WolfRAT does not recognise (another
+    compiler / a debug build) but which is onHook all the same."""
+    head = bytearray(0x200)
+    head[0:2] = b"MZ"
+    struct.pack_into("<I", head, 0x3C, 0x80)
+    head[0x80:0x84] = b"PE\0\0"
+    return bytes(head) + b"FATAL: Could not find FastMem Arena via pattern scan!\n\0" + bytes(64)
+
+
+def test_an_unrecognised_hook_dll_keeps_the_exe_memory_alone(tmp_path):
+    """01-server 2: the default Build put 512 MB into the exe and onHook then
+    refused to start the server (public note 04, 'onHook users')."""
+    path = server(tmp_path, dll=onhook_dll_unknown())
+    state = P.read_state(path)
+    assert state.hook_dll and not state.memory_in_dll and state.memory_locked
+    choice = P.default_choice(state)
+    assert choice.memory is None
+    result = P.build(path, choice)
+    assert not any("Mission memory" in c for c in result.changed)
+    assert sp.Exe(open(result.exe_path, "rb").read()).read(sp.ARENA_VA, 4) == bytes.fromhex("0000000c")
+    with pytest.raises(P.PatchError, match="hook DLL"):
+        P.build(path, everything(memory=512))                       # never, even if asked
+    folder = tmp_path / "proxy"                                       # a renamed real Bink beside it
+    folder.mkdir()
+    (folder / "binkw32_.dll").write_bytes(b"MZ" + bytes(100))
+    assert P.read_state(server(folder, dll=b"MZ" + bytes(500))).memory_locked
+    plain = tmp_path / "plain"                                        # the real Bink DLL alone
+    plain.mkdir()
+    assert not P.read_state(server(plain, dll=b"MZ" + bytes(500))).hook_dll
+
+
+def test_the_page_greys_memory_under_an_unreadable_hook_dll(qapp, tmp_path):
+    from wolfrat.server_patcher_panel import MEMORY_LOCKED_NOTE, ServerPatcherPanel
+    panel = ServerPatcherPanel(lambda: server(tmp_path, dll=onhook_dll_unknown()))
+    assert not any(b.isEnabled() for b in panel.memory_btns.values())
+    assert not any(b.isChecked() for b in panel.memory_btns.values())
+    assert panel.memory_note.text() == MEMORY_LOCKED_NOTE and panel.choice().memory is None
+    panel.build()
+    assert panel.result is not None and "Mission memory" not in ", ".join(panel.result.changed)
+
+
+def tac_dll(arena=0x20000000) -> bytes:
+    """Three instruction pairs, one with a real size (the TAC DLLs, 01-server 20)."""
+    def pair(slot, value):
+        v = struct.pack("<I", value)
+        return bytes.fromhex(slot) + v + bytes.fromhex("c7442410") + v + bytes(16)
+    head = bytearray(0x200)
+    head[0:2] = b"MZ"
+    struct.pack_into("<I", head, 0x3C, 0x80)
+    head[0x80:0x84] = b"PE\0\0"
+    return (bytes(head) + pair("c785e4feffff", arena) + pair("c785d0feffff", 0x015B8000)
+            + pair("c785ccfeffff", 0) + b"FastMem Arena" + bytes(32))
+
+
+def test_a_tac_dll_memory_can_be_changed(tmp_path):
+    """01-server 20: every real TAC DLL refused 192 MB and 1 GB though the
+    Patches page read it as 512 MB."""
+    path = server(tmp_path, dll=tac_dll())
+    state = P.read_state(path)
+    assert state.memory_in_dll and state.memory == 512 and not state.memory_locked
+    assert P.dll_memory(tac_dll()) == 0x20000000
+    result = P.build(path, everything(memory=1024))
+    new = open(result.dll_path, "rb").read()
+    assert P.dll_memory(new) == 0x40000000 and sp.arena_in_dll(new) == 0x40000000
+    assert new.count(struct.pack("<I", 0x015B8000)) == 2                 # the other values untouched
+
+
+def test_steps_stay_when_the_server_stops_and_are_saved_beside_the_copy(qapp, tmp_path):
+    """01-server 4: stopping the server (step 1) emptied the page within 5 s."""
+    from wolfrat.server_patcher_panel import ServerPatcherPanel
+    path = server(tmp_path)
+    running = {"exe": path}
+    panel = ServerPatcherPanel(lambda: running["exe"])
+    panel.build()
+    text = panel.result_lbl.text()
+    assert "lock_framerate = 7" in text and not panel.copy_btn.isHidden()
+    steps_file = tmp_path / P.STEPS_TXT
+    assert steps_file.exists() and "lock_framerate = 7" in steps_file.read_text(encoding="utf-8")
+    assert P.STEPS_TXT in text
+    running["exe"] = ""                                               # the owner stops the server
+    panel.refresh()
+    assert panel.result_lbl.text() == text and panel.result is not None
+    assert "Carry on with the steps" in panel.status_lbl.text()
+    running["exe"] = path                                             # and starts it again
+    panel.refresh()
+    assert panel.result_lbl.text() == text
+    panel.copy_steps()
+    from PyQt6.QtWidgets import QApplication
+    assert "lock_framerate = 7" in QApplication.clipboard().text()
+    other = tmp_path / "other"
+    other.mkdir()
+    running["exe"] = server(other)                                    # a different exe: cleared
+    panel.refresh()
+    assert panel.result is None and panel.result_lbl.text() == "" and panel.copy_btn.isHidden()
+
+
+def test_a_second_round_never_renames_over_the_first_backup(tmp_path):
+    """01-server 11: round two told the owner to rename over the true original."""
+    path = server(tmp_path)
+    (tmp_path / P.BACKUP_EXE).write_bytes(b"the true original")
+    result = P.build(path, everything())
+    step = [s for s in result.steps if s.startswith("Rename jointops.exe")][0]
+    assert "jointops_before_wolfrat_2.exe" in step and f"Keep {P.BACKUP_EXE}" in step
+    (tmp_path / "jointops_before_wolfrat_2.exe").write_bytes(b"round two")
+    assert P.free_backup_name(str(tmp_path), P.BACKUP_EXE) == "jointops_before_wolfrat_3.exe"
+    assert (tmp_path / P.BACKUP_EXE).read_bytes() == b"the true original"
+
+
+def test_the_copy_itself_is_never_built_over(tmp_path):
+    """01-server 11: picking jointops_wolfrat.exe replaced it in place."""
+    copy = tmp_path / P.OUT_EXE
+    copy.write_bytes(fake_exe())
+    before = copy.read_bytes()
+    with pytest.raises(P.PatchError, match="rename"):
+        P.build(str(copy), everything())
+    assert copy.read_bytes() == before
+
+
+def test_cannot_tell_ticks_are_greyed_not_skipped(qapp, tmp_path):
+    """01-server 21: ticked and clickable, then left out by Build without a word."""
+    from wolfrat.server_patcher_panel import CANNOT_TELL_TIP, ServerPatcherPanel
+    odd = {**STOCK, 0x504C2B: "80e2ff", 0x5137C7: "aabbcc", 0x49A93B: "e8aabbccdd"}
+    panel = ServerPatcherPanel(lambda: server(tmp_path, fake_exe(odd)))
+    for box in (panel.kill_box, panel.spectator_box, panel.chat_box):
+        assert not box.isChecked() and not box.isEnabled() and box.toolTip() == CANNOT_TELL_TIP
+    assert not panel.colour_box.isEnabled()
+
+
+def test_smart_resend_server_gets_no_freeze_warning(qapp, tmp_path):
+    """01-server 22: the patcher warned in orange while the Patches page said
+    hole-skip is not needed."""
+    from wolfrat.server_patcher_panel import RESEND_NOTE, ServerPatcherPanel, _WARN
+    path = server(tmp_path, fake_exe({**STOCK, 0x4C4B12: "b801000000"}))
+    (tmp_path / "onhook.log").write_text("NetResend: StaleHeadGuard 1, ResendDedup 1, NackPace 0\n")
+    walk = b"\xe9" + struct.pack("<i", 0x034D0000 - (sp.RESEND_WALK_VA + 5)) + b"\x90\x90\x90"
+    live = lambda a, n: walk[:n] if a == sp.RESEND_WALK_VA else None   # noqa: E731
+    panel = ServerPatcherPanel(lambda: path, live)
+    assert panel.state.smart_resend
+    assert RESEND_NOTE in panel.speed_note.text() and "can freeze" not in panel.speed_note.text()
+    assert panel.speed_note.styleSheet() != _WARN
+
+
+@pytest.mark.parametrize("lock, line", [("16", False), ("8", False), ("7", False),
+                                        ("1", True), ("0", True), ("", True), ("seven", True)])
+def test_lock_framerate_line_follows_the_patches_page(tmp_path, lock, line):
+    """01-server 24: 8 and 16 are real settings; only missing / 0 / 1 run flat out."""
+    state = P.read_state(server(tmp_path, cfg=f"lock_framerate = {lock}\n" if lock else ""))
+    assert bool(P.cfg_lines(state, everything())) is line
+
+
+def test_lock_16_is_not_a_warning_and_nothing_built_says_so(qapp, tmp_path):
+    from wolfrat.server_patcher_panel import ServerPatcherPanel, _NOTE
+    first = P.build(server(tmp_path), everything())
+    folder = tmp_path / "srv"
+    folder.mkdir()
+    path = server(folder, open(first.exe_path, "rb").read(), cfg="lock_framerate = 16\ne_spawn_protection = 5\n")
+    panel = ServerPatcherPanel(lambda: path)
+    assert panel.fps_note.text() == "game.cfg has lock_framerate = 16 (62.5 FPS)."
+    assert panel.fps_note.styleSheet() == _NOTE
+    with pytest.raises(P.PatchError, match="nothing to build"):
+        P.build(path, everything())
+    folder = tmp_path / "cfgonly"
+    folder.mkdir()
+    path = server(folder, open(first.exe_path, "rb").read(), cfg="lock_framerate = 1\ne_spawn_protection = 5\n")
+    result = P.build(path, everything())
+    assert not result.built and result.exe_path == "" and result.steps_file == ""
+    panel = ServerPatcherPanel(lambda: path)
+    panel.build()
+    assert "Nothing to build. To finish:" in panel.result_lbl.text()
+    assert "To swap it in" not in panel.result_lbl.text()
+
+
+def test_untested_patches_say_so(qapp, tmp_path):
+    """01-server 25: public notes 19-22 say 'not yet tested in game'."""
+    from wolfrat.server_patcher_panel import UNPROVEN, ServerPatcherPanel
+    panel = ServerPatcherPanel(lambda: server(tmp_path))
+    for box in (panel.claymore_box, panel.mine_box, panel.revive_box, panel.fp_box):
+        assert UNPROVEN.strip() in box.text() and "not yet tested" in box.toolTip()
+    for box in (panel.kill_box, panel.laa_box, panel.fps_box):
+        assert UNPROVEN.strip() not in box.text()
+
+
+def test_old_2gb_values_can_be_put_back_on_request(qapp, tmp_path):
+    """01-server 26: public note 04 / revert_memory_2gb.py; unticked by default."""
+    from wolfrat.server_patcher_panel import ServerPatcherPanel
+    old = {**STOCK, **{va: "00000080" for va in sp.OLD_2GB_SITES}}
+    path = server(tmp_path, fake_exe(old))
+    state = P.read_state(path)
+    assert state.old_2gb and not P.default_choice(state).revert_2gb
+    result = P.build(path, everything())
+    assert P.OLD_2GB_WORDS not in result.changed                      # only when asked
+    result = P.build(path, everything(revert_2gb=True))
+    exe = sp.Exe(open(result.exe_path, "rb").read())
+    assert P.OLD_2GB_WORDS in result.changed
+    assert all(exe.read(va, 4) == sp.OLD_2GB_OFF for va in sp.OLD_2GB_SITES)
+    panel = ServerPatcherPanel(lambda: path)
+    assert not panel.old_2gb_box.isHidden() and not panel.old_2gb_box.isChecked()
+    assert "withdrawn" in panel.extras_note.text()
+    panel.old_2gb_box.setChecked(True)
+    assert panel.choice().revert_2gb
+    stock = tmp_path / "stock"
+    stock.mkdir()
+    assert ServerPatcherPanel(lambda: server(stock)).old_2gb_box.isHidden()
+
+
+def test_an_unnamed_exe_memory_is_left_alone(qapp, tmp_path):
+    """01-server 35: an exe at 256 MB could not be patched at all."""
+    from wolfrat.server_patcher_panel import ServerPatcherPanel
+    path = server(tmp_path, fake_exe({**STOCK, sp.ARENA_VA: "00000010"}))
+    state = P.read_state(path)
+    assert state.memory is None and P.default_choice(state).memory is None
+    result = P.build(path, P.default_choice(state))
+    assert "Admin-port crash fix" in result.changed
+    assert sp.Exe(open(result.exe_path, "rb").read()).read(sp.ARENA_VA, 4) == bytes.fromhex("00000010")
+    panel = ServerPatcherPanel(lambda: path)
+    assert "256 MB" in panel.memory_note.text() and panel.choice().memory is None
+    assert not any(b.isChecked() for b in panel.memory_btns.values())
+
+
+def test_a_cut_short_exe_never_crashes_the_page(qapp, tmp_path):
+    """01-server 36: IndexError / ValueError reached the crash box."""
+    from wolfrat.server_patcher_panel import ServerPatcherPanel
+    whole = fake_exe()
+    good = server(tmp_path)
+    chosen = {"exe": good}
+    panel = ServerPatcherPanel(lambda: chosen["exe"])
+    assert panel.state is not None
+    for cut in (0x300, 0x1000, 0x100000, len(whole) // 2, len(whole) - 1):
+        bad = tmp_path / f"cut{cut}.exe"
+        bad.write_bytes(whole[:cut])
+        chosen["exe"] = str(bad)
+        panel.refresh()
+        assert panel.state is None and not panel.build_btn.isEnabled()
+        assert "cut short" in panel.status_lbl.text() or "not a Windows exe" in panel.status_lbl.text()
+        with pytest.raises(P.PatchError):
+            P.build(str(bad), everything())
+
+
+def test_the_tac_launcher_beside_the_exe_is_named(qapp, tmp_path):
+    """01-server 37 (suspected): whether the launcher puts its own exe back on
+    Host is unsettled, so the page says how to check."""
+    from wolfrat.server_patcher_panel import ServerPatcherPanel
+    path = server(tmp_path)
+    (tmp_path / "jotacstarter.exe").write_bytes(b"MZ")
+    panel = ServerPatcherPanel(lambda: path)
+    assert "jotacstarter.exe" in panel.status_lbl.text()
+    assert P.LAUNCHER_STEP in P.build(path, everything()).steps
+
+
+def test_a_swapped_file_is_read_again_without_choosing_it(qapp, tmp_path):
+    """01-server 57: the page re-read only when the path changed."""
+    from wolfrat.server_patcher_panel import ServerPatcherPanel
+    path = server(tmp_path)
+    panel = ServerPatcherPanel(lambda: path)
+    assert panel.kill_box.isEnabled()
+    panel.build()
+    patched = open(panel.result.exe_path, "rb").read()
+    open(path, "wb").write(patched)                                   # the owner swaps it in
+    os.utime(path, (1, 1))                                            # a new date for sure
+    panel.refresh()
+    assert not panel.kill_box.isEnabled() and panel.kill_box.text().endswith("(already in)")
+    assert panel.result is not None                                   # same exe: the steps stay
+
+
+def test_no_exe_greys_every_tick_and_claims_nothing(qapp):
+    """01-server 58."""
+    from wolfrat.server_patcher_panel import NO_EXE_NOTE, ServerPatcherPanel
+    panel = ServerPatcherPanel(lambda: "")
+    for box in (panel.claymore_box, panel.mine_box, panel.revive_box, panel.fp_box):
+        assert not box.isEnabled()
+    assert panel.admin_note.text() == NO_EXE_NOTE
+
+
+def test_a_failed_write_is_said_plainly_and_leaves_no_part_file(tmp_path):
+    """01-server 59: doubled backslashes, 'run as administrator' for everything,
+    a .part file left behind."""
+    path = server(tmp_path)
+    blocker = tmp_path / P.OUT_EXE
+    blocker.mkdir()                                                   # os.replace onto a folder fails
+    with pytest.raises(P.PatchError) as err:
+        P.build(path, everything())
+    assert "\\\\" not in str(err.value) and "Could not write jointops_wolfrat.exe" in str(err.value)
+    assert not (tmp_path / (P.OUT_EXE + ".part")).exists()
+    with pytest.raises(P.PatchError) as err:
+        P.read_state(str(tmp_path / "gone.exe"))
+    assert "not there" in str(err.value) and "\\\\" not in str(err.value)
+
+
+def test_a_steam_copy_is_named_as_one(qapp, tmp_path):
+    """01-server 60: the same build stamp, scrambled code."""
+    from wolfrat.server_patcher_panel import STEAM_NOTE, ServerPatcherPanel
+    data = bytearray(fake_exe({}))
+    struct.pack_into("<I", data, 0x80 + 8, sp.BUILD_STAMP_1757)
+    panel = ServerPatcherPanel(lambda: server(tmp_path, bytes(data)))
+    assert panel.status_lbl.text() == STEAM_NOTE and not panel.build_btn.isEnabled()
