@@ -642,7 +642,7 @@ def test_the_collector_gives_the_round_and_the_balance_rating(tmp_path):
 
     assert collector._open()
     assert collector.round_now() is None                                 # no round kept yet
-    assert collector.balance_rating("Alpha") == 950.0
+    assert collector.balance_rating("Alpha") is None                   # no duel recorded = no ratings (04-players 19)
     collector.step(clock.now, {'next_full': 0.0, 'game': 0})
     clock.now += 12
 
