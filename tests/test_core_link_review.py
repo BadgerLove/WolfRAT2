@@ -299,6 +299,49 @@ def test_success_on_a_link_that_already_dropped_is_a_failure(qtbot, tmp_path):
         tab.shutdown()
 
 
+def test_host_and_port_typed_together_are_split(qtbot, tmp_path):
+    server = FlowServer([(False, False)])
+    tab = make_tab(qtbot, tmp_path, server)
+    try:
+        tab.auto_reconnect_cb.setChecked(False)
+        press_connect(qtbot, tab, "77.68.4.198:4010", port=4000)
+        assert server.connects[0][:2] == ("77.68.4.198", 4010)
+        assert tab.host_input.text() == "77.68.4.198" and tab.port_input.value() == 4010
+    finally:
+        tab.shutdown()
+
+
+def test_retries_can_be_stopped_and_the_page_says_what_is_going_on(qtbot, tmp_path):
+    server = FlowServer([(False, False)])
+    tab = make_tab(qtbot, tmp_path, server)
+    try:
+        press_connect(qtbot, tab, "127.0.0.1")
+        assert tab.reconnect_timer.isActive()
+        assert tab.status_label.text().startswith("Reconnecting in 3 s")
+        assert tab.disconnect_btn.isEnabled()            # the way to stop the loop
+        tab.auto_reconnect_cb.setChecked(False)          # unticking stops the waiting try
+        assert not tab.reconnect_timer.isActive()
+        assert tab.status_label.text() == "Not Connected"
+        assert "Connection failed" in tab.status_label.toolTip()
+    finally:
+        tab.shutdown()
+
+
+def test_a_drop_clears_the_old_servers_name_mode_and_count(qtbot, tmp_path):
+    server = FlowServer([])
+    tab = make_tab(qtbot, tmp_path, server)
+    try:
+        tab.auto_reconnect_cb.setChecked(False)
+        tab.server_name_label.setText("Old server")
+        tab.game_mode_label.setText("AAS")
+        tab.player_count_label.setText("12")
+        tab.handle_disconnect_ui()
+        assert [l.text() for l in (tab.server_name_label, tab.game_mode_label,
+                                   tab.player_count_label)] == ["-", "-", "-"]
+    finally:
+        tab.shutdown()
+
+
 # ---- the link box and the Patches page say why ---------------------------------------
 
 def test_link_box_before_connecting_says_connect_first():

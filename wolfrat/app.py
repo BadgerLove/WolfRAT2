@@ -801,6 +801,8 @@ class ServerTab(QWidget):
 
         self.auto_reconnect_cb = QCheckBox("Auto-Reconnect")
         self.auto_reconnect_cb.setChecked(True)
+        # Unticking stops the try already waiting (Server 42).
+        self.auto_reconnect_cb.toggled.connect(self._auto_reconnect_toggled)
         btn_layout.addWidget(self.auto_reconnect_cb)
 
         conn_layout.addLayout(btn_layout, 4, 0, 1, 2)
@@ -908,6 +910,13 @@ class ServerTab(QWidget):
                 QMessageBox.warning(self, "Error", "Please enter a server address.")
             return
         if target is None:
+            # 'host:port' typed in the address box: the port goes in the Port
+            # box, not to the name lookup ("getaddrinfo failed", Server 41).
+            head, sep, tail = host.rpartition(":")
+            if sep and head and tail.isdigit() and 1 <= int(tail) <= 65535 and ":" not in head:
+                host, port = head.strip(), int(tail)
+                self.host_input.setText(host)
+                self.port_input.setValue(port)
             chosen = (host, port, username, password)
             if chosen != self._reconnect_target:
                 # The owner picked a server: the memory features let go of
@@ -917,6 +926,9 @@ class ServerTab(QWidget):
             self._reconnect_target = chosen
 
         self.connect_btn.setEnabled(False)
+        self.status_label.setText("Connecting...")
+        self.status_label.setToolTip(f"{host}:{port}")
+        self.status_label.setStyleSheet("font-size: 14pt; font-weight: bold; color: #e8c840;")
         self.log(f"Connecting to {host}:{port} as {username}...")
         if self.before_connect is not None:
             try:
@@ -964,6 +976,7 @@ class ServerTab(QWidget):
             # show Connected and wait a minute for the watchdog (Server 18).
             self.log("Connected, but the link dropped straight away - trying again.")
             success = False
+            msg = "Connection failed: the link dropped straight after logging in"
         if success:
             if pending is None:
                 self.server.disconnect()
@@ -988,6 +1001,10 @@ class ServerTab(QWidget):
             # Presets are loaded on demand via the Load button
         else:
             self.connect_btn.setEnabled(True)
+            # The reason stays on the page, not only in the wire log (Server 38).
+            self.status_label.setText("Not Connected")
+            self.status_label.setToolTip(str(msg))
+            self.status_label.setStyleSheet("font-size: 14pt; font-weight: bold; color: #ff6040;")
             if getattr(self.server, "login_rejected", False) and self._stop_after_login_reject(pending):
                 return
             self._handle_connect_failure()
@@ -1053,7 +1070,21 @@ class ServerTab(QWidget):
         delay_s = delay_ms // 1000
         self.log(f"{reason} in {delay_s}s... (Attempt {self._reconnect_attempts})")
         self.reconnect_timer.start(delay_ms)
+        self.status_label.setText(f"Reconnecting in {delay_s} s (attempt {self._reconnect_attempts})")
+        self.status_label.setStyleSheet("font-size: 14pt; font-weight: bold; color: #e8c840;")
+        # Disconnect stays usable while retries wait: it is how the owner
+        # stops a retry loop (Server 42).
+        self.disconnect_btn.setEnabled(True)
         self.signals.reconnecting_signal.emit(self._reconnect_attempts)
+
+    def _auto_reconnect_toggled(self, on: bool) -> None:
+        if on or not self.reconnect_timer.isActive():
+            return
+        self.reconnect_timer.stop()
+        self._reconnect_attempts = 0
+        self.disconnect_btn.setEnabled(False)
+        self.status_label.setText("Not Connected")
+        self.log("Auto-Reconnect switched off: the waiting retry was cancelled.")
 
     def _handle_connect_failure(self):
         if not self._manual_disconnect and self.auto_reconnect_cb.isChecked():
@@ -1065,6 +1096,10 @@ class ServerTab(QWidget):
         self.connect_btn.setEnabled(True)
         self.disconnect_btn.setEnabled(False)
         self.refresh_btn.setEnabled(False)
+        # The old server's name, mode and player count are not this link's
+        # any more (Server 40); the next connect fills them in again.
+        for label in (self.server_name_label, self.game_mode_label, self.player_count_label):
+            label.setText("-")
 
         if not self._manual_disconnect and self.auto_reconnect_cb.isChecked():
             # A connect already in flight re-arms itself if it fails.
@@ -12182,7 +12217,9 @@ class MainWindow(QMainWindow):
             self.status_connected_label.setText(" ● Connected ")
             self.status_connected_label.setStyleSheet("font-size: 9pt; color: #50ff50; padding: 2px 8px;")
         else:
-            self.status_connected_label.setText(" ● Disconnected ")
+            # The text was ignored: the bar never said 'Reconnecting'
+            # (review 2026-12-15, Server 38).
+            self.status_connected_label.setText(f" ● {text or 'Disconnected'} ")
             self.status_connected_label.setStyleSheet("font-size: 9pt; color: #ff6040; padding: 2px 8px;")
 
     def _auto_connect_last(self):
