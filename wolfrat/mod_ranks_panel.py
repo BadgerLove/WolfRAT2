@@ -332,6 +332,7 @@ class ModRanksPanel(QTabWidget):
             self._warn(str(problem))
             self._show_rank()
             return
+        self._log(f"Rank {rank}: {key} {'ticked' if allowed else 'unticked'}")   # 11-mods 3.9
         self._changed()
 
     def _new_rank(self) -> None:
