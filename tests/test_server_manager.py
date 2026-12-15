@@ -452,7 +452,11 @@ class ServerManagerFacadeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.manager.kill_player(99)
 
-    def test_stale_player_revision_cannot_be_laundered_into_current_slot(self):
+    def test_a_newer_list_with_the_same_id_and_name_keeps_the_player_usable(self):
+        """Pattern 8 (review 2026-12-15): the old revision rule made every
+        held player 'stale' after each 5 s poll (switched off in v2.5.0).
+        Today's rule is id + name: a re-read list with Alice still in slot 12
+        is the same Alice."""
         displayed = self.manager.player_entries[1]
         newer_revision = displayed.revision + 1
         self.session.snapshot = replace(
@@ -464,7 +468,35 @@ class ServerManagerFacadeTests(unittest.TestCase):
             ),
         )
 
-        with self.assertRaisesRegex(ValueError, "revision"):
+        self.manager.kill_player(displayed).result(timeout=1)
+
+        self.assertEqual(AdminOperation.PLAYER_KILL, self.session.specs[0].operation)
+        self.assertEqual(12, self.session.specs[0].identity.key)
+
+    def test_an_accepted_console_change_rereads_the_lists_at_once(self):
+        """Pattern 8: a typed MISSION REMOVE / PLAYER KICK shifts rows; the
+        lists are read again straight away, not at the next 5 s poll."""
+        self.manager.execute_raw("MISSION REMOVE 3").result(timeout=1)
+        self.assertEqual(
+            [AdminOperation.MISSION_LIST, AdminOperation.PLAYER_LIST],
+            [spec.operation for spec in self.session.specs],
+        )
+        self.session.specs.clear()
+        for read in ("MISSION LIST", "PLAYER LIST", "GET GAMESTATE"):
+            self.manager.execute_raw(read).result(timeout=1)
+        self.assertEqual([], self.session.specs)
+        self.session.raw_overrides.append(RawResult("PLAYER PUNT 5", ("ERROR - nope",), False))
+        self.manager.execute_raw("PLAYER PUNT 5").result(timeout=1)
+        self.assertEqual([], self.session.specs)      # refused: nothing moved
+
+    def test_a_player_who_left_is_refused_before_any_bytes(self):
+        displayed = self.manager.player_entries[1]
+        self.session.snapshot = replace(
+            self.session.snapshot,
+            players=(self.session.snapshot.players[0],),
+        )
+
+        with self.assertRaisesRegex(ValueError, "not in the current snapshot"):
             self.manager.kill_player(displayed)
 
         self.assertEqual([], self.session.specs)
@@ -850,14 +882,19 @@ class ServerManagerFacadeTests(unittest.TestCase):
             [spec.operation for spec in self.session.specs],
         )
 
-    def test_queued_duplicate_mission_target_is_not_upgraded_after_shift(self):
+    def test_queued_mission_target_is_refused_when_its_row_now_holds_another_map(self):
+        """Pattern 8 (review 2026-12-15): today's map rule is queue index +
+        file name, checked again when a queued workflow starts.  (Its known
+        limit: a map listed twice, where the shifted row holds the same file
+        name; the old revision rule could not run against a server whose
+        lists carry no revision, see admin_session.StaleIdentityError.)"""
         leading = MissionEntry(3, "AS-LEAD.BMS", revision=4)
         selected = MissionEntry(4, "CP08.BMS", revision=4)
-        duplicate = MissionEntry(5, "CP08.BMS", revision=4)
+        following = MissionEntry(5, "DM-DUST.NPZ", revision=4)
         self.session.snapshot = replace(
             self.session.snapshot,
             revision=4,
-            missions=(leading, selected, duplicate),
+            missions=(leading, selected, following),
         )
         first_ack = Future()
         self.session.result_overrides[AdminOperation.MISSION_REMOVE] = [
@@ -872,14 +909,14 @@ class ServerManagerFacadeTests(unittest.TestCase):
             [spec.operation for spec in self.session.specs],
         )
 
-        # Removing the leading row shifts both identical filenames. Queue slot
-        # 4 still says CP08.BMS, but it is now the other occurrence.
+        # Removing the leading row shifts the queue: slot 4 now holds
+        # DM-DUST.NPZ, not the CP08.BMS the owner picked.
         self.session.snapshot = replace(
             self.session.snapshot,
             revision=5,
             missions=(
                 replace(selected, queue_index=3, revision=5),
-                replace(duplicate, queue_index=4, revision=5),
+                replace(following, queue_index=4, revision=5),
             ),
         )
         first_ack.set_result(CommandResult(
@@ -889,7 +926,7 @@ class ServerManagerFacadeTests(unittest.TestCase):
         ))
 
         self.assertTrue(first.result().verified)
-        with self.assertRaisesRegex(ValueError, "revision|stale"):
+        with self.assertRaisesRegex(ValueError, "CP08.BMS.*DM-DUST.NPZ"):
             later.result()
         self.assertEqual(
             [
@@ -1209,14 +1246,23 @@ class ServerManagerFacadeTests(unittest.TestCase):
                     AdminOperation.GET_GAMESETTINGS
                 ] = [stale_settings]
 
+                # The 60 s stale watchdog (added after this test) runs its
+                # own Timer: only the poll chain's timers are counted here.
+                def poll_timers():
+                    return [
+                        timer for timer in timers
+                        if getattr(timer.callback, "__name__", "")
+                        != "_stale_watchdog_tick"
+                    ]
+
                 manager.start_polling(5)
-                timers[-1].fire()
+                poll_timers()[-1].fire()
                 self.assertFalse(stale_settings.done())
 
                 self.assertTrue(manager.connect("newer.example")[0])
                 active_before_stale_completion = [
                     timer
-                    for timer in timers
+                    for timer in poll_timers()
                     if (
                         timer.started
                         and not timer.cancelled
@@ -1234,7 +1280,7 @@ class ServerManagerFacadeTests(unittest.TestCase):
 
                 active_after_stale_completion = [
                     timer
-                    for timer in timers
+                    for timer in poll_timers()
                     if (
                         timer.started
                         and not timer.cancelled
@@ -1749,6 +1795,71 @@ class ServerManagerFacadeTests(unittest.TestCase):
                 self.assertNotIn(after2, before)
                 # Never more moves than half the server.
                 self.assertLessEqual(len(moved), size)
+
+
+class LinkFixesManagerTests(unittest.TestCase):
+    """Review 2026-12-15 (core-link): the manager's side of the link fixes."""
+
+    def test_a_wrong_password_is_flagged_for_the_server_tab(self):
+        from wolfrat.admin_session import LoginRejectedError
+
+        def refused(*_args, **_kwargs):
+            session = FakeSession("h")
+            session.result_overrides[AdminOperation.GET_GAMESTATE] = [
+                LoginRejectedError("the server did not accept this admin user name / password")]
+            return session
+
+        manager = ServerManager(session_factory=refused)
+        ok, message = manager.connect("127.0.0.1", 4000, "admin", "wrong")
+        self.assertFalse(ok)
+        self.assertTrue(manager.login_rejected)
+        self.assertIn("user name / password", message)
+        manager._session_factory = FakeSession
+        self.assertTrue(manager.connect("127.0.0.1", 4000, "admin", "pw")[0])
+        self.assertFalse(manager.login_rejected)
+        manager.close()
+
+    def test_a_password_that_can_never_work_is_flagged_too(self):
+        from wolfrat.admin_session import RetailAdminSession
+
+        manager = ServerManager(session_factory=RetailAdminSession)
+        ok, message = manager.connect("127.0.0.1", 9, "admin", "päss")
+        self.assertFalse(ok)
+        self.assertTrue(manager.login_rejected)
+        self.assertFalse(manager.connect_refused)
+        manager.close()
+
+    def test_a_connected_session_is_told_not_to_log_in_again_by_itself(self):
+        told = []
+
+        class Session(FakeSession):
+            def stay_down_after_drop(self):
+                told.append(self.host)
+
+        manager = ServerManager(session_factory=Session)
+        self.assertTrue(manager.connect("127.0.0.1")[0])
+        self.assertEqual(["127.0.0.1"], told)
+        manager.close()
+
+    def test_the_window_hears_of_a_stale_link_even_if_the_close_fails(self):
+        manager = ServerManager(session_factory=FakeSession)
+        self.assertTrue(manager.connect("127.0.0.1")[0])
+        told = []
+        manager._on_disconnect_ui = lambda: told.append("down")
+        with manager._lock:
+            manager._last_poll_success = 0.0
+
+        def stuck():
+            raise RuntimeError("session worker did not stop during close")
+
+        real_disconnect = manager.disconnect
+        manager.disconnect = stuck
+        try:
+            manager._stale_watchdog_tick()
+        finally:
+            manager.disconnect = real_disconnect
+            manager.close()
+        self.assertEqual(["down"], told)
 
 
 if __name__ == "__main__":

@@ -64,6 +64,32 @@ AI_GROUPS_VA = 0xA33FA4
 AI_GROUP_STRIDE, AI_GROUP_COUNT = 48, 64
 AI_INITIAL_OFFSET, AI_LIVE_OFFSET = 4, 8
 
+# Proof that the running exe is the build every address above was traced from
+# (review 2026-12-15, Server 28 / Now Playing 4: another build's memory was
+# shown as "Live" junk).  The two instructions in Server_PlayerPuntCRCMisMatch
+# @0x50F380 (the function the slot chain was read from, Memory Map.md) that
+# load the slot table: cmp esi,[0x24C0CA4] @0x50F3A4 and add esi,[0x24C0CA8]
+# @0x50F3B6; plus the weather map's own fingerprint (same build, weather.py).
+# Bytes read from the untouched TAC exe on 2026-12-15; all 30 Jointops*.exe
+# on Dale's box (stock, Steam, TAC, patched, the live server) carry them.
+SLOT_FINGERPRINT = (
+    (0x0050F3A4, bytes.fromhex("3b35a40c4c02")),
+    (0x0050F3B6, bytes.fromhex("0335a80c4c02")),
+) + tuple(weather.FINGERPRINT)
+
+NOT_THIS_BUILD = ("This server's exe is not the Joint Ops build WolfRAT's memory map was "
+                  "made for, so WolfRAT does not read it (it would only show junk). "
+                  "Everything from the admin connection still works.")
+ANOTHER_SERVER = "Connected to a different server - switching."
+
+
+def build_matches(mem) -> bool:
+    """True when the process is the build these addresses belong to."""
+    try:
+        return all(bytes(mem.read(va, len(want))) == want for va, want in SLOT_FINGERPRINT)
+    except Exception:
+        return False
+
 
 @dataclass(frozen=True)
 class SlotInfo:
@@ -107,12 +133,17 @@ class HillInfo:
 class LocalServerPlayers:
     """``read()`` -> list of SlotInfo, or [] with ``status`` saying why."""
 
-    def __init__(self, clock=time.time, find=None, open_memory=None):
+    def __init__(self, clock=time.time, find=None, open_memory=None, check_build=None):
         self._clock = clock
         self._find = find or weather.find_process_ids
         self._open = open_memory or (lambda pid: weather.ProcessMemory(pid, writable=False))
+        # Tests with a fake memory pass check_build=lambda mem: True.
+        self._check_build = check_build or (build_matches if open_memory is None
+                                            else (lambda _mem: True))
         self._memory = None
         self._pid: Optional[int] = None
+        self._held_end = None            # server_process.server_end() when opened
+        self._wrong_build_pid: Optional[int] = None
         self._next_try = 0.0
         self._next_check = 0.0
         self.status = "Not looked yet."
@@ -129,11 +160,12 @@ class LocalServerPlayers:
             except Exception:                    # pragma: no cover - OS oddities
                 return True
             # No match right now (map change, reconnecting): keep the process
-            # we already had.  A DIFFERENT process means WolfRAT is now talking
-            # to another server - never keep reading the old one.
-            if not current or current[0] == self._pid:
+            # only while the admin link still points at the same server.  A
+            # DIFFERENT process, a server on another PC or a Disconnect lets
+            # it go: never keep reading the old one (pattern 9).
+            if server_process.held_is_current(self._pid, self._held_end, current):
                 return True
-            self._drop("Connected to a different server - switching.")
+            self._drop(ANOTHER_SERVER if current else server_process.why_not())
             self._next_try = 0.0
         if now < self._next_try:
             return False
@@ -149,13 +181,25 @@ class LocalServerPlayers:
         if not pids:
             self.status = server_process.why_not()
             return False
+        if pids[0] == self._wrong_build_pid:
+            self.status = NOT_THIS_BUILD          # checked once per process
+            return False
         try:
-            self._memory = self._open(pids[0])
-            self._pid = pids[0]
+            memory = self._open(pids[0])
         except Exception as exc:
             self.status = str(exc)
             self._memory = None
             return False
+        if not self._check_build(memory):
+            try:
+                memory.close()
+            except Exception:
+                pass
+            self._wrong_build_pid = pids[0]
+            self.status = NOT_THIS_BUILD
+            return False
+        self._memory, self._pid = memory, pids[0]
+        self._held_end = server_process.server_end()
         return True
 
     def _drop(self, why: str) -> None:
@@ -165,6 +209,7 @@ class LocalServerPlayers:
         except Exception:
             pass
         self._memory, self._pid = None, None
+        self._held_end = None
         self.status = why
         self.available = False
 

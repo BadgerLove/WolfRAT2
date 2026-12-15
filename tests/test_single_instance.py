@@ -212,6 +212,10 @@ def _main_with(monkeypatch, tmp_path, claim, arguments=()):
     import wolfrat.app as app_module
     ran = []
     monkeypatch.setattr(_sys, "excepthook", _sys.excepthook)       # main() sets its own
+    import threading as _threading
+    monkeypatch.setattr(_threading, "excepthook", _threading.excepthook)   # ... for threads too
+    monkeypatch.setattr(app_module, "_ACTIVE_REPORTER", None)
+    monkeypatch.setattr(app_module, "_ACTIVE_WINDOW", None)
 
     class _App:
         def exec(self):
