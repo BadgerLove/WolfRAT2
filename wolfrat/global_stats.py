@@ -179,10 +179,14 @@ class Outbox:
         self.clock = clock
         self._lock = threading.Lock()
         self.db = sqlite3.connect(path, timeout=30, check_same_thread=False)
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("PRAGMA synchronous=FULL")
-        self.db.executescript(self.SCHEMA)
-        self.db.commit()
+        try:
+            self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.execute("PRAGMA synchronous=FULL")
+            self.db.executescript(self.SCHEMA)
+            self.db.commit()
+        except sqlite3.Error:
+            self.db.close()                  # let go of a damaged file, so it can be moved aside
+            raise
 
     def close(self) -> None:
         with self._lock:
