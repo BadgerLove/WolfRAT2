@@ -15,6 +15,7 @@ from typing import Callable
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import QCheckBox, QGroupBox, QHBoxLayout, QLabel, QSlider, QSpinBox, QVBoxLayout
 
+from wolfrat import safe_store
 from wolfrat import manual_mode
 from wolfrat.scoreboard_time import (DEFAULT_SECONDS, MAX_SECONDS, MIN_SECONDS, STOCK_SECONDS,
                                      ScoreboardTimer, status_text)
@@ -59,20 +60,16 @@ class ScoreboardTimePanel(QGroupBox):
         self._clock.start(TICK_MS)
 
     # ---- settings file ----------------------------------------------------------
+    _LABEL = "Scoreboard time settings (wolfrat_scoreboard_time.json)"
+
     def _load(self) -> dict:
-        try:
-            with open(self._path) as f:
-                data = json.load(f)
-            return data if isinstance(data, dict) else {}
-        except (OSError, ValueError):
-            return {}
+        # safe_store (review-1215 17-core pattern 1): BOM-tolerant; a damaged
+        # file is kept as .damaged-<date> and the owner told, never read as
+        # "no settings" and saved over.
+        return safe_store.load_data(self._path, label=self._LABEL)
 
     def _save(self) -> None:
-        try:
-            with open(self._path, "w") as f:
-                json.dump({"enabled": self.timer.enabled, "seconds": self.timer.seconds}, f, indent=2)
-        except OSError:
-            pass
+        safe_store.save(self._path, {"enabled": self.timer.enabled, "seconds": self.timer.seconds}, label=self._LABEL)
 
     # ---- UI -------------------------------------------------------------------------
     def _build(self) -> None:

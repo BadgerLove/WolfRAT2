@@ -161,6 +161,7 @@ def find_match(entries: Iterable[BanEntry], name: str, ip: str, now: float) -> O
 class BanList:
     entries: list = field(default_factory=list)
     whitelist: list = field(default_factory=list)
+    skipped: int = field(default=0, compare=False, repr=False)   # unreadable entries left out at load
 
     def add(self, entry: BanEntry, *, whitelist: bool = False) -> bool:
         """Add or replace (same kind + value).  Returns True when it was new."""
@@ -218,9 +219,15 @@ class BanList:
         if not isinstance(data, dict):
             return result
         for key in ("entries", "whitelist"):
-            for item in data.get(key) or []:
+            items = data.get(key)
+            if not isinstance(items, list):
+                continue
+            for item in items:
                 if isinstance(item, dict) and item.get("value"):
-                    getattr(result, key).append(BanEntry.from_json(item))
+                    try:        # one bad entry is skipped, never the whole list (review-1215 12-bans 3.1)
+                        getattr(result, key).append(BanEntry.from_json(item))
+                    except Exception:
+                        result.skipped += 1
         return result
 
 

@@ -17,7 +17,7 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QGroupBox, QHBoxLayout,
                              QLabel, QLineEdit, QPlainTextEdit, QPushButton, QVBoxLayout)
 
-from wolfrat import manual_mode, wire_text
+from wolfrat import manual_mode, safe_store, wire_text
 from wolfrat.colour_codes import show_colour_codes
 from wolfrat.mod_grant import (DEFAULT_LINE, DEFAULT_SAYINGS, MAX_SAYINGS, GrantConfig,
                                line_problem, pick_saying, render_line, saying_problem)
@@ -109,22 +109,21 @@ class ModGrantPanel(QGroupBox):
         self._refresh_status()
 
     # ------------------------------------------------------------ settings
+    _LABEL = "!mod settings (wolfrat_mod_grant.json)"
+
     def _load(self) -> GrantConfig:
+        # safe_store (review-1215 17-core pattern 1).
+        data = safe_store.load_data(self._path, label=self._LABEL)
         try:
-            with open(self._path, encoding="utf-8") as handle:
-                data = json.load(handle)
-        except (OSError, ValueError):
-            data = {}
-        return GrantConfig.from_dict(data)
+            return GrantConfig.from_dict(data)
+        except Exception:
+            safe_store.report_value(self._LABEL, self._path, "The !mod settings could not be used; "
+                                    "WolfRAT started with the defaults for them.")
+            return GrantConfig.from_dict({})
 
     def _save(self):
-        tmp = self._path + ".tmp"
-        try:
-            with open(tmp, "w", encoding="utf-8") as handle:
-                json.dump(self.config.to_dict(), handle, indent=2)
-            os.replace(tmp, self._path)
-        except OSError as exc:
-            self._log(f"Could not save the !mod settings: {exc}")
+        if not safe_store.save(self._path, self.config.to_dict(), label=self._LABEL):
+            self._log("Could not save the !mod settings (the log says why).")
 
     # ------------------------------------------------------------------ UI
     def _build(self):

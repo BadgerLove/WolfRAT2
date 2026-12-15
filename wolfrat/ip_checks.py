@@ -63,7 +63,7 @@ class ChecksConfig:
         cfg.action_hosting = _clamp_action(data.get("action_hosting"), ACTION_NONE)
         cfg.action_country = _clamp_action(data.get("action_country"), ACTION_KICK)
         cfg.country_mode = data.get("country_mode") if data.get("country_mode") in (COUNTRY_OFF, COUNTRY_BLOCK, COUNTRY_ALLOW) else COUNTRY_OFF
-        cfg.countries = parse_countries(",".join(data.get("countries") or []) if isinstance(data.get("countries"), list) else str(data.get("countries") or ""))
+        cfg.countries = parse_countries(",".join(str(c) for c in data.get("countries") or []) if isinstance(data.get("countries"), list) else str(data.get("countries") or ""))
         return cfg
 
 
@@ -253,7 +253,8 @@ class VerdictCache:
     def from_json(cls, data) -> "VerdictCache":
         cache = cls()
         if isinstance(data, dict):
-            for item in data.get("verdicts") or []:
+            verdicts = data.get("verdicts")
+            for item in (verdicts if isinstance(verdicts, list) else ()):
                 v = Verdict.from_json(item) if isinstance(item, dict) else None
                 if v is not None:
                     cache._by_ip[v.ip] = v

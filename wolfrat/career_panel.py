@@ -17,6 +17,7 @@ from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
                              QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout)
 
+from wolfrat import safe_store
 from wolfrat import career
 from wolfrat.career import CareerStore, CareerTracker, Rank, build_ranks
 
@@ -129,22 +130,30 @@ class CareerPanel(QGroupBox):
         self._timer.start(FLUSH_MS)
 
     # ---- settings file ----------------------------------------------------------
+    _LABEL = "Your ranks and XP settings (wolfrat_career.json)"
+
     def _load(self) -> dict:
-        try:
-            with open(self._path) as f:
-                data = json.load(f)
-            return data if isinstance(data, dict) else {}
-        except (OSError, ValueError):
-            return {}
+        # safe_store (review-1215 17-core pattern 1): BOM-tolerant; a damaged
+        # file is kept as .damaged-<date> and the owner told, never read as
+        # "no settings" and saved over.
+        # One wrong value falls back to its own default (04-players: the
+        # owner's ranks are never swapped for the 50 defaults because of it).
+        data = safe_store.load_data(self._path, label=self._LABEL)
+        for key, default in DEFAULTS.items():
+            if key in data:
+                data[key] = safe_store.pick(data, key, default, type(default), label=self._LABEL)
+        if "ranks" in data and not isinstance(data["ranks"], list):
+            safe_store.pick(data, "ranks", [], list, label=self._LABEL)      # one log line
+            del data["ranks"]
+        elif "ranks" in data:
+            data["ranks"] = [row for row in data["ranks"]
+                             if isinstance(row, list) and len(row) == 2 and isinstance(row[0], str)]
+        return data
 
     def _save(self) -> None:
         data = dict(self._settings)
         data["ranks"] = [[rank.name, rank.xp] for rank in self._ranks]
-        try:
-            with open(self._path, "w") as f:
-                json.dump(data, f, indent=2)
-        except OSError:
-            pass
+        safe_store.save(self._path, data, label=self._LABEL)
 
     # ---- what the rest of WolfRAT asks ------------------------------------------
     @property

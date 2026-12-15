@@ -374,8 +374,14 @@ def _admin_port() -> int:
 def load_salt(folder):
     path = os.path.join(folder, SALT_FILE)
     if not os.path.exists(path):
-        with open(path, 'wb') as f:
+        # Written whole or not at all (temp file + swap): a crash at the first
+        # start can no longer leave an empty salt (review-1215 17-core pattern 1).
+        tmp = path + '.tmp'
+        with open(tmp, 'wb') as f:
             f.write(os.urandom(32))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
     with open(path, 'rb') as f:
         return f.read()
 
