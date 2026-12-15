@@ -333,12 +333,28 @@ def test_the_maps_window_ticks_what_is_left_out():
     dialog = MapsOutDialog({"AS-Test.npj": 213, "DM-RedneckChristmas.npj": 87}, ["dm-redneckchristmas.npj", "gone.bms"])
 
     texts = [dialog.list.item(i).text() for i in range(dialog.list.count())]
-    assert texts == ["AS-Test.npj   -   213 kills (71 % of all)", "DM-RedneckChristmas.npj   -   87 kills (29 % of all)",
+    assert texts == ["AS-Test.npj   -   213 kills (71 % of all)",
+                     "DM-RedneckChristmas.npj   -   87 kills (29 % of all)   -   always left out",
                      "gone.bms   -   0 kills (0 % of all)"]
-    assert dialog.chosen() == ["dm-redneckchristmas.npj", "gone.bms"]
+    # Redneck Christmas is out by rule (Dale 2026-12-15): ticked, greyed, not in the owner's list
+    redneck = dialog.list.item(1)
+    assert redneck.checkState() == Qt.CheckState.Checked and not (redneck.flags() & Qt.ItemFlag.ItemIsEnabled)
+    assert dialog.chosen() == ["gone.bms"]
     dialog.list.item(0).setCheckState(Qt.CheckState.Checked)
     dialog.list.item(2).setCheckState(Qt.CheckState.Unchecked)
-    assert dialog.chosen() == ["as-test.npj", "dm-redneckchristmas.npj"]
+    assert dialog.chosen() == ["as-test.npj"]
+
+
+def test_a_map_not_played_yet_can_be_left_out_by_typing_it():
+    dialog = MapsOutDialog({"AS-Test.npj": 10}, [])
+
+    dialog.add_edit.setText("AS-KnifeOnly.npj")
+    dialog.add_typed()
+    dialog.add_edit.setText("as-test.npj")                              # one already listed: ticked
+    dialog.add_typed()
+
+    assert dialog.chosen() == ["as-knifeonly.npj", "as-test.npj"] and dialog.add_edit.text() == ""
+    assert dialog.list.count() == 2
 
 
 def test_the_box_remembers_team_play_and_the_maps_and_tells_the_collector(tmp_path):
