@@ -42,6 +42,7 @@ from wolfrat import map_weapons
 from wolfrat import lag_comp
 from wolfrat import rank_tone
 from wolfrat import map_names   # review-1215: the one 31-character map name check
+from wolfrat import vote_pause  # review-1215: players' !vote / !skip 15-minute pause
 from wolfrat import mycmd
 from wolfrat import mmr_reply
 from wolfrat import single_instance
@@ -71,6 +72,10 @@ from wolfrat.admin_commands import (
 
 # The server side of the Chat tab's "long chat" tick box.
 MYCOMP_COOLDOWN = 30  # seconds between one player's !mycomp lines
+# review-1215 08 3.4: !list and !ping could flood public chat.
+PLAYER_REPLY_COOLDOWN = 10   # seconds between one player's !ping answers
+LIST_COOLDOWN = 60           # seconds between one player's !list answers
+LIST_PUBLIC_GAP = 20         # seconds between public !list answers, any player
 # Sender name of commands typed on the phone page (ModsTab.run_web_command).
 # Reserved: chat from a player with this name is ignored.
 WEB_ADMIN = 'web_admin'
@@ -2890,15 +2895,23 @@ class MissionsTab(QWidget):
     def _queue_mission(self, mission):
         """Queue one identity-bearing occurrence as the next mission."""
         name = mission.filename
+
+        def queued(_result):
+            self.server._log(
+                f"Next mission set to: {name} "
+                f"(server index {mission.queue_index})"
+            )
+            # 13 #8: the end-of-match vote leaves the owner's pick alone.
+            map_tab = getattr(self.server, '_map_voting_tab', None)
+            if map_tab is not None and hasattr(map_tab, 'note_hand_queued'):
+                map_tab.note_hand_queued(name, "The owner")
+
         submit_admin(
             self,
             lambda: self.server.set_next_mission(
                 mission, add_if_missing=False
             ),
-            lambda _result: self.server._log(
-                f"Next mission set to: {name} "
-                f"(server index {mission.queue_index})"
-            ),
+            queued,
             f"Queue mission {name} as next",
         )
 
@@ -7825,7 +7838,13 @@ class ModsTab(QWidget):
         self._skip_enabled = True  # controlled from Settings tab
         self._skip_threshold = 51  # controlled from Settings tab
         self._skip_active = False
-        self._skip_cooldown_until = 0  # epoch; skip cooldown timer (15 min)
+        # The 15-minute pause after a failed !vote / a passed or failed !skip,
+        # per server, kept on disk (vote_pause.py; Dale 2026-12-15).
+        self._vote_pause = vote_pause.VotePause(self.runtime.path("wolfrat_vote_pause.json"))
+        self._last_map_key = None   # the map being played (cancels votes at a change)
+        self._list_last = {}        # lowercase name -> time of their last !list
+        self._list_said_at = 0.0    # last public !list answer (any player)
+        self._ping_last = {}        # lowercase name -> time of their last !ping
         self._skip_voters = set()
         self._skip_total = 0
         self._skip_transition_pending = False
@@ -7839,6 +7858,73 @@ class ModsTab(QWidget):
     def mods(self):
         """{lowercase_name: display_name} of everyone holding any rank."""
         return self.roster.names()
+
+    # ---- players' !vote / !skip: pause, one at a time (review-1215) ----
+
+    @staticmethod
+    def _pause_server():
+        """The connected server's key (host:port), as Manual mode keeps it."""
+        try:
+            return manual_mode.state.key or ""
+        except Exception:
+            return ""
+
+    @property
+    def _skip_cooldown_until(self):
+        return self._vote_pause.until(self._pause_server(), "skip")
+
+    @_skip_cooldown_until.setter
+    def _skip_cooldown_until(self, until):
+        self._vote_pause.set_until(self._pause_server(), "skip", until)
+
+    def player_vote_running(self):
+        """True while a players' !vote or !skip runs (Map Voting waits)."""
+        return bool(self._vote_active or self._skip_active)
+
+    def _on_server(self, names):
+        """The lower-case ``names`` of players still on the server: a voter
+        who left (or rejoined under another name) no longer counts (08 3.12)."""
+        here = {str(p.get('name', '')).strip().lower()
+                for p in (getattr(self.server, 'players', None) or ())}
+        return {n for n in names if n in here}
+
+    @staticmethod
+    def _fit_line(head, name, tail):
+        """head + name + tail in one chat line: the map name is trimmed, the
+        fixed words kept (08 3.16: '- !yes. 60 seconds.' used to spill)."""
+        room = CHAT_MAX_LEN - len(head) - len(tail)
+        name = str(name or "")
+        if len(name) > room:
+            name = name[:max(1, room - 3)].rstrip() + "..."
+        return f"{head}{name}{tail}"
+
+    def on_missions_updated(self, _missions=None):
+        """Each mission list read: when the map being played changes, a
+        players' vote still running is dropped with one line (08 3.10: it used
+        to carry on and switch the fresh map away)."""
+        entries = getattr(self.server, 'mission_entries', None) or ()
+        current = next((m.filename.casefold() for m in entries
+                        if getattr(m, 'is_current', False)), None)
+        if current is None:
+            return
+        previous, self._last_map_key = self._last_map_key, current
+        if previous is None or previous == current:
+            return
+        stopped = []
+        if self._vote_active and not self._vote_transition_pending:
+            self._vote_timer.stop()
+            self._vote_active = False
+            stopped.append("map vote")
+        if self._skip_active and not self._skip_transition_pending:
+            self._skip_timer.stop()
+            self._skip_active = False
+            stopped.append("skip vote")
+        if stopped:
+            self._send_mod_chat("Vote cancelled: the map changed.", "Cancel player vote at map change")
+            self.mod_log.addItem(
+                f"[{time.strftime('%H:%M:%S')}] The map changed: "
+                f"{' and '.join(stopped)} cancelled")
+            wire_log(f"[VOTE] {', '.join(stopped)} cancelled: map changed")
 
     def reset_chat(self):
         """Nothing to reset: the server manager hands each chat line over once
@@ -8003,11 +8089,14 @@ class ModsTab(QWidget):
     def _skip_transition_succeeded(self):
         self._skip_transition_pending = False
         self._skip_active = False
-        self._skip_cooldown_until = time.time() + 900
+        self._vote_pause.start(self._pause_server(), "skip")
 
     def _skip_transition_failed(self):
         self._skip_transition_pending = False
         self._skip_active = False
+        # 08 3.11: players were told nothing when the skip could not happen.
+        self._send_mod_chat("Skip vote passed, but the server would not skip.",
+                            "Announce failed skip")
 
     def _start_vote_transition(self, announcement, log_message):
         if self._vote_transition_pending:
@@ -8023,11 +8112,10 @@ class ModsTab(QWidget):
             if self._vote_source == "rotation"
             else self._vote_map_file
         )
+        # Only maps already in the rotation can be voted (Dale 2026-12-15), so
+        # a passed vote never adds a map to the rotation for good (08 3.3).
         self._submit_mod_action(
-            lambda: self.server.switch_mission(
-                target,
-                add_if_missing=self._vote_source == "available",
-            ),
+            lambda: self.server.switch_mission(target, add_if_missing=False),
             context=f"Switch to voted mission {self._vote_map_name}",
             announcement=announcement,
             log_message=log_message,
@@ -8042,6 +8130,9 @@ class ModsTab(QWidget):
     def _vote_transition_failed(self):
         self._vote_transition_pending = False
         self._vote_active = False
+        # 08 3.11: a passed vote that could not switch used to say nothing.
+        self._send_mod_chat("Vote passed, but the map could not be loaded.",
+                            "Announce failed map vote switch")
 
     def _start_forced_map_vote(self, map_tab, now, sender):
         map_tab._start_vote()
@@ -8529,6 +8620,7 @@ class ModsTab(QWidget):
 
         if typed_on_phone:
             sender = WEB_ADMIN
+            shown_sender = WEB_ADMIN
             message = text.strip()
         else:
             # Ignore server error messages (e.g. "Unknown command: !killme")
@@ -8544,6 +8636,7 @@ class ModsTab(QWidget):
                     wire_log(f"[MODS] Not a player on the server, not a command: {text[:120]}")
                 return  # a console line, or a name nobody here has: never a command
             sender = str(speaker).strip().lower()
+            shown_sender = str(speaker).strip()   # as the player wrote it (08 3.18)
             message = (said if said is not None else text).strip()
             if sender == WEB_ADMIN:
                 # That name is reserved for the phone page.
@@ -8711,6 +8804,11 @@ class ModsTab(QWidget):
         # !ping - any player can check their ping
         if cmd == '!ping':
             wire_log(f"[MODS] !ping triggered: sender={sender}")
+            now_s = time.time()
+            if refusals is None and now_s - self._ping_last.get(sender, 0) < PLAYER_REPLY_COOLDOWN:
+                wire_log(f"[MODS] !ping: {sender} on cooldown")   # 08 3.4
+                return
+            self._ping_last[sender] = now_s
             player = find_player(sender)
             if player and player.get('ping') and player['ping'] != '-':
                 ping_str = f"{player['name']}: {player['ping']}ms"
@@ -8718,7 +8816,8 @@ class ModsTab(QWidget):
                 wire_log(f"[MODS] !ping: sent '{ping_str}'")
             else:
                 self._send_mod_chat(
-                    f"{sender}: ping unavailable", "Send ping response"
+                    one_chat_line(f"{shown_sender}: ping unavailable", "Ping unavailable."),
+                    "Send ping response"
                 )
                 wire_log(f"[MODS] !ping: ping unavailable for '{sender}'")
             return
@@ -8804,39 +8903,86 @@ class ModsTab(QWidget):
 
         # !list - available to ALL players, shows current map rotation
         if cmd == '!list':
+            # 08 3.4: one !list used to post the whole rotation in public (16
+            # lines on our server), with no cooldown.  Now: to the player only
+            # through the chat helper where it is loaded (a few lines), else
+            # ONE short public line; once a minute per player, and one public
+            # answer per 20 seconds on the server.
+            now_s = time.time()
+            if refusals is None and now_s - self._list_last.get(sender, 0) < LIST_COOLDOWN:
+                wire_log(f"[MODS] !list: {sender} on cooldown")
+                return
             rotation = self.missions_store._data.get('rotation', [])
             if not rotation:
-                self._send_mod_chat(
-                    "No maps in rotation", "Send empty rotation response"
-                )
+                self._list_last[sender] = now_s
+                refuse("No maps in rotation", "Send empty rotation response")
                 return
-            # Build numbered list, send in chunks that fit the chat limit
             names = [r['name'] for r in rotation]
-            full = "Rotation: " + ", ".join(f"{i}.{n}" for i, n in enumerate(names, 1))
-            chunk = ""
-            for part in full.split(", "):
-                test = f"{chunk}, {part}" if chunk else part
-                if len(test) > CHAT_MAX_LEN:
-                    if chunk:
-                        self._send_mod_chat(
-                            chunk, "Send rotation list"
-                        )
-                    chunk = part
-                else:
-                    chunk = test
-            if chunk:
-                self._send_mod_chat(chunk, "Send rotation list")
+            to_player = self.private_line
+            if refusals is None and to_player is not None and sender != WEB_ADMIN:
+                sent = 0
+                for line in mycmd.list_lines(names):
+                    if not to_player(shown_sender, line):
+                        break
+                    sent += 1
+                if sent:
+                    self._list_last[sender] = now_s
+                    wire_log(f"[MODS] !list: {sent} private line(s) to {sender}")
+                    return
+            if refusals is None and now_s - self._list_said_at < LIST_PUBLIC_GAP:
+                wire_log("[MODS] !list: a public answer went out moments ago")
+                return
+            self._list_last[sender] = now_s
+            self._list_said_at = now_s
+            entries = sorted(getattr(self.server, 'mission_entries', None) or (),
+                             key=lambda m: m.queue_index)
+            upcoming = next((m for m in entries if m.is_next), None)
+            if upcoming is None:
+                for index, m in enumerate(entries):
+                    if m.is_current and entries:
+                        upcoming = entries[(index + 1) % len(entries)]
+                        break
+            count = f"{len(names)} map{'s' if len(names) != 1 else ''} in the rotation"
+            if upcoming is not None:
+                titles = {str(e.get('file', '')).casefold(): e.get('name')
+                          for e in self.missions_store._data.get('available', [])}
+                next_name = (titles.get(upcoming.filename.casefold())
+                             or MissionsStore._strip_ext(upcoming.filename))
+                line = self._fit_line(f"{count}. Next: ", next_name, "")
+            else:
+                line = f"{count}."
+            self._send_mod_chat(line, "Send rotation list")
             return
 
         # !vote <map> - any player can start a map vote
+        def another_vote_running():
+            """True (after telling the player) while any vote runs: one vote
+            at a time, players' or end-of-match (08 3.10, 13 #16)."""
+            if self._vote_active or self._skip_active:
+                refuse("A vote is running - type !yes", "Send vote status")
+                return True
+            map_tab = getattr(self.server, '_map_voting_tab', None)
+            if map_tab is not None and getattr(map_tab, '_vote_active', False):
+                count = max(2, len(getattr(map_tab, '_map_choices', ()) or ()))
+                refuse(f"A map vote is running - type !1 to !{count}",
+                       "Send vote status")
+                return True
+            return False
+
+        def paused(kind, what):
+            """True (after telling the player) during the 15-minute pause."""
+            left = self._vote_pause.left(self._pause_server(), kind)
+            if left <= 0:
+                return False
+            refuse(f"{what} paused - {vote_pause.wait_text(left)} left",
+                   f"Send {kind} pause")
+            return True
+
         if cmd == '!vote':
             if not self._vote_enabled:
                 tell_phone("Map voting is switched off in WolfRAT.")
                 return
-            if self._vote_active:
-                refuse(
-                    "Vote already in progress", "Send vote status"
-                )
+            if another_vote_running() or paused("vote", "Map votes"):
                 return
             map_name = ' '.join(args) if args else ''
             if not map_name:
@@ -8854,40 +9000,56 @@ class ModsTab(QWidget):
                     "Send vote player requirement",
                 )
                 return
-            # Find the map
-            name, filename, source = find_map(map_name)
-            if not name or not filename:
-                map_not_found(map_name)
+            # Only maps in the rotation (Dale 2026-12-15; 08 3.3: it reached
+            # every map the server can load and added the winner for good).
+            entries = self.missions_store.entries(
+                extra_rotation=self.server.missions or ())
+            found = map_match.find(
+                map_name, [e for e in entries if e.source == 'rotation'],
+                prefer_tac=self.missions_store.prefer_tac)
+            map_choices[:] = found.choices
+            if found.entry is None:
+                if not found.choices and find_map(map_name)[1]:
+                    refuse("Only maps in the rotation can be voted. Type !list",
+                           "Refuse map vote outside the rotation")
+                else:
+                    map_not_found(map_name)
                 return
-            mission_entry = None
-            if source == "rotation":
-                try:
-                    mission_entry = MissionsTab._resolve_unique_mission_entry(
-                        self.server.mission_entries, filename
-                    )
-                except ValueError:
-                    refuse(
-                        f"Map is queued more than once: {name}",
-                        "Reject ambiguous map vote",
-                    )
-                    return
-                if mission_entry is None:
-                    refuse(
-                        f"Map queue changed: {name}",
-                        "Reject stale map vote",
-                    )
-                    return
+            name, filename = found.entry.name, found.entry.file
+            if map_names.too_long(filename):
+                refuse(map_names.CHAT_REFUSAL, "Refuse map vote: name too long")
+                return
+            if map_names.looks_coop_or_training(filename, name):
+                refuse("No votes for co-op or training maps.",
+                       "Refuse map vote: co-op or training map")
+                return
+            try:
+                mission_entry = MissionsTab._resolve_unique_mission_entry(
+                    self.server.mission_entries, filename
+                )
+            except ValueError:
+                refuse(
+                    self._fit_line("Map is queued more than once: ", name, ""),
+                    "Reject ambiguous map vote",
+                )
+                return
+            if mission_entry is None:
+                refuse(
+                    self._fit_line("Map queue changed: ", name, ""),
+                    "Reject stale map vote",
+                )
+                return
             # Start the vote
             self._vote_active = True
             self._vote_map_name = name
             self._vote_map_file = filename
             self._vote_map_entry = mission_entry
-            self._vote_source = source
+            self._vote_source = "rotation"
             self._vote_voters = set()
             self._vote_total = player_count
             self._vote_voters.add(sender)  # starter auto-votes
             self._send_mod_chat(
-                f"Map vote: {name}. Type !yes. 60 seconds.",
+                self._fit_line("Map vote: ", name, ". Type !yes. 60 seconds."),
                 "Announce map vote",
             )
             self._vote_timer.start(60000)
@@ -8901,22 +9063,13 @@ class ModsTab(QWidget):
             if not self._skip_enabled:
                 tell_phone("Skip voting is switched off in WolfRAT.")
                 return
-            if self._skip_active:
-                refuse(
-                    "Skip vote already in progress", "Send skip vote status"
-                )
+            if another_vote_running():
                 return
             if vote_too_late():
                 return
-            # 15-minute cooldown check
-            remaining = int(self._skip_cooldown_until - time.time())
-            if remaining > 0:
-                mins = remaining // 60
-                secs = remaining % 60
-                refuse(
-                    f"Skip on cooldown - {mins}m {secs}s left",
-                    "Send skip cooldown",
-                )
+            # The 15-minute pause after a skip (passed or failed), per server,
+            # kept across a restart (vote_pause.py).
+            if paused("skip", "Skip votes"):
                 return
             player_count = len(self.server.players)
             if player_count < 1:
@@ -8962,7 +9115,7 @@ class ModsTab(QWidget):
                     )
                     if sender_is_player:
                         self._skip_voters.add(sender)
-                        votes = len(self._skip_voters)
+                        votes = len(self._on_server(self._skip_voters))
                         threshold = int(self._skip_total * self._skip_threshold / 100) + 1
                         wire_log(f"[SKIP] {sender} voted yes. {votes}/{self._skip_total} (need {threshold}, {self._skip_threshold}%)")
                         if votes >= threshold:
@@ -8987,13 +9140,13 @@ class ModsTab(QWidget):
             if not sender_is_player:
                 return
             self._vote_voters.add(sender)
-            votes = len(self._vote_voters)
+            votes = len(self._on_server(self._vote_voters))
             threshold = int(self._vote_total * self._vote_threshold / 100) + 1
             wire_log(f"[VOTE] {sender} voted yes. {votes}/{self._vote_total} (need {threshold}, {self._vote_threshold}%)")
             # Check if we hit threshold
             if votes >= threshold:
                 self._start_vote_transition(
-                    f"Vote passed! Switching to {self._vote_map_name}...",
+                    self._fit_line("Vote passed! Switching to ", self._vote_map_name, "..."),
                     f"[{now}] Vote passed: {self._vote_map_name} "
                     f"({votes}/{self._vote_total})",
                 )
@@ -9061,10 +9214,16 @@ class ModsTab(QWidget):
         if cmd == '!startvote':
             map_tab = getattr(self.server, '_map_voting_tab', None)
             if map_tab:
+                why_not = (map_tab.why_no_vote() if hasattr(map_tab, 'why_no_vote')
+                           else None)
                 if map_tab._vote_active:
                     refuse(
                         "Vote is already running.", "Send vote status"
                     )
+                elif why_not:
+                    # 13 #20: announced only when the vote can really start.
+                    refuse(why_not, "Refuse !startvote")
+                    self.mod_log.addItem(f"[{now}] {sender} tried !startvote: {why_not}")
                 else:
                     submit_admin(
                         self,
@@ -9344,6 +9503,10 @@ class ModsTab(QWidget):
             wire_log(f"[MODS] !map: map_name='{map_name}'")
             name, filename, source = find_map(map_name)
             wire_log(f"[MODS] !map result: name={name} file={filename} source={source}")
+            if name and filename and map_names.too_long(filename):
+                refuse(map_names.CHAT_REFUSAL, "Refuse !map: name too long")   # 05 A1
+                self.mod_log.addItem(f"[{now}] {sender} tried !map {filename}: file name too long")
+                return
             if name and filename:
                 mission_target = filename
                 if source == "rotation":
@@ -9392,6 +9555,10 @@ class ModsTab(QWidget):
                 map_not_found(map_name)
                 self.mod_log.addItem(f"[{now}] {sender} tried !setnext but '{map_name}' not found")
                 return
+            if map_names.too_long(filename):
+                refuse(map_names.CHAT_REFUSAL, "Refuse !setnext: name too long")   # 05 A1
+                self.mod_log.addItem(f"[{now}] {sender} tried !setnext {filename}: file name too long")
+                return
             queued = [
                 m for m in self.server.mission_entries
                 if m.filename.casefold() == filename.casefold()
@@ -9410,10 +9577,18 @@ class ModsTab(QWidget):
                 )
                 return
             add_first = not queued
+
+            def queued_by_hand(_result, filename=filename):
+                # 13 #8: the end-of-match vote leaves a mod's pick alone.
+                map_tab = getattr(self.server, '_map_voting_tab', None)
+                if map_tab is not None and hasattr(map_tab, 'note_hand_queued'):
+                    map_tab.note_hand_queued(filename, f"Mod {shown_sender}")
+
             self._submit_mod_action(
                 lambda: self.server.set_next_mission(
                     filename, add_if_missing=add_first
                 ),
+                on_success=queued_by_hand,
                 context=f"Queue mission {name} as next",
                 announcement=(
                     f"Next map: {name} (added to rotation)" if add_first
@@ -9428,6 +9603,10 @@ class ModsTab(QWidget):
         elif cmd == '!add':
             map_name = ' '.join(args) if args else ''
             name, filename, source = find_map(map_name)
+            if name and filename and map_names.too_long(filename):
+                refuse(map_names.CHAT_REFUSAL, "Refuse !add: name too long")   # 05 A1
+                self.mod_log.addItem(f"[{now}] {sender} tried !add {filename}: file name too long")
+                return
             if name and filename:
                 self._submit_mod_action(
                     lambda: MissionsTab._send_mission_add_to_server(
@@ -9489,7 +9668,7 @@ class ModsTab(QWidget):
     def _vote_milestone(self, vote_id, seconds):
         if not self._vote_active or getattr(self, '_vote_id', 0) != vote_id:
             return
-        votes = len(self._vote_voters)
+        votes = len(self._on_server(self._vote_voters))
         threshold = int(self._vote_total * self._vote_threshold / 100) + 1
         needed = max(0, threshold - votes)
         if seconds == 20:
@@ -9514,7 +9693,7 @@ class ModsTab(QWidget):
     def _skip_milestone(self, skip_id, seconds):
         if not self._skip_active or getattr(self, '_skip_id', 0) != skip_id:
             return
-        votes = len(self._skip_voters)
+        votes = len(self._on_server(self._skip_voters))
         threshold = int(self._skip_total * self._skip_threshold / 100) + 1
         needed = max(0, threshold - votes)
         if seconds == 20:
@@ -9532,19 +9711,22 @@ class ModsTab(QWidget):
         """Called when the 60-second vote timer expires."""
         if not self._vote_active:
             return
-        votes = len(self._vote_voters)
+        votes = len(self._on_server(self._vote_voters))
         name = self._vote_map_name
         threshold = int(self._vote_total * self._vote_threshold / 100) + 1
         if votes >= threshold:
             wire_log(f"[VOTE] Passed on expiry: {name} ({votes}/{self._vote_total})")
             self._start_vote_transition(
-                f"Vote passed! Switching to {name}...",
+                self._fit_line("Vote passed! Switching to ", name, "..."),
                 f"Vote passed on expiry: {name} "
                 f"({votes}/{self._vote_total})",
             )
         else:
+            # Dale 2026-12-15: a failed vote pauses !vote for 15 minutes,
+            # server-wide, kept across a restart (replaces 2026-09-21).
+            self._vote_pause.start(self._pause_server(), "vote")
             self._send_mod_chat(
-                f"Vote ended: not enough votes ({votes}/{self._vote_total})",
+                f"Vote ended: not enough votes ({votes}/{self._vote_total}). Paused 15 min.",
                 "Announce expired map vote",
             )
             self.mod_log.addItem(f"Vote expired: {name} ({votes}/{self._vote_total})")
@@ -9555,7 +9737,7 @@ class ModsTab(QWidget):
         """Called when the 60-second skip vote timer expires."""
         if not self._skip_active:
             return
-        votes = len(self._skip_voters)
+        votes = len(self._on_server(self._skip_voters))
         threshold = int(self._skip_total * self._skip_threshold / 100) + 1
         if votes >= threshold:
             wire_log(f"[SKIP] Passed on expiry ({votes}/{self._skip_total})")
@@ -9564,8 +9746,10 @@ class ModsTab(QWidget):
                 f"Skip vote passed ({votes}/{self._skip_total})",
             )
         else:
+            # The same 15-minute pause as after a passed skip (Dale 2026-12-15).
+            self._vote_pause.start(self._pause_server(), "skip")
             self._send_mod_chat(
-                f"Skip vote ended: not enough votes ({votes}/{self._skip_total})",
+                f"Skip vote ended: not enough votes ({votes}/{self._skip_total}). Paused 15 min.",
                 "Announce expired skip vote",
             )
             self.mod_log.addItem(f"Skip vote expired ({votes}/{self._skip_total})")
@@ -9627,6 +9811,15 @@ class MapVotingTab(QWidget):
         self._zone_fired_map = None
         self.coop_objectives = lambda: None     # (done, total) on co-op, wired by the main window
         self._coop_fired_map = None
+        # review-1215: the map being played from the server's memory (13 #3),
+        # whether a players' !vote / !skip runs (13 #16), a next map queued by
+        # hand on this map (13 #8), and how long this vote runs (13 #7).
+        self.loaded_map = lambda: None
+        self.player_vote_running = lambda: False
+        self._hand_queued = None      # (map being played, casefolded; file; who)
+        self._hand_logged = False
+        self._vote_seconds = None
+        self._vote_done_map = None    # 13 #11: the map whose vote has run
 
         self._recently_played_file = str(
             self.runtime.path("wolfrat_recently_played.json")
@@ -9679,6 +9872,12 @@ class MapVotingTab(QWidget):
             self._coop_minutes = pick(data, 'coop_minutes', vote_rules.DEFAULT_MINUTES_IN, int,
                                       lo=1, hi=240, label=label)
             self._coop_ai_pct = pick(data, 'coop_ai_pct', 25, int, lo=1, hi=99, label=label)
+            done = data.get('vote_done_map')
+            self._vote_done_map = done if isinstance(done, str) and done else None
+        if (self._vote_done_map and self._current_map
+                and self._vote_done_map.casefold() == self._current_map.casefold()):
+            # 13 #11: WolfRAT restarted on a map whose vote has already run.
+            self._vote_stage = 'done'
 
         self._build_ui()
 
@@ -9721,10 +9920,17 @@ class MapVotingTab(QWidget):
         self.enable_cb.setChecked(self._voting_enabled)
         config_layout.addWidget(self.enable_cb, 0, 0, 1, 6)
 
-        config_layout.addWidget(QLabel("Match Duration (mins):"), 1, 0)
+        # 13 #21: this box looked like a setting but was overwritten by the
+        # server's game time on every read: now it only shows it.
+        match_label = QLabel("Match length (from the server):")
+        match_label.setToolTip("The map's game time as the server reports it. Set it on the Settings tab or with !gametime.")
+        config_layout.addWidget(match_label, 1, 0)
         self.match_duration_spin = small(QSpinBox())
         self.match_duration_spin.setRange(1, 120)
         self.match_duration_spin.setValue(self._match_duration)
+        self.match_duration_spin.setReadOnly(True)
+        self.match_duration_spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+        self.match_duration_spin.setToolTip(match_label.toolTip())
         config_layout.addWidget(self.match_duration_spin, 1, 1)
 
         config_layout.addWidget(QLabel("Trigger Vote X mins before end:"), 2, 0)
@@ -9789,6 +9995,15 @@ class MapVotingTab(QWidget):
         self.min_players_spin.setValue(self._min_players)
         self.min_players_spin.setToolTip(min_tip)
         config_layout.addWidget(self.min_players_spin, 4, 1)
+
+        # 13 #7: say so when a vote would not fit in the minutes left.
+        self.timing_warn_lbl = QLabel("")
+        self.timing_warn_lbl.setWordWrap(True)
+        self.timing_warn_lbl.setStyleSheet("color: #ff8060;")
+        config_layout.addWidget(self.timing_warn_lbl, 6, 0, 1, 6)
+        self.trigger_spin.valueChanged.connect(self._update_timing_warning)
+        self.duration_spin.valueChanged.connect(self._update_timing_warning)
+        self._update_timing_warning()
 
         self.start_btn = SatisfyingButton("Start Vote Now")
         self.start_btn.clicked.connect(self._start_vote)
@@ -10073,6 +10288,25 @@ class MapVotingTab(QWidget):
             f"{vote_rules.MODE_LABELS.get(mode, mode)}"
         )
 
+    def _update_timing_warning(self, *_args):
+        if self.duration_spin.value() >= self.trigger_spin.value():
+            self.timing_warn_lbl.setText(
+                "Vote Duration is not shorter than the trigger: the map would end "
+                "before the vote does. WolfRAT shortens the vote to fit the time "
+                "left, so make the trigger longer than the vote.")
+        else:
+            self.timing_warn_lbl.setText("")
+
+    def note_hand_queued(self, filename, who):
+        """The owner (Queue Next) or a mod (!setnext) picked the next map
+        by hand on this map: the automatic vote leaves it alone (13 #8)."""
+        current = (self._current_map or '').casefold()
+        self._hand_queued = (current, str(filename), str(who))
+        self._hand_logged = False
+        if self._vote_stage == 'idle':
+            self.log(f"{who} queued {filename} as the next map: no automatic "
+                     "vote on this map.")
+
     def _on_reset_pool_changed(self, val):
         self.reset_pool_val_lbl.setText(f"{val}%")
         self._update_blacklist_label()
@@ -10124,41 +10358,63 @@ class MapVotingTab(QWidget):
                 'coop_ai_enabled': (self.coop_ai_cb.isChecked() if hasattr(self, 'coop_ai_cb')
                                     else self._coop_ai_enabled),
                 'coop_ai_pct': self.coop_ai_spin.value() if hasattr(self, 'coop_ai_spin') else self._coop_ai_pct,
+                # 13 #11: a restart on this map runs no second vote.
+                'vote_done_map': self._vote_done_map,
             }
         except Exception:
             return
         safe_store.save(self._recently_played_file, data, label=self._RP_LABEL, indent=None)
 
+    def _map_being_played(self, missions):
+        """The file name of the map being played, or None when nothing says.
+
+        The server's memory when WolfRAT is on its PC (as Map Weapons uses);
+        else the <CURRENT MISSION> row, its file name taken by the extension
+        so 'AS - Black Rock TAC.npj' stays whole (13 #5: it was cut to 'AS').
+        NEVER the <NEXT MISSION> row (13 #3: with no current row the vote's
+        own winner looked like a new map and a fresh vote started straight
+        after each one)."""
+        import re
+        try:
+            loaded = self.loaded_map()
+        except Exception:
+            loaded = None
+        if isinstance(loaded, str) and loaded.strip():
+            return loaded.strip()
+        for raw in missions or ():
+            raw = str(raw)
+            if '<CURRENT MISSION>' in raw:
+                name = MissionsStore._clean(re.sub(r'<[^>]*>', '', raw))
+                return name or None
+        for entry in getattr(self.server, 'mission_entries', None) or ():
+            if getattr(entry, 'is_current', False):
+                return entry.filename
+        return None
+
+    def _cancel_running_vote(self, why):
+        """A vote still running when its map ends is dropped WITH a line
+        (13 #7: it used to vanish without a word)."""
+        if self._vote_active and self._vote_stage == 'voting':
+            self._send_vote_chat("Map vote cancelled - the map ended.",
+                                 "Cancel map vote at map end")
+            self.log(f"Vote cancelled: {why}.")
+            wire_log(f"[VOTE] cancelled: {why}")
+
     def on_missions_updated(self, missions):
         import time
-        import re
-        current = None
-        # Pass 1: find <CURRENT MISSION> specifically
-        for m in missions:
-            if '<CURRENT MISSION>' in m:
-                current = m.split(' - ')[0].strip()
-                if ':' in current[:5]:
-                    current = current.split(':', 1)[1].strip()
-                # Strip any leftover tags like <CURRENT MISSION> <> etc.
-                current = re.sub(r'<[^>]*>', '', current).strip()
-                break
-        # Pass 2: fall back to <NEXT MISSION> only if no current found
-        if not current:
-            for m in missions:
-                if '<NEXT MISSION>' in m:
-                    current = m.split(' - ')[0].strip()
-                    if ':' in current[:5]:
-                        current = current.split(':', 1)[1].strip()
-                    current = re.sub(r'<[^>]*>', '', current).strip()
-                    break
+        current = self._map_being_played(missions)
 
-        if current and current != self._current_map:
+        if current and current.casefold() != (self._current_map or '').casefold():
             display = self.missions_tab._find_display_name(current)
             self.log(f"New map detected: {display}. Resetting stopwatch.")
+            self._cancel_running_vote("the map changed")
             self._current_map = current
             self._match_start_time = time.time()
             self._vote_active = False
             self._vote_stage = 'idle'
+            self._vote_done_map = None
+            self._hand_queued = None
+            self._hand_logged = False
             self._kill_watch.reset()
             self._caps_watch.reset()
             self._ai_watch.reset()
@@ -10202,12 +10458,31 @@ class MapVotingTab(QWidget):
             # (Dale 2026-10-15: a vote held from 0/0 started 1 min into Kutu.)
             self._join_grace.reset()
             return
+        prev_total = self._server_game_time_total
+        prev_left = self._server_game_time_remaining
+        prev_at = self._server_time_updated
         self._server_game_time_total = total_mins
         self._server_game_time_remaining = remaining_mins
         self._server_time_updated = time.time()
         # Auto-sync match duration spinbox with server value
         if total_mins > 0:
             self.match_duration_spin.setValue(total_mins)
+        if (prev_at and total_mins == prev_total and remaining_mins >= prev_left + 2
+                and remaining_mins >= total_mins - 1 and self._vote_stage != 'idle'):
+            # 13 #6: the clock went back to full on the same map (the same
+            # map played again, or the second half of an x2 map): a new round,
+            # so a new vote may run, as on a new map.
+            self._cancel_running_vote("the round started again")
+            self.log("The round started again on the same map: a new vote can run.")
+            self._vote_active = False
+            self._vote_stage = 'idle'
+            self._vote_done_map = None
+            self._hand_queued = None
+            self._match_start_time = time.time()
+            self._kill_watch.reset()
+            self._caps_watch.reset()
+            self._join_grace.reset()
+            self._save_recently_played()
 
     def _tick(self):
         import time
@@ -10215,7 +10490,7 @@ class MapVotingTab(QWidget):
         # Voting stage — uses local timer for vote duration (short, self-contained)
         if self._vote_stage == 'voting':
             vote_elapsed = time.time() - self._vote_start_time
-            vote_dur_secs = self.duration_spin.value() * 60
+            vote_dur_secs = self._vote_seconds or self.duration_spin.value() * 60
             rem = vote_dur_secs - vote_elapsed
             if rem > 0:
                 self.status_lbl.setText(f"Status: VOTE ACTIVE! ({int(rem//60):02d}:{int(rem%60):02d} remaining)")
@@ -10405,22 +10680,101 @@ class MapVotingTab(QWidget):
 
         self.status_lbl.setText(decision.status)
         if enabled and start is not None:
+            hand = self._hand_queued
+            if hand is not None and hand[0] == (self._current_map or '').casefold():
+                # 13 #8: the owner or a mod already picked the next map.
+                self.status_lbl.setText(
+                    f"Status: {hand[2]} queued {hand[1]} as the next map - "
+                    "no automatic vote on this map.")
+                if not self._hand_logged:
+                    self._hand_logged = True
+                    self.log(f"No automatic vote: {hand[2]} queued {hand[1]} as next.")
+                return False
+            if self.player_vote_running():
+                # 13 #16: one vote at a time; this one waits for the players'.
+                self.status_lbl.setText(
+                    "Status: a players' !vote / !skip is running - the map vote waits.")
+                return False
             self.log(f"Auto-vote: {start.reason}")
             wire_log(f"[VOTE] auto-start: {start.reason}")
-            self._start_vote()
-            return True
+            return self._start_vote() is not False   # False = could not start
         return False
 
+    def _vote_pool(self):
+        """[(MissionEntry, filename)] the vote may offer: one option per file
+        name (13 #9: a map listed twice was offered twice and could not win),
+        never the map being played (13 #6), never a training map or a file
+        name over 31 characters (13 #17: it would crash the server)."""
+        rotation = self.missions_tab._rotation_maps
+        current = (self._current_map or '').casefold()
+        seen, pool = set(), []
+        for idx, filename in enumerate(rotation):
+            mission = self.missions_tab._mission_entry_at(idx)
+            if mission is None:
+                continue
+            key = filename.casefold()
+            if key in seen or (current and key == current):
+                continue
+            low = filename.lower()
+            if low.startswith("00tr") or "training" in low or map_names.too_long(filename):
+                continue
+            seen.add(key)
+            pool.append((mission, filename))
+        return pool
+
+    def _vote_time(self):
+        """(seconds this vote may run, None) or (None, why it can't run).
+        13 #7: a vote longer than the minutes left was dropped at the map
+        change; it is now cut to fit. Unknown time (co-op) = the full time."""
+        wanted = self.duration_spin.value() * 60
+        try:
+            minutes = self.missions_tab.minutes_left()
+        except Exception:
+            minutes = None
+        if minutes is None:
+            return wanted, None
+        seconds = int(minutes) * 60
+        if seconds < 60:
+            return None, "Too little time left on this map for a vote."
+        return max(30, min(wanted, seconds - 15)), None
+
+    @staticmethod
+    def _time_words(seconds):
+        seconds = int(seconds or 0)
+        if seconds % 60 == 0:
+            minutes = seconds // 60
+            return f"{minutes} min{'s' if minutes != 1 else ''}"
+        return f"{seconds} seconds"
+
+    def why_no_vote(self):
+        """Why a vote can't start now (one chat-length line), or None.
+        A mod's !startvote is announced only when this is None (13 #20)."""
+        if self._vote_active:
+            return "Vote is already running."
+        try:
+            if self.player_vote_running():
+                return "A players' vote is running - try after it."
+        except Exception:
+            pass
+        if not self.missions_tab._rotation_maps:
+            return "No maps in the rotation to vote on."
+        if not self._vote_pool():
+            return "No other maps in the rotation to vote on."
+        _seconds, why = self._vote_time()
+        return why
+
     def _start_vote(self):
+        """Start the end-of-match vote. True when it started."""
         import time
         import random
         if self._vote_active:
-            return
+            return False
+        why = self.why_no_vote()
+        if why:
+            self.log(f"No vote started: {why}")
+            return False
 
         rotation = self.missions_tab._rotation_maps
-        if not rotation:
-            self.log("Cannot start vote: No maps in rotation.")
-            return
 
         # --- FIX: Only blacklist current map if players are present ---
         has_players = len(self.server.players) > 0
@@ -10435,47 +10789,30 @@ class MapVotingTab(QWidget):
 
         # Pick random maps, excluding recent if possible
         num_choices = self.choices_spin.value()
-        pool = []
-        for idx, filename in enumerate(rotation):
-            mission = self.missions_tab._mission_entry_at(idx)
-            if mission is None:
-                continue
-            if filename not in self._recently_played:
-                if not (filename.lower().startswith("00tr") or "training" in filename.lower()):
-                    pool.append((mission, filename))
+        every = self._vote_pool()
+        recent = {str(n).casefold() for n in self._recently_played}
+        pool = [item for item in every if item[1].casefold() not in recent]
 
-        # If pool is too small, just use full rotation
+        # If pool is too small, just use full rotation (the map being played
+        # stays out: 13 #6)
         if len(pool) < num_choices:
             if self._recently_played:
                 self.log(f"Fewer than {num_choices} non-blacklisted maps available. Clearing blacklist.")
                 self._recently_played.clear()
                 self._save_recently_played()
                 schedule_once(self, 500, self._update_blacklist_label)
-                pool = [
-                    (self.missions_tab._mission_entry_at(idx), fname)
-                    for idx, fname in enumerate(rotation)
-                    if self.missions_tab._mission_entry_at(idx) is not None
-                    and not (
-                        fname.lower().startswith("00tr")
-                        or "training" in fname.lower()
-                    )
-                ]
-            else:
-                pool = [
-                    (self.missions_tab._mission_entry_at(idx), fname)
-                    for idx, fname in enumerate(rotation)
-                    if self.missions_tab._mission_entry_at(idx) is not None
-                    and not (
-                        fname.lower().startswith("00tr")
-                        or "training" in fname.lower()
-                    )
-                ]
+            pool = list(every)
 
         random.shuffle(pool)
         self._map_choices = pool[:num_choices]
 
         if not self._map_choices:
-            return
+            self.log("No vote started: no maps to offer.")
+            return False
+        # 13 #14: every line counts the maps really offered, not the box.
+        count = len(self._map_choices)
+        seconds, _why = self._vote_time()
+        self._vote_seconds = seconds
 
         self._vote_active = True
         self._vote_stage = 'voting'
@@ -10483,8 +10820,10 @@ class MapVotingTab(QWidget):
         self._votes = {}
         self._last_progress_update = 0
 
-        self.log("Map voting started.")
-        options_text = ", ".join([f"!{i+1}" for i in range(num_choices)])
+        self.log("Map voting started."
+                 + (f" It runs {self._time_words(seconds)} to end before the map does."
+                    if seconds and seconds < self.duration_spin.value() * 60 else ""))
+        options_text = ", ".join([f"!{i+1}" for i in range(count)])
         self._send_vote_chat(
             f"Map Voting Started! Type {options_text} to vote.",
             "Announce map voting",
@@ -10506,28 +10845,35 @@ class MapVotingTab(QWidget):
             )
 
         # Dynamically queue chat messages for however many choices we have
-        for i in range(num_choices):
+        vote_id = self._vote_start_time
+
+        def still_this_vote():
+            # 13 #7: option lines queued before a cancel must not go out after it.
+            return self._vote_active and self._vote_start_time == vote_id
+
+        for i in range(count):
             schedule_once(
                 self,
                 (i + 1) * 1000,
-                lambda idx=i: send_opt(idx),
+                lambda idx=i: still_this_vote() and send_opt(idx),
             )
 
-        dur_mins = self.duration_spin.value()
+        time_words = self._time_words(seconds)
         schedule_once(
             self,
-            (num_choices + 1) * 1000,
-            lambda: self._send_vote_chat(
-                f"Type {options_text}. You have {dur_mins} mins!",
+            (count + 1) * 1000,
+            lambda: still_this_vote() and self._send_vote_chat(
+                f"Type {options_text}. You have {time_words}!",
                 "Send map vote instructions",
             ),
         )
+        return True
 
     def _send_progress_update(self):
         """Send a mid-vote progress update to chat."""
         try:
             counts, _, total = self._tally_votes()
-            num_choices = self.choices_spin.value()
+            num_choices = len(self._map_choices) or self.choices_spin.value()
             if total == 0:
                 options = ", ".join([f"!{i+1}" for i in range(num_choices)])
                 self._send_vote_chat(
@@ -10546,8 +10892,10 @@ class MapVotingTab(QWidget):
             pass
 
     def _tally_votes(self):
-        """Tally current votes. Returns (counts_dict, winner_opt, total_votes)."""
-        num_choices = self.choices_spin.value()
+        """Tally current votes. Returns (counts_dict, winner_opt, total_votes).
+        Over the options this vote started with (13 #15: changing the box
+        mid-vote threw votes away)."""
+        num_choices = len(self._map_choices) or self.choices_spin.value()
         counts = {i:0 for i in range(1, num_choices + 1)}
         for v in self._votes.values():
             if v in counts:
@@ -10580,17 +10928,36 @@ class MapVotingTab(QWidget):
                 tally_parts.append(f"{k}={counts[k]}")
             self.log(f"Vote ended. Tally: {', '.join(tally_parts)}")
 
-            if total == 0:
-                # No votes cast at all, just silently pick the first option
-                winner_opt = 1
-                is_draw = False
-                max_v = 0
-            else:
-                import random
-                max_v = max(counts.values())
-                tied_opts = [opt for opt, c in counts.items() if c == max_v]
-                winner_opt = random.choice(tied_opts)
-                is_draw = len(tied_opts) > 1
+            # 13 #9 / candidate not on the server: only options still in the
+            # server's rotation can win (one removed during the vote is skipped).
+            in_rotation = {m.filename.casefold()
+                           for m in (getattr(self.server, 'mission_entries', None) or ())}
+            gone = [opt for opt in counts
+                    if opt - 1 < len(self._map_choices)
+                    and in_rotation
+                    and self._map_choices[opt - 1][1].casefold() not in in_rotation]
+            live = {opt: c for opt, c in counts.items() if opt not in gone}
+            if gone:
+                self.log("No longer in the rotation, so it can't win: " + ", ".join(
+                    self._map_choices[opt - 1][1] for opt in gone))
+
+            if total == 0 or not any(live.values()):
+                # 13 #8: no votes (or only for maps gone from the rotation):
+                # the rotation carries on as it is, and players are told.
+                self._vote_stage = 'done'
+                self._vote_done_map = self._current_map
+                self.status_lbl.setText("Status: No votes - the rotation continues.")
+                why = "0 votes cast" if total == 0 else "the voted maps left the rotation"
+                self.log(f"{why}: the next map stays as the rotation has it.")
+                self._send_vote_chat("No votes - the rotation continues.",
+                                     "Announce map vote with no votes")
+                self._save_recently_played()
+                return
+            import random
+            max_v = max(live.values())
+            tied_opts = [opt for opt, c in live.items() if c == max_v]
+            winner_opt = random.choice(tied_opts)   # a tie: the server's coin flip
+            is_draw = len(tied_opts) > 1
 
             winner_idx = winner_opt - 1
             if winner_idx >= len(self._map_choices):
@@ -10598,6 +10965,14 @@ class MapVotingTab(QWidget):
 
             mission, fname = self._map_choices[winner_idx]
             display = self.missions_tab._find_display_name(fname)
+            # 13 #9: send the exact row that was offered when it is still
+            # there; otherwise the file name (refused if it is listed twice).
+            target = fname
+            for entry in getattr(self.server, 'mission_entries', None) or ():
+                if (entry.queue_index == mission.queue_index
+                        and entry.filename.casefold() == fname.casefold()):
+                    target = entry
+                    break
 
             mtab = getattr(self, 'missions_tab', None)
             if not mtab and hasattr(self.parent(), 'missions_tab'):
@@ -10610,7 +10985,7 @@ class MapVotingTab(QWidget):
                 submit_admin(
                     self,
                     lambda: self.server.set_next_mission(
-                        fname, add_if_missing=False
+                        target, add_if_missing=False
                     ),
                     lambda _result: self._vote_winner_queued(
                         fname, display, total, is_draw, max_v, mtab
@@ -10618,7 +10993,7 @@ class MapVotingTab(QWidget):
                     f"Queue voted mission {display}",
                     lambda _message: (
                         wire_log(f"[VOTE] FAILED: {_message}"),
-                        self._vote_winner_failed(display)
+                        self._vote_winner_failed(display, _message)
                     ),
                 )
             else:
@@ -10638,18 +11013,19 @@ class MapVotingTab(QWidget):
     ):
         wire_log(f"[VOTE] SUCCESS: {display} queued")
         self._vote_stage = 'done'
+        self._vote_done_map = self._current_map
         self.status_lbl.setText("Status: Vote Complete")
         self.log(f"Winner queued: {display}")
 
         if total > 0:
+            # 13 #19: the map name is trimmed so the line stays one line.
+            fit = ModsTab._fit_line
             if is_draw:
-                message = f"Draw! Server coin flip selected: {display}"
+                message = fit("Draw! Server coin flip selected: ", display, "")
             else:
                 suffix = "s" if max_v != 1 else ""
-                message = (
-                    f"Vote Complete! {display} wins with "
-                    f"{max_v} vote{suffix}!"
-                )
+                message = fit("Vote Complete! ", display,
+                              f" wins with {max_v} vote{suffix}!")
             self._send_vote_chat(message, "Announce map vote winner")
 
         if missions_tab._rotation_maps:
@@ -10673,13 +11049,47 @@ class MapVotingTab(QWidget):
         self._save_recently_played()
         schedule_once(self, 500, self._update_blacklist_label)
 
-    def _vote_winner_failed(self, display):
+    def _vote_winner_failed(self, display, message=""):
         self._vote_stage = 'done'
+        self._vote_done_map = self._current_map
+        self._save_recently_played()
+        text = str(message or "")
+        if "not verified" in text:
+            # 13 #10: the server said OK but the read-back after it failed (a
+            # map change, the link dropping): the map is probably set.
+            self.status_lbl.setText("Status: Vote winner sent; the server's list could not be read back")
+            self.log(f"{display}: the server took it, but WolfRAT could not read the list back to check.")
+            self._send_vote_chat(
+                ModsTab._fit_line("Vote over: ", display, " should be next."),
+                f"Announce unconfirmed {display}",
+            )
+            return
         self.status_lbl.setText("Status: Vote failed; map unchanged")
+        if text:
+            self.log(f"The server did not take {display}: {text}")
         self._send_vote_chat(
             "Vote ended with an error. Map unchanged.",
             f"Announce failure to queue {display}",
         )
+
+    def _another_vote_seen(self):
+        """13 #13: another WolfRAT (or admin tool) announced a map vote on
+        this server.  Two votes with different maps under the same numbers
+        confuse everyone: this copy runs none on this map, and an AUTOMATIC
+        vote of its own still running stops quietly."""
+        if self._vote_active and self._vote_stage == 'voting':
+            if getattr(self, "_vote_by_hand", False):
+                return   # the owner started this one here: it runs on
+            self._vote_active = False
+            self._votes = {}
+            self._map_choices = []
+        elif self._vote_stage != 'idle':
+            return
+        self._vote_stage = 'done'
+        self.status_lbl.setText("Status: another WolfRAT runs this server's map vote.")
+        self.log("Another WolfRAT (or admin tool) started a map vote on this "
+                 "server: this copy runs none on this map.")
+        wire_log("[VOTE] another copy's vote seen: standing down for this map")
 
     def on_vote(self, sender, opt):
         """Record one player's vote (!1 .. !5).
@@ -10716,9 +11126,14 @@ class MapVotingTab(QWidget):
         against the players on the server (so 'a: !1', a colon in a name or
         the wrapped tail of a long line is nobody's vote).  A vote is a line
         that is exactly the player's name, ':' and !1 .. !5."""
-        if not self._vote_active:
-            return
         if not isinstance(chat_messages, list):
+            return
+        for chat_msg in chat_messages:
+            if (isinstance(chat_msg, dict) and not chat_msg.get('own')
+                    and not chat_msg.get('speaker')
+                    and str(chat_msg.get('text', '')).lstrip().startswith("Map Voting Started!")):
+                self._another_vote_seen()
+        if not self._vote_active:
             return
         for chat_msg in chat_messages:
             speaker, said = chat_speaker.speaker_and_said(
@@ -12725,6 +13140,14 @@ class MainWindow(QMainWindow):
 
         # Connect MapVoting signals
         self.signals.missions_signal.connect(self.map_voting_tab.on_missions_updated)
+        # review-1215: players' votes end at a map change (08 3.10); one vote at a
+        # time between them and the end-of-match vote (13 #16); the map being
+        # played from the server's memory when it is on this PC (13 #3).
+        self.signals.missions_signal.connect(self.mods_tab.on_missions_updated)
+        self.map_voting_tab.player_vote_running = self.mods_tab.player_vote_running
+        self.map_voting_tab.loaded_map = lambda: (
+            self.weather_tab.loaded_map()
+            if getattr(self, 'weather_tab', None) is not None else None)
         self.signals.missions_signal.connect(self.spree_tab.on_missions_updated)
         self.signals.settings_signal.connect(self.spree_tab.on_settings_updated)
         self.signals.chat_signal.connect(self.map_voting_tab.on_chat)

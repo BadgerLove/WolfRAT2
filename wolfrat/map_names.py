@@ -18,6 +18,7 @@ server now asks this module:
 
 from __future__ import annotations
 
+import re
 from typing import Iterable
 
 MAX_FILE_NAME = 31
@@ -72,4 +73,29 @@ def why_list(names: Iterable) -> str:
 CHAT_REFUSAL = "Map file name too long: it would crash the server."   # 50 chars
 
 
-__all__ = ["MAX_FILE_NAME", "too_long", "long_names", "why", "why_list", "CHAT_REFUSAL"]
+_COOP_FILE = re.compile(r"^CP\d", re.IGNORECASE)          # stock co-op: CP01..CP19.BMS
+_TRAINING_FILE = re.compile(r"^\d\dTR", re.IGNORECASE)   # stock training: 00TRA..09TR.BMS
+_COOP_WORD = re.compile(r"co-?op", re.IGNORECASE)
+
+
+def looks_coop_or_training(filename, title: str = "") -> bool:
+    """A GUESS from the names (unverified): the admin port never says a
+    map's game mode before it loads, and the server's memory only has the
+    mode of the map being played (coop_guard).  The stock co-op files are
+    CP01-CP19 ('Operation: ...'), the training files 00TRA-09TR ('Training:
+    ...'); custom co-op maps usually say 'co-op' / 'coop' in the file or
+    title (live server's map list, 2026-12-15).  Used to keep players' !vote
+    off co-op and training maps."""
+    name = _name(filename)
+    title = str(title or "").strip()
+    if _COOP_FILE.match(name) or _TRAINING_FILE.match(name):
+        return True
+    if "training" in name.casefold():
+        return True
+    if title.casefold().startswith(("operation:", "training:")):
+        return True
+    return bool(_COOP_WORD.search(name) or _COOP_WORD.search(title))
+
+
+__all__ = ["MAX_FILE_NAME", "too_long", "long_names", "why", "why_list", "CHAT_REFUSAL",
+           "looks_coop_or_training"]
