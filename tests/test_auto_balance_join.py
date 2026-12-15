@@ -338,12 +338,12 @@ def test_the_collector_tells_a_player_still_loading_from_one_who_is_playing(tmp_
     assert collector.joining("Early") is None                    # on when WolfRAT started looking: did not just join
     server.join(2, "Newman", team=2, state=LOADING, joined=2000)
     look()
-    assert collector.joining("newman") == (0.0, False, "2:2000", LOADING)
+    assert collector.joining("newman") == (0.0, False, "2:2000", LOADING, True)
     look(3.0)
-    assert collector.joining("Newman") == (3.0, False, "2:2000", LOADING)
+    assert collector.joining("Newman") == (3.0, False, "2:2000", LOADING, True)
     server.u32(server.slot(2) + mc.STATE, mmr_core.IN_MATCH)     # in the game now
     look()
-    assert collector.joining("Newman") == (4.0, True, "2:2000", mmr_core.IN_MATCH)
+    assert collector.joining("Newman") == (4.0, True, "2:2000", mmr_core.IN_MATCH, True)
     for _ in range(int(mc.JOIN_KEEP) + 1):
         look()
     assert collector.joining("Newman") is None                   # no longer somebody who has just joined
@@ -363,7 +363,7 @@ def test_a_slot_that_drops_out_of_one_look_is_not_a_join(tmp_path):
     look()
     server.join(1, "Early", team=2, state=LOADING, joined=7777)  # left and came back: a new tick on the slot
     look()
-    assert collector.joining("Early") == (0.0, False, "1:7777", LOADING)
+    assert collector.joining("Early") == (0.0, False, "1:7777", LOADING, True)
     collector._close()
 
 
@@ -383,5 +383,5 @@ def test_after_a_gap_in_the_looks_who_is_on_did_not_just_join(tmp_path):
     assert collector.joining("Newman") is None
     server.join(3, "Later", team=1, state=LOADING, joined=3000)
     look()
-    assert collector.joining("Later") == (0.0, False, "3:3000", LOADING)
+    assert collector.joining("Later") == (0.0, False, "3:3000", LOADING, True)
     collector._close()
