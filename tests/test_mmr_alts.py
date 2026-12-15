@@ -46,15 +46,15 @@ def test_two_names_seen_playing_at_the_same_time_are_never_linked_by_themselves(
 
 
 def test_a_third_name_does_not_bring_two_people_together():
-    """Two brothers on one network, and an alt that has shared it with both: the alt goes with
-    one of them, the brothers stay two people."""
+    """Two brothers on one network, and an alt that has shared it with both: the brothers stay
+    two people, and the alt, which could be either's, is linked to neither and listed for the
+    owner (review-1215 04-players fault 24; it used to go to whoever came first in the alphabet)."""
     links = build(W, auto=[("a-99", "andr3w-99"), ("a-99", "solo"), ("andr3w-99", "solo")],
                   together=[("a-99", "andr3w-99")])
 
-    assert len(links.groups) == 1
-    names = links.groups[0][1]
-    assert {n for n, _w in names} in ({"a-99", "solo"}, {"andr3w-99", "solo"})
-    assert links.of("a-99") != links.of("andr3w-99")
+    assert links.groups == ()
+    assert links.of("a-99") != links.of("andr3w-99") and links.of("solo") == "solo"
+    assert links.unsure == (("solo", ("a-99", "andr3w-99")),)
 
 
 def test_the_owner_separates_two_people_who_share_a_network():
@@ -150,7 +150,9 @@ def seen(db, name, ip, joined, left):
 
 
 def duels(db, killer, victim, n):
-    db.executemany("INSERT INTO kills (t, how, killer_lower, victim_lower) VALUES (1.0, 'kill', ?, ?)",
+    # Kills only count for the MMR inside a round of a game type that counts (game_modes): one TDM round.
+    db.execute("INSERT OR IGNORE INTO rounds (id, started, mission, game_type) VALUES (1, 0.0, 'TDM-Test.bms', 65536)")
+    db.executemany("INSERT INTO kills (round_id, t, how, killer_lower, victim_lower) VALUES (1, 1.0, 'kill', ?, ?)",
                    [(killer.lower(), victim.lower())] * n)
 
 

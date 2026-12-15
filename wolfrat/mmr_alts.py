@@ -72,26 +72,44 @@ def ip_pairs(db) -> set:
     return {pair(a, b) for a, b in rows}
 
 
-def seen_together(db, pairs: Iterable, now: float) -> set:
+class OnTogether:
+    """``on(a, b)``: True when names ``a`` and ``b`` were on the server at the same time for
+    TOGETHER_SECONDS or more, all visits added up.  Each name's visits are read once and every
+    answer is kept, so ``build`` can ask about any two names (04-players fault 3: the check is
+    made for every name of one group against every name of the other, not only for the two
+    names that share a network)."""
+
+    def __init__(self, db, now: float) -> None:
+        self._db, self._now = db, now
+        self._visits: dict = {}
+        self._answers: dict = {}
+
+    def _of(self, name):
+        if name not in self._visits:
+            self._visits[name] = self._db.execute(
+                'SELECT joined, COALESCE("left", ?) FROM sessions WHERE name_lower = ?', (self._now, name)).fetchall()
+        return self._visits[name]
+
+    def __call__(self, a, b) -> bool:
+        p = pair(a, b)
+        if p not in self._answers:
+            total = 0.0
+            for start_a, end_a in self._of(p[0]):
+                for start_b, end_b in self._of(p[1]):
+                    total += max(0.0, min(end_a, end_b) - max(start_a, start_b))
+                    if total >= TOGETHER_SECONDS:
+                        break
+                if total >= TOGETHER_SECONDS:
+                    break
+            self._answers[p] = total >= TOGETHER_SECONDS
+        return self._answers[p]
+
+
+def seen_together(db, pairs: Iterable, now: float, on: Optional[OnTogether] = None) -> set:
     """Those of ``pairs`` whose two names were on the server at the same time for
     TOGETHER_SECONDS or more, all visits added up."""
-    visits: dict = {}
-
-    def of(name):
-        if name not in visits:
-            visits[name] = db.execute(
-                'SELECT joined, COALESCE("left", ?) FROM sessions WHERE name_lower = ?', (now, name)).fetchall()
-        return visits[name]
-
-    out = set()
-    for a, b in pairs:
-        total = 0.0
-        for start_a, end_a in of(a):
-            for start_b, end_b in of(b):
-                total += max(0.0, min(end_a, end_b) - max(start_a, start_b))
-        if total >= TOGETHER_SECONDS:
-            out.add(pair(a, b))
-    return out
+    on = on if on is not None else OnTogether(db, now)
+    return {pair(a, b) for a, b in pairs if on(a, b)}
 
 
 # ---- the owner's word ------------------------------------------------------------------------
@@ -231,6 +249,10 @@ class Links:
     groups: tuple = ()                                # ((main, ((name, why), ...)), ...) main first, biggest group first
     apart: tuple = ()                                 # pairs the owner keeps apart
     together_seen: tuple = ()                         # same network, but seen playing at the same time
+    # Names that could belong to either of two (or more) players who are not one person (a house
+    # of two, a guest on two people's networks): linked to neither, listed for the owner to say
+    # (04-players faults 3, 24).  ((name, (main name, main name, ...)), ...)
+    unsure: tuple = ()
 
     def of(self, name) -> str:
         name = key(name)
@@ -245,43 +267,50 @@ class Links:
         return (key(name),)
 
 
+UNSURE_ROUNDS = 8                 # how many times the grouping is worked again as names are set aside
+
+
 def build(weight: Mapping, auto: Iterable = (), together: Iterable = (), apart: Iterable = (),
-          manual: Iterable = ()) -> Links:
+          manual: Iterable = (), on_together=None) -> Links:
     """Group the names.  ``weight`` (name -> duels) picks each group's main name: the one that
     has played the most.  ``auto`` = same-network pairs, ``together`` = pairs seen on at the same
-    time, ``apart`` / ``manual`` = the owner's word."""
+    time, ``apart`` / ``manual`` = the owner's word.  ``on_together(a, b)`` (OnTogether), when
+    given, answers for ANY two names, so an automatic link never puts two people who have been
+    on together into one player through a third name (04-players fault 3).
+
+    A name that could go with either of two groups that must stay apart (a new name from a
+    house of two, a guest who shared a network with two people) is linked to neither and
+    listed in ``Links.unsure`` for the owner (04-players fault 24), never given to whoever comes
+    first in the alphabet."""
     apart = {pair(*p) for p in apart}
     manual = {pair(*p) for p in manual} - apart
-    blocked_auto = apart | ({pair(*p) for p in together} - manual)
-    parent: dict = {}
-    why: dict = {}
+    together = {pair(*p) for p in together}
+    auto = {pair(*p) for p in auto}
+    in_manual = {name for p in manual for name in p}
+
+    def two_people(x, y) -> bool:
+        """May ``x`` and ``y`` never be linked automatically?"""
+        p = pair(x, y)
+        if p in apart:
+            return True
+        if p in manual:
+            return False
+        if p in together:
+            return True
+        return bool(on_together is not None and on_together(x, y))
+
+    unsure: dict = {}
+    for _round in range(UNSURE_ROUNDS):
+        parent, why = _group(manual, auto, apart, two_people, set(unsure))
+        found = _tossups(parent, auto, two_people, set(unsure) | in_manual)
+        if not found:
+            break
+        unsure.update(found)
 
     def find(name):
-        parent.setdefault(name, name)
         while parent[name] != name:
-            parent[name] = parent[parent[name]]
             name = parent[name]
         return name
-
-    def members(root) -> list:
-        return [n for n in list(parent) if find(n) == root]
-
-    def join(a, b, blocked, reason) -> None:
-        ra, rb = find(a), find(b)
-        if ra == rb:
-            return
-        side_a, side_b = set(members(ra)), set(members(rb))
-        if any((x in side_a and y in side_b) or (x in side_b and y in side_a) for x, y in blocked):
-            return                               # would put two people together who must stay apart
-        parent[rb] = ra
-        for name in (a, b):
-            why.setdefault(name, reason)
-
-    for a, b in sorted(manual):
-        join(a, b, apart, MANUAL)
-    for a, b in sorted({pair(*p) for p in auto}):
-        if pair(a, b) not in blocked_auto:
-            join(a, b, blocked_auto, AUTO)
 
     by_root: dict = {}
     for name in parent:
@@ -296,16 +325,91 @@ def build(weight: Mapping, auto: Iterable = (), together: Iterable = (), apart: 
             main[name] = head
         groups.append((head, tuple((n, why.get(n, AUTO)) for n in names)))
     groups.sort(key=lambda g: (-len(g[1]), -float(weight.get(g[0], 0)), g[0]))
-    kept = {pair(*p) for p in together} - manual - apart
-    return Links(main, tuple(groups), tuple(sorted(apart)), tuple(sorted(kept)))
+    kept = together - manual - apart
+    listed = []
+    for name in sorted(unsure):
+        heads = sorted({main.get(other, other) for other in _neighbours(auto, name)
+                        if other not in unsure and not two_people(name, other)})
+        listed.append((name, tuple(heads)))
+    return Links(main, tuple(groups), tuple(sorted(apart)), tuple(sorted(kept)), tuple(listed))
+
+
+def _neighbours(auto: set, name: str) -> list:
+    return [b if a == name else a for a, b in auto if name in (a, b)]
+
+
+def _group(manual: set, auto: set, apart: set, two_people, left_out: set) -> tuple:
+    """(parent, why): the owner's links first, then the automatic ones that put no two people
+    together (every name of one side checked against every name of the other).  Names in
+    ``left_out`` get no automatic link."""
+    parent: dict = {}
+    why: dict = {}
+    sides: dict = {}                     # root -> its names
+
+    def find(name):
+        if name not in parent:
+            parent[name] = name
+            sides[name] = {name}
+        while parent[name] != name:
+            parent[name] = parent[parent[name]]
+            name = parent[name]
+        return name
+
+    def join(a, b, blocked, reason) -> None:
+        ra, rb = find(a), find(b)
+        if ra == rb:
+            return
+        side_a, side_b = sides[ra], sides[rb]
+        if any(blocked(x, y) for x in side_a for y in side_b):
+            return                               # would put two people together who must stay apart
+        parent[rb] = ra
+        sides[ra] = side_a | side_b
+        del sides[rb]
+        for name in (a, b):
+            why.setdefault(name, reason)
+
+    for a, b in sorted(manual):
+        join(a, b, lambda x, y: pair(x, y) in apart, MANUAL)
+    for a, b in sorted(auto):
+        if a in left_out or b in left_out or two_people(a, b):
+            continue
+        join(a, b, two_people, AUTO)
+    for name in list(parent):
+        find(name)
+    return parent, why
+
+
+def _tossups(parent: dict, auto: set, two_people, skip: set) -> dict:
+    """{name: None} for each name with automatic links into two or more groups that could each
+    take it alone but cannot be put together: which one it belongs to is a toss-up."""
+    def find(name):
+        while parent.get(name, name) != name:
+            name = parent[name]
+        return name
+
+    members: dict = {}
+    for name in parent:
+        members.setdefault(find(name), set()).add(name)
+    out = {}
+    for name in sorted({n for p in auto for n in p} - skip):
+        roots = {find(other) for other in _neighbours(auto, name)
+                 if other not in skip and not two_people(name, other)}
+        if len(roots) < 2:
+            continue
+        could = [root for root in roots
+                 if not any(two_people(name, other) for other in members.get(root, {root}) if other != name)]
+        if len(could) >= 2:
+            out[name] = None
+    return out
 
 
 def from_db(db, book: AltBook, weight: Mapping, now: float) -> Links:
     """The grouping for the match records as they stand, with the owner's word applied."""
     auto = ip_pairs(db)
     apart, manual = book.snapshot()
-    return build(weight, auto, seen_together(db, auto, now), apart, manual)
+    on = OnTogether(db, now)
+    return build(weight, auto, seen_together(db, auto, now, on), apart, manual, on_together=on)
 
 
-__all__ = ["AltBook", "Links", "build", "from_db", "ip_pairs", "seen_together", "pair", "plain", "key",
+__all__ = ["AltBook", "Links", "OnTogether", "build", "from_db", "ip_pairs", "seen_together", "pair", "plain", "key",
            "SETTINGS_FILE", "TOGETHER_SECONDS", "AUTO", "MANUAL", "H_AUTO", "H_LINK", "H_APART", "H_BACK"]

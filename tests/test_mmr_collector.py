@@ -422,7 +422,10 @@ def test_the_ratings_are_there_at_once_and_worked_out_again_after_each_round(tmp
     collector, _lines = collector_for(tmp_path, server)
     first = collector.ratings
     assert first is not None and first.known() == 0
-    assert collector.rating_text("Alpha") == "NEW"
+    # not one duel in the records = no ratings to speak of: no "NEW" for everybody, no 950 for
+    # the balance (04-players fault 19)
+    assert collector.rating_text("Alpha") is None and collector.balance_rating("Alpha") is None
+    assert collector.usable_ratings() is None
 
     collector.step(1000.0, {'next_full': 0.0, 'game': 0})
     seen_joining = collector.ratings
@@ -442,8 +445,9 @@ def test_the_ratings_are_there_at_once_and_worked_out_again_after_each_round(tmp
 
 def test_history_already_in_the_folder_is_rated_when_wolfrat_starts(tmp_path):
     db = mmr_core.open_db(str(tmp_path / mc.DATABASE_FILE))
+    db.execute("INSERT INTO rounds (id, started, mission, game_type) VALUES (1, 0.0, 'TDM-Test.bms', 65536)")
     for killer, victim, n in (("vet", "other", 90), ("other", "vet", 30)):
-        db.executemany("INSERT INTO kills (t, how, killer_lower, victim_lower) VALUES (1.0, 'kill', ?, ?)",
+        db.executemany("INSERT INTO kills (round_id, t, how, killer_lower, victim_lower) VALUES (1, 1.0, 'kill', ?, ?)",
                        [(killer, victim)] * n)
     db.commit()
     db.close()
