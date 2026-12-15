@@ -132,46 +132,31 @@ class DesktopAsyncContractTests(unittest.TestCase):
             "the Qt button handler must never wait on a session Future",
         )
 
-    def test_raw_chat_callback_crosses_an_explicit_queued_qt_signal(self):
-        voting = _class("MapVotingTab")
+    def test_map_votes_come_from_the_shared_chat_signal_not_a_raw_reread(self):
+        """Review 2026-12-15 pattern 7: the Map Voting tab no longer registers
+        the raw-chat callback (which handed it the whole 40-line window on
+        every pass).  It reads votes from the main window's chat signal: new
+        lines only, each with its checked speaker, delivered on the GUI thread
+        (the signal is emitted on the admin worker and connected without a
+        direct-connection override, so Qt queues it)."""
         initializer = _method("MapVotingTab", "__init__")
+        self.assertEqual([], _calls(initializer, "set_raw_chat_callback"))
 
-        signal_assignment = next(
-            (
-                node
-                for node in voting.body
-                if isinstance(node, ast.Assign)
-                and any(
-                    isinstance(target, ast.Name)
-                    and target.id == "raw_chat_signal"
-                    for target in node.targets
-                )
-            ),
-            None,
-        )
-        self.assertIsNotNone(signal_assignment)
-
-        registrations = _calls(initializer, "set_raw_chat_callback")
-        self.assertEqual(1, len(registrations))
-        callback = registrations[0].args[0]
-        self.assertEqual("emit", _attribute_name(callback))
-        self.assertNotEqual("_on_raw_chat", _attribute_name(callback))
-
-        signal_connections = [
-            call
-            for call in _calls(initializer, "connect")
-            if isinstance(call.func, ast.Attribute)
-            and _attribute_name(call.func.value) == "raw_chat_signal"
+        main_init = _method("MainWindow", "_build_ui")
+        connects = [
+            call for call in ast.walk(_class("MainWindow"))
+            if isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Attribute)
+            and call.func.attr == "connect"
+            and _attribute_name(call.func.value) == "chat_signal"
+            and call.args
+            and isinstance(call.args[0], ast.Attribute)
+            and call.args[0].attr == "on_chat"
+            and _attribute_name(call.args[0].value) == "map_voting_tab"
         ]
-        self.assertEqual(1, len(signal_connections))
-        self.assertTrue(
-            any(
-                isinstance(argument, ast.Attribute)
-                and argument.attr == "QueuedConnection"
-                for argument in signal_connections[0].args
-            ),
-            "raw chat delivery must be explicitly queued onto the GUI thread",
-        )
+        self.assertEqual(1, len(connects))
+        self.assertEqual(1, len(connects[0].args))   # no DirectConnection override
+        self.assertIsNotNone(main_init)
 
     def test_raw_console_uses_explicit_ack_only_completion_mode(self):
         send_command = _method("ConsoleTab", "_send_command")

@@ -415,11 +415,16 @@ class ServerManagerFacadeTests(unittest.TestCase):
         self.assertIn("4: CP08.BMS", seen["missions"][0])
         self.assertEqual(seen["settings"]["servername"], "Dev")
         self.assertEqual(seen["state"]["mode"], "Game")
-        self.assertEqual(seen["chat"][0]["text"], "Alice: hi")
+        # The first chat window after starting is old chat: kept (the phone
+        # shows it, with its checked speaker) but handed to nobody to act on
+        # (review 2026-12-15 pattern 7).
+        self.assertEqual(seen["chat"], [])
+        self.assertEqual(self.manager.chat_messages[0]["text"], "Alice: hi")
+        self.assertEqual(self.manager.chat_messages[0]["speaker"], "Alice")
         self.assertIn("7. CP08.BMS", seen["available"])
         self.assertIsInstance(seen["weapons"], list)
         self.assertEqual(37, seen["weapons"][0].admdef_id)
-        self.assertEqual(raw, ["Alice: hi"])
+        self.assertEqual(raw, [])
 
     def test_legacy_players_expose_their_exact_snapshot_revision(self):
         self.manager.refresh_players().result()

@@ -93,6 +93,11 @@ class MmrRig(Rig):
         self.ratings = ratings()
         tab.match_records_panel = types.SimpleNamespace(
             mmr_reply=lambda name: mmr_reply.reply(self.ratings, name) if self.ratings is not None else None)
+        # A chat command counts only from a player on the server (review
+        # 2026-12-15 pattern 11): the rated players are on it.
+        tab.server.players.extend(
+            {"name": name, "id": number, "team": 1, "revision": 7}
+            for number, name in enumerate(("Mid", "Fresh", "Ace", "Low"), 10))
         return tab
 
 

@@ -34,6 +34,9 @@ from wolfrat import objective_watch
 from wolfrat import zone_rules
 from wolfrat.ban_rules import BanEntry, BanList, Enforcer, KIND_IP, KIND_NAME
 from wolfrat import coop_guard
+from wolfrat import chat_speaker
+from wolfrat import table_selection
+from wolfrat.table_selection import KeptSelection, player_key
 from wolfrat.jo_players import HILL_GAME_TYPES, LocalServerPlayers, ips_by_name, positions_by_name
 from wolfrat.player_history import PlayerHistory, describe_when
 from wolfrat.admin_commands import MAX_CHAT_LEN
@@ -172,10 +175,13 @@ class BansTab(QWidget):
         self._loading_idle = True
         self._ips: dict = {}
         self._online: list = []
-        self._chat_initialized = False
-        self._seen_chat: set = set()
         self._dirty = False
         self._build_ui()
+        # The owner's pick in each refreshing table is kept by who / what it
+        # is, never by row number (review 2026-12-15 pattern 12, 12-bans 3.4).
+        self._kept_online = KeptSelection(self.online_table, player_key)
+        self._kept_bans = KeptSelection(self.ban_table, lambda e: (e.kind, e.value.lower()))
+        self._kept_history = KeptSelection(self.hist_table, lambda r: r.name.lower())
         self._refresh_tables()
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._housekeeping)
@@ -891,24 +897,21 @@ class BansTab(QWidget):
             self._dirty = True
 
     def on_chat(self, messages: list) -> None:
-        if not self._chat_initialized:
-            self._chat_initialized = True
-            self._seen_chat = {m.get("id", m.get("raw", "")) for m in messages}
-            return
+        """Player history: what each player said, from the NEW chat lines.
+
+        The server manager hands each line over once with its checked speaker
+        (review 2026-12-15 patterns 7 and 11): old lines never come back as
+        new (12-bans 3.16), and a line is only put under a player who is on the
+        server and said it.  A long line's wrapped tail is already joined onto
+        the line it belongs to (``said``)."""
         now = self._clock()
-        for msg in messages:
-            key = msg.get("id", msg.get("raw", ""))
-            if not key or key in self._seen_chat:
-                continue
-            self._seen_chat.add(key)
-            if msg.get("own"):
-                continue                 # WolfRAT's own line, not a player's words
-            text = str(msg.get("text", ""))
-            if ":" in text:
-                who, said = text.split(":", 1)
-                self.history.chat(who.strip(), said.strip(), now)
-        if len(self._seen_chat) > 1000:
-            self._seen_chat = set(list(self._seen_chat)[-500:])
+        for msg in messages or ():
+            who, said = chat_speaker.speaker_and_said(msg, self._online)
+            if not who:
+                continue                 # WolfRAT's own line, a console line, a wrapped tail
+            said = said.strip()
+            if said:
+                self.history.chat(who, said, now)
 
     # ---- public actions (mods' !ban, Players tab) -----------------------------
     def ip_of(self, name: str) -> str:
@@ -962,10 +965,17 @@ class BansTab(QWidget):
         return EXPIRY_CHOICES[combo.currentIndex()][1]
 
     def _selected_online(self) -> Optional[dict]:
-        row = self.online_table.currentRow()
-        if row < 0 or row >= len(self._online):
-            return None
-        return self._online[row]
+        """The picked player, kept by slot + name across refreshes; None when
+        nothing is picked or the picked player has left."""
+        kept = getattr(self, "_kept_online", None)
+        return kept.picked() if kept is not None else None
+
+    BAN_QUESTIONS = {
+        KIND_NAME: "Ban the name {name}? They are removed from the server.",
+        KIND_IP: "Ban {name}'s address? They are removed from the server.",
+        "both": "Ban {name}? Their name and address go on the ban list and they are "
+                "removed from the server.",
+    }
 
     def _ban_selected(self, kind):
         player = self._selected_online()
@@ -973,6 +983,13 @@ class BansTab(QWidget):
             self.log("Pick a player in the 'On the server now' table first.")
             return
         name = str(player.get("name", ""))
+        question = self.BAN_QUESTIONS.get(kind, self.BAN_QUESTIONS["both"]).format(name=name)
+        if not table_selection.confirm(self, "Ban player", question):
+            return
+        if not self._kept_online.still_there(player):
+            # The list refreshed while the question was open.
+            self.log(f"{name} has left the server. Nothing was banned.")
+            return
         added = self.ban_now(name, reason=self.online_reason.text().strip(), kind=kind,
                              expiry=self._expiry_code(self.online_expiry))
         if added:
@@ -1015,9 +1032,9 @@ class BansTab(QWidget):
         menu.exec(self.ban_table.viewport().mapToGlobal(pos))
 
     def _selected_entry(self) -> Optional[BanEntry]:
-        row = self.ban_table.currentRow()
-        entries = self._sorted_entries()
-        return entries[row] if 0 <= row < len(entries) else None
+        """The picked ban, kept by kind + value when the list is redrawn."""
+        kept = getattr(self, "_kept_bans", None)
+        return kept.picked() if kept is not None else None
 
     def _remove_selected(self):
         entry = self._selected_entry()
@@ -1092,11 +1109,13 @@ class BansTab(QWidget):
             self._refresh_white_table(); self.save()
 
     def _ban_from_history(self, kind):
-        row = self.hist_table.currentRow()
-        records = self.history.search(self.search.text())
-        if not (0 <= row < len(records)):
+        rec = self._kept_history.picked()
+        if rec is None:
             return
-        rec = records[row]
+        question = (f"Ban the name {rec.name}?" if kind == KIND_NAME
+                    else f"Ban {rec.name}'s last address?")
+        if not table_selection.confirm(self, "Ban player", question):
+            return
         self.ban_now(rec.name, reason="from player history", kind=kind)
 
     # ---- tables -------------------------------------------------------------------
@@ -1107,6 +1126,13 @@ class BansTab(QWidget):
         self._refresh_online(); self._refresh_ban_table(); self._refresh_white_table(); self._refresh_history()
 
     def _refresh_online(self):
+        kept = getattr(self, "_kept_online", None)
+        if kept is None:                 # first fill, while the page is being built
+            self._fill_online()
+        else:
+            kept.rebuild(list(self._online), self._fill_online)
+
+    def _fill_online(self):
         table = self.online_table
         table.setRowCount(len(self._online))
         for row, player in enumerate(self._online):
@@ -1130,8 +1156,16 @@ class BansTab(QWidget):
                 table.setItem(row, col, item)
 
     def _refresh_ban_table(self):
-        now = self._clock()
         entries = self._sorted_entries()
+        kept = getattr(self, "_kept_bans", None)
+        if kept is None:
+            self._fill_ban_table(entries)
+        else:
+            kept.rebuild(entries, lambda: self._fill_ban_table(entries))
+        self._sync_buttons()
+
+    def _fill_ban_table(self, entries):
+        now = self._clock()
         table = self.ban_table
         table.setRowCount(len(entries))
         for row, e in enumerate(entries):
@@ -1146,7 +1180,6 @@ class BansTab(QWidget):
                 if not e.is_live(now):
                     item.setForeground(QColor("#606040"))
                 table.setItem(row, col, item)
-        self._sync_buttons()
 
     def _refresh_white_table(self):
         table = self.white_table
@@ -1158,8 +1191,15 @@ class BansTab(QWidget):
                 table.setItem(row, col, QTableWidgetItem(text))
 
     def _refresh_history(self):
-        now = self._clock()
         records = self.history.search(self.search.text())
+        kept = getattr(self, "_kept_history", None)
+        if kept is None:
+            self._fill_history(records)
+        else:
+            kept.rebuild(records, lambda: self._fill_history(records))
+
+    def _fill_history(self, records):
+        now = self._clock()
         table = self.hist_table
         table.setRowCount(len(records))
         for row, rec in enumerate(records):

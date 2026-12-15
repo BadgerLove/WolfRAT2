@@ -113,8 +113,11 @@ def test_bad_typed_value_is_refused_with_the_reason(tmp_path):
 def test_chat_and_history_survive_a_restart_and_unban_works(tmp_path):
     rig = Rig(tmp_path)
     rig.poll(("Troll", "5.6.7.8"))
-    rig.tab.on_chat([{"id": 1, "text": "Troll: old"}])                      # first batch skipped
-    rig.tab.on_chat([{"id": 1, "text": "Troll: old"}, {"id": 2, "text": "Troll: u all suck"}])
+    # The server manager hands each chat line over once (old chat from before
+    # WolfRAT was watching never reaches the tab: review 2026-12-15 pattern 7).
+    rig.tab.on_chat([{"id": 2, "text": "Troll: u all suck"}])
+    rig.tab.on_chat([])                                                  # heartbeat: nothing new
+    rig.tab.on_chat([{"id": 3, "text": "Nobody: not on the server"}])  # nobody's line
     rig.tab.ban_now("Troll", reason="mouth", kind="name", added_by="Ham")
     again = rig.build()
     assert [(e.value, e.reason, e.added_by) for e in again.bans.entries] == [("Troll", "mouth", "Ham")]

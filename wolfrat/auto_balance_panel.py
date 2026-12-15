@@ -23,6 +23,7 @@ from PyQt6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QLabel, QSpinBox,
 
 from wolfrat import coop_guard
 from wolfrat import manual_mode
+from wolfrat import chat_speaker
 from wolfrat import safe_store
 from wolfrat.auto_balance import (DEFAULT_GAP, DEFAULT_TRIGGER, FAIR_SCORE, MODE_JOINTOPS, MODE_LABELS,
                                   MODE_OFF, MODE_WOLFRAT, START_HOLD_SECONDS, TEAM_NAMES, VOLUNTEER,
@@ -85,8 +86,6 @@ class AutoBalancePanel(QWidget):
         self.vote_active_source: Callable[[], bool] = lambda: False
         self._server_jo_balance: Optional[bool] = None
         self._players: list = []
-        self._seen_chat: set = set()
-        self._chat_initialized = False
         self._build()
         self.refresh_status()
 
@@ -271,31 +270,23 @@ class AutoBalancePanel(QWidget):
         self.refresh_status()
 
     def on_chat(self, messages) -> None:
-        if not self._chat_initialized:            # first batch = history from before we connected
-            self._chat_initialized = True
-            self._seen_chat = {m.get("id", m.get("raw", "")) for m in messages or []}
-            return
+        """Volunteers (!1) in the NEW chat lines.  The server manager hands each
+        line over once with its checked speaker (review 2026-12-15 patterns 7
+        and 11): no seen-set of our own, so an old !1 never comes back as new
+        (04-players fault 27), and 'a: !1' or a wrapped tail is nobody's."""
         for msg in messages or []:
-            key = msg.get("id", msg.get("raw", ""))
-            if not key or key in self._seen_chat:
-                continue
-            self._seen_chat.add(key)
-            if msg.get("own"):
-                continue                 # WolfRAT's own line, not a volunteer
-            text = str(msg.get("text", ""))
-            if ":" not in text:
-                continue
-            who, said = text.split(":", 1)
+            who, said = chat_speaker.speaker_and_said(msg, self._players)
+            if not who:
+                continue                 # WolfRAT's own line, a console line, a wrapped tail
             if said.strip().lower() == VOLUNTEER:
                 if manual_mode.skip("Auto-balance"):
                     continue
-                self._do(self.balancer.volunteer(who.strip()))
-        if len(self._seen_chat) > 1000:
-            self._seen_chat = set(list(self._seen_chat)[-500:])
-        self.refresh_status()
+                self._do(self.balancer.volunteer(who))
+        if messages:
+            self.refresh_status()
 
     def reset_chat(self) -> None:
-        self._chat_initialized = False
+        """Nothing to reset: which chat lines are new is the server manager's job."""
 
     def on_settings(self, settings: dict) -> None:
         lower = {str(k).lower(): v for k, v in (settings or {}).items()}

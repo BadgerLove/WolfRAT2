@@ -256,7 +256,9 @@ def test_panel_runs_the_whole_thing_from_polls_and_chat(tmp_path):
     rig.poll(players, ab.SETTLE_SECONDS)
     assert rig.said == ab.warning_lines(1, 2)
     assert "Balancing in 30s - 0 volunteers" in rig.panel.status_text()
-    rig.panel.on_chat([{"id": 1, "text": "Blue2: !1"}, {"id": 2, "text": "Blue4: !1"},
+    # The server manager hands each line over once: Blue2's old !1 never comes
+    # back (review 2026-12-15 pattern 7; the real path is in test_chat_speaker).
+    rig.panel.on_chat([{"id": 2, "text": "Blue4: !1"},
                        {"id": 3, "text": "Red0: !1"}, {"id": 4, "text": "Blue4: hello !1"}])
     assert rig.said[-1] == "Blue4 volunteered to join Rebels"   # old line ignored, Red0 ignored
     rig.poll(players, ab.COUNTDOWN_SECONDS)
