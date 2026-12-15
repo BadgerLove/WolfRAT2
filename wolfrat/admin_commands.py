@@ -14,6 +14,8 @@ import re
 from types import MappingProxyType
 from typing import Any, Callable, Mapping, Optional, Sequence
 
+from . import map_names
+
 
 MAX_COMMAND_LEN = 1015
 MAX_COMMAND_TOKENS = 25
@@ -755,6 +757,9 @@ class AdminCommands:
     @staticmethod
     def set_next_mission(mission: MissionEntry) -> CommandSpec:
         mission = _require_mission(mission)
+        if map_names.too_long(mission.filename):
+            # A rotation row from game.cfg can be too long too: never queue it.
+            raise ValueError(map_names.why(mission.filename))
         return _spec(
             f"MISSION SETNEXT {mission.queue_index}",
             AdminOperation.MISSION_SETNEXT,
@@ -862,6 +867,10 @@ def _validate_mission_filename(filename: str) -> str:
         raise ValueError("mission filename must be one retail catalog basename")
     if not re.search(r"\.(?:bms|npj|npz)$", filename, re.IGNORECASE):
         raise ValueError("mission filename must end in .bms, .npj, or .npz")
+    # review-1215 05-missions A1 / 03-console 1: one length check for every
+    # route that adds a map (typed builder AND the Console's raw MISSION ADD).
+    if map_names.too_long(filename):
+        raise ValueError(map_names.why(filename))
     return filename
 
 

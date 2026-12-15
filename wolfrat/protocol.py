@@ -34,6 +34,7 @@ from .admin_commands import (
 )
 from .coop_guard import REFUSAL as COOP_REFUSAL
 from . import chat_speaker
+from . import map_names
 from .admin_session import (
     BadCredentialError,
     CommandResult,
@@ -1616,6 +1617,8 @@ class ServerManager:
                 )
             )
 
+        if map_names.too_long(target.filename):   # 31-char check before queueing
+            raise ValueError(map_names.why(target.filename))
         return self._serialize_mutation(
             lambda session: self._set_next_mission_now(
                 target, session
@@ -1734,6 +1737,8 @@ class ServerManager:
         try:
             target = self._resolve_mission(index_or_entry)
             next_name = target.filename
+            if map_names.too_long(target.filename):   # 31-char check before queueing
+                raise ValueError(map_names.why(target.filename))
         except _MissionNotFoundError:
             if not add_if_missing or not isinstance(index_or_entry, str):
                 raise

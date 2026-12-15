@@ -40,6 +40,7 @@ from wolfrat import join_country
 from wolfrat import map_weapons
 from wolfrat import lag_comp
 from wolfrat import rank_tone
+from wolfrat import map_names   # review-1215: the one 31-character map name check
 from wolfrat import mycmd
 from wolfrat import mmr_reply
 from wolfrat import single_instance
@@ -1890,8 +1891,11 @@ class MissionsTab(QWidget):
     Layout:
       LEFT:   All Available Missions (QTableWidget: Mission Name | Filename)
       RIGHT:  Mission Cycle          (QTableWidget: Mission Name | r | Filename)
+              Preset row: Load / Save / Rename / Delete a saved list, Clear
       FAR RIGHT: Edit Order / Shuffle, Import Old WolfRAT List, TAC Match priority
-      BOTTOM: Status bar (Connected | Game Mode | command | status | players | time)
+
+    Every route that can put a map on the server refuses a file name over
+    31 characters (map_names.py: that length crashes the server).
 
     The map list on screen is kept current by ServerManager's 5 s poll
     (_poll_tick reads MISSION LIST); there is no refresh timer of its own.
@@ -1910,6 +1914,10 @@ class MissionsTab(QWidget):
     # was emptied (see _empty_cycle); taken off after the next map change.
     _leftover = None
     _leftover_busy = False
+    # review-1215 05 A4: the cycle as it was just before a Replace, Edit
+    # Order or Clear, kept as a saved list so one Load puts it back.
+    BACKUP_LIST = "_before last change"
+    _connected_view = True
 
     # Whole minutes left on the map, or None when unknown, stale or untimed
     # (a co-op map has no clock: the server says 0/30 all game, Dale
@@ -1940,6 +1948,7 @@ class MissionsTab(QWidget):
         # is putting maps on the server; None when idle. See _run_feed.
         self._feed = None
         self._load_presets()
+        self._load_leftover()
         self._build_ui()
 
     def _send_mission_add(self, filename, count=1):
@@ -1957,6 +1966,79 @@ class MissionsTab(QWidget):
 
     def _preset_path(self):
         return str(self.runtime.path("wolfrat_rotations.json"))
+
+    # ---- The tab's own small settings file (review-1215) ----
+    # 05 A10: the TAC tick box; 05 A7: the note of the playing map's old row
+    # kept at the top after a Replace (it used to live in memory only, so a
+    # restart left that row in the rotation for good).
+
+    def _tab_settings_path(self):
+        return str(self.runtime.path("wolfrat_missions_tab.json"))
+
+    def _load_leftover(self):
+        self._tab_settings = {}
+        try:
+            path = self._tab_settings_path()
+            if os.path.exists(path):
+                with open(path, encoding="utf-8-sig") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    self._tab_settings = data
+        except Exception:
+            self._tab_settings = {}
+        if not isinstance(self._tab_settings.get("prefer_tac", True), bool):
+            self._tab_settings["prefer_tac"] = True
+        note = self._tab_settings.get("kept_row")
+        try:
+            if isinstance(note, dict) and note.get("after"):
+                rows = int(note["rows"])
+                after = tuple(str(n).casefold() for n in note["after"])
+                if rows > 0 and after and str(note["file"]).casefold() == after[0]:
+                    self._leftover = {
+                        "file": str(note["file"]).casefold(),
+                        "name": str(note.get("name") or note["file"]),
+                        "rows": rows, "after": after, "tries": 0,
+                    }
+        except Exception:
+            self._leftover = None
+
+    def _save_tab_settings(self):
+        path = "wolfrat_missions_tab.json"
+        try:
+            path = self._tab_settings_path()
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self._tab_settings, f, indent=2)
+            os.replace(tmp, path)
+            return True
+        except Exception as error:
+            try:
+                self.server._log(f"[MISSIONS] Could not save {os.path.basename(path)}: {error}")
+            except Exception:
+                pass
+            return False
+
+    def _store_leftover(self):
+        """Write the kept-row note (or its absence) to disk. A stale note is
+        safe: _take_off_leftover only acts on a list that still starts the
+        way the note says."""
+        if not isinstance(self.__dict__.get("_tab_settings"), dict):
+            self._tab_settings = {}   # a tab built without __init__ (tests)
+        left = self._leftover
+        note = None
+        if left is not None and left.get("after") and left.get("rows", 0) > 0:
+            note = {"file": left["file"], "name": left["name"],
+                    "rows": int(left["rows"]), "after": list(left["after"])}
+        if self._tab_settings.get("kept_row") != note:
+            self._tab_settings["kept_row"] = note
+            self._save_tab_settings()
+
+    def _prefer_tac_changed(self, state):
+        value = bool(state)
+        if self._missions_store is not None:
+            self._missions_store.prefer_tac = value
+        self._tab_settings["prefer_tac"] = value
+        self._save_tab_settings()
 
     def _load_presets(self):
         try:
@@ -2003,11 +2085,13 @@ class MissionsTab(QWidget):
         self.search_input.textChanged.connect(self._filter_maps)
         search_row.addWidget(self.search_input, 1)
 
+        # 05 A12: the modes are the ones the server's map titles carry
+        # ("TD - Downtown" -> TD), matched exactly; rebuilt with the list.
         self.mode_filter = QComboBox()
         self.mode_filter.addItem("All Modes")
-        self.mode_filter.addItems(["AS", "TD", "TK", "DM", "FB", "CP", "CTF",
-                                    "TDY", "TDH", "TKH", "TDR", "TKR",
-                                    "TDX", "TKX", "TDP", "TKP", "TDB"])
+        self.mode_filter.setToolTip(
+            "Show only maps of one game mode, as the server's map title "
+            "names it (the part before ' - ').")
         self.mode_filter.currentTextChanged.connect(self._filter_maps)
         search_row.addWidget(self.mode_filter)
         left_layout.addLayout(search_row)
@@ -2028,6 +2112,7 @@ class MissionsTab(QWidget):
         # Bottom buttons
         avail_btns = QHBoxLayout()
         refresh_avail_btn = SatisfyingButton("Refresh")
+        refresh_avail_btn.setToolTip("Read the server's list of map files again.")
         refresh_avail_btn.clicked.connect(lambda: when_connected(
             self.server, self.server.refresh_available_maps, refresh_avail_btn, "Refresh"))
         avail_btns.addWidget(refresh_avail_btn)
@@ -2052,6 +2137,9 @@ class MissionsTab(QWidget):
         avail_btns.addWidget(add_btn2)
 
         add_all_btn = SatisfyingButton("Add All")
+        add_all_btn.setToolTip(
+            "Add every map shown in this list (after the search and mode "
+            "filter) to the end of the rotation. Asks first.")
         add_all_btn.clicked.connect(lambda: self._add_all_visible("1x"))
         avail_btns.addWidget(add_all_btn)
         left_layout.addLayout(avail_btns)
@@ -2067,10 +2155,21 @@ class MissionsTab(QWidget):
         right_header = QLabel("Mission Cycle")
         right_header.setStyleSheet("font-weight: bold; font-size: 11pt; color: #e8c840;")
         right_layout.addWidget(right_header)
+        # 05 A15: said while the link is down (the lists are the last read).
+        self.link_label = QLabel(
+            "Not connected: both lists are as last read and may be out of date.")
+        self.link_label.setStyleSheet("color: #ff8060; font-weight: bold;")
+        self.link_label.setVisible(False)
+        right_layout.addWidget(self.link_label)
 
         # Rotation table: Mission Name | r | Filename
         self.rotation_table = QTableWidget(0, 3)
         self.rotation_table.setHorizontalHeaderLabels(["Mission Name", "r", "Filename"])
+        r_header = self.rotation_table.horizontalHeaderItem(1)
+        if r_header is not None:   # 05 A16: say what 'r' means
+            r_header.setToolTip(
+                "Rounds: 1 = played once (x1), 2 = played twice, swapping "
+                "sides (x2). Right-click a row to change it.")
         self.rotation_table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.rotation_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.rotation_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
@@ -2086,6 +2185,7 @@ class MissionsTab(QWidget):
         # Rotation buttons
         rot_btns = QHBoxLayout()
         refresh_rot_btn = SatisfyingButton("Refresh")
+        refresh_rot_btn.setToolTip("Read the server's Mission Cycle (rotation) again.")
         refresh_rot_btn.clicked.connect(lambda: when_connected(
             self.server, self.server.refresh_missions, refresh_rot_btn, "Refresh"))
         rot_btns.addWidget(refresh_rot_btn)
@@ -2121,7 +2221,21 @@ class MissionsTab(QWidget):
         save_preset_btn = QPushButton("Save")
         save_preset_btn.clicked.connect(self._save_preset)
         preset_row.addWidget(save_preset_btn)
+        # 05 A16: a saved list could not be renamed or deleted at all.
+        rename_preset_btn = QPushButton("Rename")
+        rename_preset_btn.setToolTip("Rename the saved list picked next to Preset.")
+        rename_preset_btn.clicked.connect(self._rename_preset)
+        preset_row.addWidget(rename_preset_btn)
+        delete_preset_btn = QPushButton("Delete")
+        delete_preset_btn.setToolTip(
+            "Delete the saved list picked next to Preset (asks first). "
+            "The server's rotation is not touched.")
+        delete_preset_btn.clicked.connect(self._delete_preset)
+        preset_row.addWidget(delete_preset_btn)
         clear_btn = QPushButton("Clear")
+        clear_btn.setToolTip(
+            "Empty the SERVER's Mission Cycle (asks first). Saved lists are "
+            "not touched; the old cycle is kept as '_before last change'.")
         clear_btn.clicked.connect(self._clear_rotation)
         preset_row.addWidget(clear_btn)
         right_layout.addLayout(preset_row)
@@ -2161,13 +2275,18 @@ class MissionsTab(QWidget):
 
         action_layout.addSpacing(15)
 
-        self.tac_fuzzy_cb = QCheckBox("TAC Match priority")
-        self.tac_fuzzy_cb.setChecked(True)
-        self.tac_fuzzy_cb.setToolTip("Prioritise TAC maps before default")
+        # 05 A10: kept across restarts; says what it does.
+        prefer_tac = bool(self._tab_settings.get("prefer_tac", True))
+        self.tac_fuzzy_cb = QCheckBox("!map prefers\nTAC versions")
+        self.tac_fuzzy_cb.setChecked(prefer_tac)
+        self.tac_fuzzy_cb.setToolTip(
+            "When a chat !map (or !vote) name fits both a plain map and its "
+            "TAC version equally well, pick the TAC one. Changes nothing on "
+            "this tab, and nothing on a server without TAC maps.")
         self.tac_fuzzy_cb.setStyleSheet("font-size: 8pt;")
-        self.tac_fuzzy_cb.stateChanged.connect(lambda s: setattr(self._missions_store, 'prefer_tac', bool(s)))
+        self.tac_fuzzy_cb.stateChanged.connect(self._prefer_tac_changed)
         if self._missions_store:
-            self._missions_store.prefer_tac = True
+            self._missions_store.prefer_tac = prefer_tac
         action_layout.addWidget(self.tac_fuzzy_cb)
 
         action_layout.addStretch()
@@ -2222,6 +2341,9 @@ class MissionsTab(QWidget):
                 Qt.ItemDataRole.UserRole, mission.queue_index
             )
         self.rotation_table.setItem(row, 2, file_item)
+        if map_names.too_long(filename):
+            # A row from game.cfg can be too long: say so (it crashes the server).
+            self._mark_too_long(name_item, file_item, filename)
 
         if is_current:
             # Running / queued-next map: green + marker + bold, so it never
@@ -2266,7 +2388,6 @@ class MissionsTab(QWidget):
                 self._rotation_entries = list(entries)
                 return
             self._last_mission_fingerprint = fingerprint
-            self._last_missions_raw = list(missions)
 
             # Suppress repaints to prevent flicker
             self.setUpdatesEnabled(False)
@@ -2313,8 +2434,9 @@ class MissionsTab(QWidget):
                 ):
                     restored = row_idx
 
-                # Push current map name to main status bar
-                if is_current:
+                # Push the map being PLAYED to the main status bar (05 A5:
+                # the queued next map used to overwrite it).
+                if mission.is_current:
                     if hasattr(self, '_main_window') and self._main_window:
                         self._main_window.status_map_label.setText(f" Map: {display_name} ")
 
@@ -2324,7 +2446,8 @@ class MissionsTab(QWidget):
             elif prev_entry is None and self.rotation_table.rowCount() > 0:
                 pass  # Don't auto-select if nothing was selected before
         except Exception as e:
-            print(f"[WolfRAT] update_missions error: {e}")
+            # 05 A16: the built exe has no console; say it in the log.
+            self.server._log(f"[MISSIONS] Could not show the map list: {e}")
         finally:
             self.setUpdatesEnabled(True)
 
@@ -2383,37 +2506,65 @@ class MissionsTab(QWidget):
             QMessageBox.warning(self, "Rescan Maps", str(outcome))
 
     def update_available_maps(self, data: str):
-        """Update the available maps table from mission available response."""
+        """The server's MISSION AVAILABLE text arrived. With the map cache
+        linked, the cache parses it and refreshes this table (05 A16: there
+        used to be a second, weaker parser here that cut 'Foo (night)' to
+        'Foo', and the table was built twice). Without one (tests), the same
+        parser is used here."""
+        store = self._missions_store
+        if store is not None and getattr(store, "_missions_tab", None) is self:
+            return
         try:
             self.setUpdatesEnabled(False)
-            self._all_maps = []
-            self.available_table.setRowCount(0)
-
-            for line in data.split('\n'):
-                line = line.strip()
-                if not line:
-                    continue
-                # Format: "0. MAPNAME.bms (Description)"
-                if '. ' in line[:6]:
-                    parts = line.split('. ', 1)
-                    if len(parts) >= 2:
-                        rest = parts[1].strip()
-                        if ' (' in rest:
-                            filename = rest.split(' (')[0].strip()
-                            desc = rest.split(' (')[1].rstrip(')').strip()
-                        else:
-                            filename = rest
-                            desc = ""
-                        self._all_maps.append({'file': filename, 'desc': desc})
-
+            self._all_maps = [
+                {'file': m['file'], 'desc': m['name'] if m['name'] != MissionsStore._strip_ext(m['file']) else ''}
+                for m in MissionsStore.parse_available(data)
+            ]
             self._populate_available_table()
         except Exception as e:
-            print(f"[WolfRAT] update_available_maps error: {e}")
+            self.server._log(f"[MISSIONS] Could not show the server's maps: {e}")
         finally:
             self.setUpdatesEnabled(True)
 
+    @staticmethod
+    def _map_mode(entry):
+        """The game mode a map's title names ('TD - Downtown' -> 'TD'), or
+        ''. The vault's Map Rotation page: file prefixes are unreliable."""
+        desc = str(entry.get('desc', '') or '')
+        if ' - ' in desc:
+            mode = desc.split(' - ', 1)[0].strip()
+            if 0 < len(mode) <= 8 and ' ' not in mode:
+                return mode.upper()
+        return ''
+
+    def _refresh_mode_filter(self):
+        """Rebuild the mode drop-down from the modes on the server's list."""
+        modes = sorted({self._map_mode(m) for m in self._all_maps} - {''})
+        current = self.mode_filter.currentText()
+        wanted = ["All Modes"] + modes
+        if [self.mode_filter.itemText(i) for i in range(self.mode_filter.count())] == wanted:
+            return
+        self.mode_filter.blockSignals(True)
+        try:
+            self.mode_filter.clear()
+            self.mode_filter.addItems(wanted)
+            self.mode_filter.setCurrentText(current if current in wanted else "All Modes")
+        finally:
+            self.mode_filter.blockSignals(False)
+
+    def _mark_too_long(self, name_item, file_item, filename):
+        """Red text + a tip on a map whose file name would crash the server."""
+        tip = map_names.why(filename)
+        for item in (name_item, file_item):
+            if item is not None:
+                item.setForeground(QColor("#ff6060"))
+                item.setToolTip(tip)
+        if name_item is not None and "(name too long)" not in name_item.text():
+            name_item.setText(f"{name_item.text()}  (name too long)")
+
     def _populate_available_table(self):
         """Fill the available maps table respecting current filter."""
+        self._refresh_mode_filter()
         search = self.search_input.text().strip().lower()
         mode = self.mode_filter.currentText()
         self.available_table.setRowCount(0)
@@ -2428,13 +2579,17 @@ class MissionsTab(QWidget):
                 combined = f"{name} {filename} {desc}".lower()
                 if search not in combined:
                     continue
-            if mode != 'All Modes' and not filename.upper().startswith(mode.upper()):
+            if mode != 'All Modes' and self._map_mode(m) != mode:
                 continue
 
             row = self.available_table.rowCount()
             self.available_table.insertRow(row)
-            self.available_table.setItem(row, 0, QTableWidgetItem(name))
-            self.available_table.setItem(row, 1, QTableWidgetItem(filename))
+            name_item = QTableWidgetItem(name)
+            file_item = QTableWidgetItem(filename)
+            self.available_table.setItem(row, 0, name_item)
+            self.available_table.setItem(row, 1, file_item)
+            if map_names.too_long(filename):
+                self._mark_too_long(name_item, file_item, filename)
 
     def _filter_maps(self):
         self._populate_available_table()
@@ -2448,18 +2603,46 @@ class MissionsTab(QWidget):
                 self._all_maps.append({'file': m.get('file', ''), 'desc': m.get('name', '')})
             self._populate_available_table()
         except Exception as e:
-            print(f"[WolfRAT] load_available_from_store error: {e}")
+            self.server._log(f"[MISSIONS] Could not show the saved map list: {e}")
         finally:
             self.setUpdatesEnabled(True)
+
+    def set_connected(self, connected):
+        """05 A15: grey both lists and say so while the link is down."""
+        connected = bool(connected)
+        self._connected_view = connected
+        self.link_label.setVisible(not connected)
+        for table in (self.available_table, self.rotation_table):
+            table.setEnabled(connected)
+
+    def _refuse_long_names(self, names, title):
+        """True (after one box + a log line) when any of ``names`` is too
+        long for the server: those must never be sent (map_names.py)."""
+        long = map_names.long_names(names)
+        if not long:
+            return False
+        text = map_names.why_list(long)
+        self.server._log(f"[MISSIONS] Not added: {text}")
+        QMessageBox.warning(self, title, text)
+        return True
+
+    def _in_rotation(self, filename):
+        key = str(filename).casefold()
+        return any(str(f).casefold() == key for f in self._rotation_maps)
 
     def _add_to_rotation(self, count="1x"):
         """Add selected available maps to rotation."""
         selected = self.available_table.selectionModel().selectedRows()
         rows = sorted(set(idx.row() for idx in selected))
+        files = []
         for row in rows:
             file_item = self.available_table.item(row, 1)
             if file_item:
-                self._add_map_to_rotation(file_item.text(), count)
+                files.append(file_item.text())
+        self._refuse_long_names(files, "Add to Rotation")
+        for filename in files:
+            if not map_names.too_long(filename):
+                self._add_map_to_rotation(filename, count)
 
     def _double_click_add(self, index):
         """Double-click on available map -> add to rotation (1x)."""
@@ -2488,8 +2671,20 @@ class MissionsTab(QWidget):
 
     def _add_map_to_rotation(self, filename, count="1x"):
         """Add a map to rotation and send to server."""
-        if filename in self._rotation_maps:
+        if self._refuse_long_names([filename], "Add to Rotation"):
             return
+        if self._in_rotation(filename):
+            # 05 A14: used to do nothing and say nothing.
+            self.server._log(
+                f"{filename} is already in the rotation (right-click its row "
+                "in the Mission Cycle to change x1 / x2).")
+            return
+        if not self.server.is_connected:
+            # 05 A15: say 'not connected', not 'not in the snapshot'.
+            self.server._log(tell_not_connected(self, "Add to Rotation"))
+            return
+        if self._feed_busy("Add to Rotation"):
+            return   # an add in the middle of a load would land among its maps
         play_count = 1 if count == "1x" else 2
         submit_admin(
             self,
@@ -2501,11 +2696,54 @@ class MissionsTab(QWidget):
         )
 
     def _add_all_visible(self, count="1x"):
-        """Add all visible (filtered) available maps to rotation."""
+        """Add all visible (filtered) available maps to rotation: asks first
+        with the count, leaves out names that would crash the server and
+        maps already in the cycle, and goes through the feed (lock, time
+        check, summary at the end). 05 A6."""
+        if self._feed_busy("Add All"):
+            return
+        files, seen = [], set()
         for row in range(self.available_table.rowCount()):
             file_item = self.available_table.item(row, 1)
-            if file_item:
-                self._add_map_to_rotation(file_item.text(), count)
+            if file_item and file_item.text().casefold() not in seen:
+                seen.add(file_item.text().casefold())
+                files.append(file_item.text())
+        long = map_names.long_names(files)
+        already = [f for f in files if self._in_rotation(f)]
+        adding = [f for f in files if not map_names.too_long(f) and not self._in_rotation(f)]
+        notes = []
+        if already:
+            notes.append(f"{len(already)} already in the rotation (left as they are).")
+        if long:
+            notes.append(map_names.why_list(long))
+        if not adding:
+            QMessageBox.information(
+                self, "Add All",
+                "Nothing to add." + ("\n\n" + "\n\n".join(notes) if notes else ""))
+            return
+        if not self.server.is_connected:
+            self.server._log(tell_not_connected(self, "Add All"))
+            return
+        if not self._feed_time_ok(len(adding), "Add All"):
+            return
+        reply = QMessageBox.question(
+            self, "Add All",
+            f"Add {len(adding)} map{'s' if len(adding) != 1 else ''} to the end "
+            "of the rotation?" + ("\n\n" + "\n\n".join(notes) if notes else ""),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        if long:
+            self.server._log(f"[MISSIONS] Add All left out: {map_names.why_list(long)}")
+        play_count = 1 if count == "1x" else 2
+        entries = [{"file": f, "count": play_count} for f in adding]
+        self._run_feed(
+            entries, f"adding {len(entries)} maps", replace=False,
+            on_complete=lambda: self.server._log(
+                f"Add All: {len(entries)} maps added to the rotation."),
+        )
 
     def _rotation_context_menu(self, pos):
         """Right-click context menu for Mission Cycle table."""
@@ -2609,11 +2847,6 @@ class MissionsTab(QWidget):
             )
             return None
 
-    def _get_server_index(self, filename):
-        """Legacy unique-filename lookup; never guess a duplicate occurrence."""
-        mission = self._find_unique_mission_entry(filename)
-        return mission.queue_index if mission is not None else -1
-
     def _switch_to_mission(self, mission):
         """Run one identity-bearing queue occurrence now."""
         name = mission.filename
@@ -2657,7 +2890,8 @@ class MissionsTab(QWidget):
     def _run_selected_map(self):
         """Run This Map button - switch to the selected map now."""
         row = self.rotation_table.currentRow()
-        if row >= 0:
+        # 05 A13: only a highlighted row (as Remove already tested).
+        if row >= 0 and self.rotation_table.selectionModel().hasSelection():
             self._switch_to_map(row)
 
     def _set_next_mission(self, row):
@@ -2671,14 +2905,6 @@ class MissionsTab(QWidget):
                 when_connected(self.server, self.server.refresh_missions, self, "Queue Next")
                 return
             self._queue_mission(mission)
-
-    def _set_play_count(self, row, count):
-        """Set how many times a map plays (1x or 2x). Updates 'r' column."""
-        if row >= self.rotation_table.rowCount():
-            return
-        r_item = self.rotation_table.item(row, 1)
-        if r_item:
-            r_item.setText(str(count))
 
     def _set_side_switch(self, mission, switch_sides):
         """Change one queued map between x1 and x2 in place."""
@@ -2739,16 +2965,6 @@ class MissionsTab(QWidget):
         if row >= 0 and self.rotation_table.selectionModel().hasSelection():
             self._remove_from_rotation_at(row)
 
-    def _find_rotation_row(self, filename):
-        """Legacy unique-filename row lookup; duplicates are ambiguous."""
-        matches = [
-            index
-            for index, mission in enumerate(self._rotation_entries)
-            if mission is not None
-            and mission.filename.casefold() == filename.casefold()
-        ]
-        return matches[0] if len(matches) == 1 else -1
-
     def _switch_to_map_by_name(self, filename):
         """Run a legacy filename only when it names one queue occurrence."""
         mission = self._find_unique_mission_entry(filename)
@@ -2772,9 +2988,10 @@ class MissionsTab(QWidget):
             return
         reply = QMessageBox.question(
             self, "Clear Rotation",
-            "Remove all maps from the rotation?\n\n"
+            "Remove all maps from the server's rotation?\n\n"
             "The map being played stays in the list until the next map "
-            "starts.",
+            "starts. The list as it is now is kept as the saved list "
+            f"'{self.BACKUP_LIST}' (Load it to put it back).",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
         )
         if reply == QMessageBox.StandardButton.Yes:
@@ -2911,6 +3128,7 @@ class MissionsTab(QWidget):
                     self.server.mission_entries, key=lambda m: m.queue_index
                 )
             )
+        self._store_leftover()
 
     def _take_off_leftover(self, entries):
         """Each time the server's list arrives: once the server has moved on
@@ -2927,6 +3145,7 @@ class MissionsTab(QWidget):
             # Somebody changed the list (or it is another server's list):
             # leave it alone, the row can be removed by hand.
             self._leftover = None
+            self._store_leftover()
             return
         first = entries[0]
         if first.is_current or first.is_next:
@@ -2948,12 +3167,14 @@ class MissionsTab(QWidget):
             left["after"] = after[1:]
             if left["rows"] <= 0:
                 self._leftover = None
+            self._store_leftover()
 
         def failed(_message):
             self._leftover_busy = False
             left["tries"] += 1
             if left["tries"] >= 3 and self._leftover is left:
                 self._leftover = None
+                self._store_leftover()
 
         self._leftover_busy = True
         submit_admin(
@@ -3005,10 +3226,54 @@ class MissionsTab(QWidget):
         feed = self._feed
         if feed is None:
             return None
+        if feed.get("waiting"):
+            return (
+                f"WolfRAT is about to put maps on the server ({feed['label']}: "
+                "waiting for an answer on the PC)."
+            )
         return (
             f"WolfRAT is still putting maps on the server ({feed['label']}: "
             f"{feed['done']} of {feed['total']} done)."
         )
+
+    def _reserve_feed(self, label):
+        """05 A3: take the feed lock the moment Load is pressed, before the
+        round trip and the boxes, so a second Load, the phone's load or an
+        Edit Order can't start in between. Released by _release_feed (when
+        nothing was loaded) or taken over by _run_feed(token=...)."""
+        token = {"label": label, "done": 0, "total": 0, "waiting": True}
+        self._feed = token
+        self._feed_changed()
+        return token
+
+    def _release_feed(self, token):
+        if token is not None and self._feed is token:
+            self._feed = None
+            self._feed_changed()
+
+    def _backup_cycle(self):
+        """05 A4: keep the cycle as it is now as the saved list
+        '_before last change' (old row of the playing map left out), so a
+        Replace / Edit Order / Clear that goes wrong, or that the owner
+        regrets, is one Load away from undone."""
+        entries = sorted(self.server.mission_entries, key=lambda m: m.queue_index)
+        entries = entries[self._kept_rows(entries):]
+        if not entries:
+            return
+        self._presets[self.BACKUP_LIST] = [
+            {"file": m.filename, "count": 2 if m.double_time else 1} for m in entries
+        ]
+        saved = self._save_presets()
+        if self.preset_combo.findText(self.BACKUP_LIST) < 0:
+            self.preset_combo.addItem(self.BACKUP_LIST)
+        if saved is False:
+            self.server._log(
+                f"[MISSIONS] Could not save the old cycle as '{self.BACKUP_LIST}' "
+                "(the lists file could not be written); it is kept until WolfRAT closes.")
+        else:
+            self.server._log(
+                f"The cycle as it was ({len(entries)} maps) is kept as the saved "
+                f"list '{self.BACKUP_LIST}': Load it to put it back.")
 
     def _feed_busy(self, title):
         """True, after telling the admin, while a feed is still running."""
@@ -3072,7 +3337,7 @@ class MissionsTab(QWidget):
         return False
 
     def _run_feed(self, entries, label, *, replace, on_complete=None,
-                  report=None, on_stopped=None):
+                  report=None, on_stopped=None, token=None):
         """Put ``entries`` on the server in order (Load Preset, Edit Order);
         the old list comes off first when ``replace`` (see _empty_cycle: no
         MISSION CLEAR while a map plays). Holds the feed lock (``_feed``)
@@ -3084,8 +3349,22 @@ class MissionsTab(QWidget):
         when the feed ends early (the phone page's loads: nobody is at the
         PC to press OK)."""
         entries = list(entries)
-        self._feed = {"label": label, "done": 0, "total": len(entries)}
+        if self._feed is not None and self._feed is not token:
+            # 05 A3: the lock is tested where the load really starts (a box
+            # or the order editor was open while another load began).
+            busy = self._feed_busy_text()
+            self.server._log(f"{label}: not started. {busy}")
+            if report is None and on_stopped is None:
+                QMessageBox.information(
+                    self, "Map list busy",
+                    f"{busy}\n\nNothing was changed. Wait until it has "
+                    "finished, then try again.")
+            return False
+        state = {"label": label, "done": 0, "total": len(entries)}
+        self._feed = state
         self._feed_report = report
+        if replace:
+            self._backup_cycle()
         # No playing map marked in a list that has maps: the server has lost
         # its place (see _empty_cycle), and the feed ends by putting it right.
         on_server = self.server.mission_entries
@@ -3095,8 +3374,9 @@ class MissionsTab(QWidget):
         self._feed_changed()
 
         def finished():
-            self._feed = None
-            self._feed_report = None
+            if self._feed is state:
+                self._feed = None
+                self._feed_report = None
             self._leftover_settle()
             if pin_first:
                 self._pin_first_map_next()
@@ -3105,7 +3385,8 @@ class MissionsTab(QWidget):
             self._feed_changed()
 
         def stopped(message=None):
-            self._feed = None
+            if self._feed is state:
+                self._feed = None
             if message is not None:
                 # The emptying failed: nothing more comes. (A lost connection
                 # stops with no message and reports the maps right after.)
@@ -3113,6 +3394,17 @@ class MissionsTab(QWidget):
             self._leftover_settle()
             if on_stopped is not None:
                 on_stopped(message)
+            elif message is not None and replace:
+                # 05 A4: a Replace / Edit Order / Clear cut off while the old
+                # rows came off used to leave a part list with no box.
+                left = len(self.server.mission_entries)
+                QMessageBox.warning(
+                    self, "Map list",
+                    f"Putting the new list on the server stopped part way "
+                    f"({message}).\n\nThe server's Mission Cycle now holds "
+                    f"{left} map{'s' if left != 1 else ''}. Your old cycle is kept "
+                    f"as the saved list '{self.BACKUP_LIST}': pick it next to "
+                    "Preset and press Load (Replace) to put it back.")
             self._feed_changed()
 
         def start(_result=None):
@@ -3130,8 +3422,8 @@ class MissionsTab(QWidget):
                 left["rows"] -= 1
                 if left["rows"] <= 0:
                     self._leftover = None
-                if self._feed is not None:
-                    self._feed["total"] = len(feed)
+                self._store_leftover()
+                state["total"] = len(feed)
             try:
                 self._add_missions_in_sequence(
                     feed, on_complete=finished, on_stopped=stopped
@@ -3142,8 +3434,9 @@ class MissionsTab(QWidget):
 
         if not replace:
             start()
-            return
+            return True
         self._empty_cycle(label, start, stopped)
+        return True
 
     # ---- Edit Order / Shuffle (SgtMudd, 2026-11-21) ----
     # Retail has no reorder verb (novaworld-net-re.md 5.70.8), so a new order
@@ -3271,14 +3564,14 @@ class MissionsTab(QWidget):
                 if reply != QMessageBox.StandardButton.Yes:
                     return False
         self._presets[name] = [entry.as_preset() for entry in order]
-        self._save_presets()
+        saved = self._save_presets()
         if self.preset_combo.findText(name) < 0:
             self.preset_combo.addItem(name)
         self.preset_combo.setCurrentText(name)
         self._cycle_preset = name
         removed = len(before) - len(order)
         extra = f", {removed} map{'s' if removed != 1 else ''} deleted" if removed > 0 else ""
-        self.server._log(f"Saved the new list as '{name}' ({len(order)} maps{extra}).")
+        self._said_saved(saved, f"Saved the new list as '{name}' ({len(order)} maps{extra}).")
         return True
 
     def _open_order_editor(self):
@@ -3303,6 +3596,9 @@ class MissionsTab(QWidget):
         order = self._run_order_dialog(before)
         if order is None:
             return
+        # 05 A3: a phone load may have started while the editor was open.
+        if self._feed_busy("Edit Order"):
+            return
         save = bool(getattr(order, "save", False))
         if list(order) == before:
             if save:  # the server has it already; only the saved list changes
@@ -3311,6 +3607,22 @@ class MissionsTab(QWidget):
             return
         if not order:
             return  # the editor never empties the list; Clear does that
+        long = map_names.long_names(entry.filename for entry in order)
+        if long:
+            # 05 A1: a game.cfg row too long for the server is not added back.
+            reply = QMessageBox.question(
+                self, "Edit Order",
+                map_names.why_list(long) + "\n\nPut the rest on the server "
+                "in your order, without them?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+            kept = [entry for entry in order if not map_names.too_long(entry.filename)]
+            if not kept:
+                return
+            order = kept   # ``save`` was read above
         if not self._feed_time_ok(
             len(order), "Edit Order", removing=len(before)
         ):
@@ -3349,16 +3661,17 @@ class MissionsTab(QWidget):
     def _set_next_map(self):
         """Set Next Mission button - queue selected map without cycling."""
         row = self.rotation_table.currentRow()
-        if 0 <= row < len(self._rotation_maps):
+        if (0 <= row < len(self._rotation_maps)
+                and self.rotation_table.selectionModel().hasSelection()):
             self._set_next_mission(row)
 
     def _confirm_overwrite(self, name, old_count, new_count):
-        """Ask before a save changes how many maps a saved list holds."""
+        """Ask before a save changes which maps a saved list holds."""
         reply = QMessageBox.question(
             self, "Save Rotation",
-            f"'{name}' already holds {old_count} maps. The Mission Cycle "
-            f"has {new_count} now.\n\nReplace the saved list with these "
-            f"{new_count} maps?",
+            f"'{name}' already holds {old_count} maps, not the same ones as "
+            f"the Mission Cycle ({new_count} maps now).\n\nReplace the saved "
+            f"list with these {new_count} maps?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -3392,20 +3705,107 @@ class MissionsTab(QWidget):
                         count = int(r_item.text()) if r_item else 1
                         maps.append({"file": filename, "count": count})
                 old = self._presets.get(name)
+                # 05 A9: the same-maps test Edit Order's save uses (a list
+                # of the same length with other maps used to pass unasked).
                 if (
                     isinstance(old, list)
-                    and len(old) != len(maps)
+                    and not self._same_maps(
+                        self._preset_as_entries(old),
+                        self._preset_as_entries(maps))
                     and not self._confirm_overwrite(name, len(old), len(maps))
                 ):
                     self.server._log(f"Kept the saved '{name}' ({len(old)} maps).")
                     return
                 self._presets[name] = maps
-                self._save_presets()
+                saved = self._save_presets()
                 if self.preset_combo.findText(name) < 0:
                     self.preset_combo.addItem(name)
                 self.preset_combo.setCurrentText(name)
+                self._said_saved(saved, f"Saved the list '{name}' ({len(maps)} maps).")
         except Exception as e:
             self.server._log(f"Save preset error: {e}")
+
+    def _said_saved(self, saved, line):
+        """Log ``line`` only when the lists file was really written: a save
+        that fails says so instead (core-files: _save_presets returns False
+        and has logged why)."""
+        if saved is False:
+            text = ("WolfRAT could not write its saved map lists file "
+                    "(wolfrat_rotations.json), so this change is NOT saved "
+                    "and will be gone after a restart. The log says why.")
+            self.server._log(f"[MISSIONS] {text}")
+            QMessageBox.warning(self, "Saved map lists", text)
+            return False
+        self.server._log(line)
+        return True
+
+    def _picked_saved_list(self, title):
+        name = self.preset_combo.currentText()
+        if name == "(none)" or name not in self._presets:
+            QMessageBox.information(self, title, "Pick a saved list next to Preset first.")
+            return None
+        return name
+
+    def _rename_preset(self):
+        """Rename the saved list picked next to Preset (05 A16)."""
+        if self._feed_busy("Rename List"):
+            return
+        old = self._picked_saved_list("Rename List")
+        if old is None:
+            return
+        from PyQt6.QtWidgets import QInputDialog
+        new, ok = QInputDialog.getText(
+            self, "Rename List", f"New name for '{old}':", text=old)
+        new = (new or "").strip()
+        if not ok or not new or new == old:
+            return
+        if new == "(none)":
+            QMessageBox.information(self, "Rename List", "Pick another name.")
+            return
+        if new in self._presets:
+            QMessageBox.information(
+                self, "Rename List",
+                f"There is already a saved list called '{new}'. Delete it "
+                "first, or pick another name.")
+            return
+        # Keep the drop-down's order: the renamed list takes the old place.
+        self._presets = {(new if key == old else key): value
+                         for key, value in self._presets.items()}
+        if getattr(self, "_cycle_preset", None) == old:
+            self._cycle_preset = new
+        saved = self._save_presets()
+        index = self.preset_combo.findText(old)
+        if index >= 0:
+            self.preset_combo.setItemText(index, new)
+        self.preset_combo.setCurrentText(new)
+        self._said_saved(saved, f"Renamed the saved list '{old}' to '{new}'.")
+
+    def _delete_preset(self):
+        """Delete the saved list picked next to Preset (05 A16)."""
+        if self._feed_busy("Delete List"):
+            return
+        name = self._picked_saved_list("Delete List")
+        if name is None:
+            return
+        count = len(self._presets.get(name) or [])
+        reply = QMessageBox.question(
+            self, "Delete List",
+            f"Delete the saved list '{name}' ({count} maps)?\n\nThe server's "
+            "rotation is not touched.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self._presets.pop(name, None)
+        if getattr(self, "_cycle_preset", None) == name:
+            self._cycle_preset = None
+        saved = self._save_presets()
+        index = self.preset_combo.findText(name)
+        if index >= 0:
+            self.preset_combo.removeItem(index)
+        self.preset_combo.setCurrentText("(none)")
+        self._said_saved(saved, f"Deleted the saved list '{name}'.")
 
     # ---- Import from the old WolfRAT (Dale, 2026-11-21) ----
     # Most admins still keep their rotations in the original WolfRAT. Its
@@ -3532,22 +3932,52 @@ class MissionsTab(QWidget):
             )
             return
 
+        # 05 A3: the lock is taken now, before the round trip and the boxes
+        # (a double click on Load used to start two loads).
+        token = self._reserve_feed(f"loading '{name}'")
+
+        def go(result):
+            started = False
+            try:
+                started = self._check_preset_maps(name, result, token=token)
+            finally:
+                if not started:
+                    self._release_feed(token)
+
         # A map taken out of the JO folder is gone from the server's list
         # after a restart but stays in the preset, and the server refuses it.
         # Read the list now so those maps are found before anything is added.
-        submit_admin(
-            self,
-            lambda: self.server.refresh_available_maps(),
-            lambda result: self._check_preset_maps(name, result),
-            "Read the server's map list before loading a preset",
-            on_failure=lambda _message: self._check_preset_maps(name, None),
-            policy=CompletionPolicy.ACCEPTED,
-        )
+        try:
+            submit_admin(
+                self,
+                lambda: self.server.refresh_available_maps(),
+                go,
+                "Read the server's map list before loading a preset",
+                on_failure=lambda _message: go(None),
+                policy=CompletionPolicy.ACCEPTED,
+            )
+        except Exception:
+            self._release_feed(token)
+            raise
 
-    def _check_preset_maps(self, name, result):
+    def _check_preset_maps(self, name, result, token=None):
+        """True when the load started (it then holds the feed lock)."""
         if name not in self._presets:
-            return
+            return False
         preset = self._presets[name]
+        # 05 A1: names that would crash the server never go on it; they
+        # stay in the saved list (the owner renames the files).
+        long = map_names.long_names(self._preset_entry_file(e) for e in preset)
+        if long:
+            self.server._log(f"[MISSIONS] Load '{name}' leaves out: {map_names.why_list(long)}")
+            QMessageBox.warning(
+                self, "Load Preset",
+                map_names.why_list(long) + "\n\nThey stay in the saved list; "
+                "the other maps are loaded.")
+            preset = [e for e in preset
+                      if not map_names.too_long(self._preset_entry_file(e))]
+            if not preset:
+                return False
         available = getattr(result, "value", None)
         if not isinstance(available, tuple) or not available:
             available = self.server.available_mission_entries
@@ -3560,7 +3990,7 @@ class MissionsTab(QWidget):
                 "cannot check the preset.\n\nWait a few seconds and press "
                 "Load again.",
             )
-            return
+            return False
 
         on_server = {mission.filename.casefold() for mission in available}
         missing = []
@@ -3573,21 +4003,24 @@ class MissionsTab(QWidget):
             # The old "Add to current rotation? ... Click Clear at the bottom
             # right to remove it" box sent SgtMudd to Clear mid-load. Replace
             # or add is asked in _start_preset_load instead.
-            self._start_preset_load(name, preset)
-            return
+            return self._start_preset_load(name, preset, token=token)
 
         choice = self._ask_about_missing_maps(name, missing)
         if choice is None:
-            return
+            return False
         gone = {filename.casefold() for filename in missing}
         keep = [
             entry for entry in preset
             if self._preset_entry_file(entry).casefold() not in gone
         ]
         if choice == "remove":
-            self._presets[name] = keep
-            self._save_presets()
-            self.server._log(
+            self._presets[name] = [
+                entry for entry in self._presets[name]
+                if self._preset_entry_file(entry).casefold() not in gone
+            ]
+            saved = self._save_presets()
+            self._said_saved(
+                saved,
                 f"Removed from preset '{name}' (no longer on the server): "
                 + ", ".join(missing)
             )
@@ -3602,8 +4035,8 @@ class MissionsTab(QWidget):
                 f"None of the maps in '{name}' are on the server, so there "
                 f"is nothing to load.",
             )
-            return
-        self._start_preset_load(name, keep)
+            return False
+        return self._start_preset_load(name, keep, token=token)
 
     def _ask_about_missing_maps(self, name, missing):
         """'skip', 'remove' or None (Cancel) for maps the server no longer has."""
@@ -3681,20 +4114,21 @@ class MissionsTab(QWidget):
             return "add"
         return None
 
-    def _start_preset_load(self, name, preset):
+    def _start_preset_load(self, name, preset, token=None):
+        """True when the load started."""
         if not self._feed_time_ok(len(preset), "Load Preset"):
-            return
+            return False
         replace = False
         if self.server.mission_entries:
             choice = self._ask_replace_or_add(name, len(preset))
             if choice is None:
-                return
+                return False
             replace = choice == "replace"
         if replace and not self._feed_time_ok(
             len(preset), "Load Preset",
             removing=len(self.server.mission_entries),
         ):
-            return  # taking the old list off first needs time as well
+            return False  # taking the old list off first needs time as well
         how = "replacing the cycle, " if replace else ""
         self.server._log(
             f"Loading preset '{name}' - {how}adding {len(preset)} maps..."
@@ -3707,8 +4141,9 @@ class MissionsTab(QWidget):
                 self._cycle_preset = name  # Edit Order's OK and Save target
             self.server._log(f"Preset '{name}' loaded.{tail}")
 
-        self._run_feed(
+        return self._run_feed(
             preset, f"loading '{name}'", replace=replace, on_complete=loaded,
+            token=token,
         )
 
     # ---- Saved lists from the phone page (Dale, 2026-11-26) ----
@@ -3769,17 +4204,28 @@ class MissionsTab(QWidget):
                 409,
             )
         on_server = {mission.filename.casefold() for mission in available}
-        keep, missing = [], []
+        keep, missing, long = [], [], []
         try:
             for entry in preset:
                 filename = str(self._preset_entry_file(entry))
-                if filename.casefold() in on_server:
+                if map_names.too_long(filename):
+                    # 05 A1: would crash the server; stays in the saved list.
+                    if filename not in long:
+                        long.append(filename)
+                elif filename.casefold() in on_server:
                     keep.append(entry)
                 elif filename not in missing:
                     missing.append(filename)
         except Exception:
             return False, f"The saved list '{name}' cannot be read", 409
+        if long:
+            self.server._log(
+                f"[MISSIONS] Phone load of '{name}' leaves out: {map_names.why_list(long)}")
         if not keep:
+            if long and not missing:
+                return (False, f"Every map in '{name}' has a file name over "
+                        f"{map_names.MAX_FILE_NAME} characters (it would crash "
+                        "the server)", 409)
             return False, f"None of the maps in '{name}' are on the server", 409
         current = len(self.server.mission_entries)
         replace = bool(replace) and current > 0   # nothing to clear when empty
@@ -3796,6 +4242,7 @@ class MissionsTab(QWidget):
             "mode": "replace" if replace else "add",
             "total": len(keep),
             "missing": list(missing),
+            "too_long": list(long),
             "failed": [],
             "lost": False,
             "state": "running",
@@ -3829,10 +4276,13 @@ class MissionsTab(QWidget):
             last["state"] = "stopped"
             last["error"] = str(message or "")
 
-        self._run_feed(
+        if not self._run_feed(
             keep, f"loading '{name}'", replace=replace, on_complete=loaded,
             report=report, on_stopped=stopped,
-        )
+        ):
+            last["state"] = "stopped"
+            busy = self._feed_busy_text() or "The map list is busy."
+            return False, f"{busy} Wait until it has finished, then try again.", 409
         text = (
             f"Clearing the rotation and adding '{name}'" if replace
             else f"Adding '{name}' to the end of the rotation"
@@ -3840,6 +4290,9 @@ class MissionsTab(QWidget):
         text += f": {len(keep)} map{'s' if len(keep) != 1 else ''}"
         if missing:
             text += f" ({len(missing)} left out, not on the server)"
+        if long:
+            text += (f" ({len(long)} left out: file name over "
+                     f"{map_names.MAX_FILE_NAME} characters)")
         return True, text, None
 
     def _add_missions_in_sequence(
@@ -7177,7 +7630,20 @@ class MissionsStore:
 
     def update_available(self, data_str):
         """Update available maps from 'mission available' response (raw text)."""
-        self._data['available'] = []
+        self._data['available'] = self.parse_available(data_str)
+        self._save()
+        # Refresh the MissionsTab table if linked
+        if self._missions_tab:
+            try:
+                self._missions_tab.load_available_from_store()
+            except Exception:
+                pass
+
+    @classmethod
+    def parse_available(cls, data_str):
+        """[{'name', 'file'}] from MISSION AVAILABLE text: the ONE parser
+        (the Missions tab used to have a second, weaker one, 05 A16)."""
+        out = []
         import re
         for line in (data_str or "").splitlines():
             line = line.strip()
@@ -7204,18 +7670,9 @@ class MissionsStore:
 
             if filename:
                 # Use description as the display name if available
-                name = desc if desc else self._strip_ext(filename)
-                self._data['available'].append({
-                    'name': name,
-                    'file': filename
-                })
-        self._save()
-        # Refresh the MissionsTab table if linked
-        if self._missions_tab:
-            try:
-                self._missions_tab.load_available_from_store()
-            except Exception:
-                pass
+                name = desc if desc else cls._strip_ext(filename)
+                out.append({'name': name, 'file': filename})
+        return out
 
     @property
     def prefer_tac(self):
@@ -11644,6 +12101,8 @@ class MainWindow(QMainWindow):
         self.signals.connected_signal.connect(lambda: self.set_connected(True))
         self.signals.connected_signal.connect(self.chatbot_tab.reset_chat)
         self.signals.connected_signal.connect(self.mods_tab.on_connect)
+        self.signals.connected_signal.connect(lambda: self.missions_tab.set_connected(True))   # review-1215 05 A15
+        self.signals.disconnected_signal.connect(lambda: self.missions_tab.set_connected(False))
         self.signals.connected_signal.connect(self.phone_bridge.schedule_publish)
         self.signals.connected_signal.connect(lambda: sounds.play("connect"))
         self.signals.disconnected_signal.connect(lambda: self.set_connected(False, 'Disconnected'))
@@ -12778,8 +13237,6 @@ class MainWindow(QMainWindow):
                 self.web_led_label.setText(" ● Web: Off ")
                 self.web_led_label.setStyleSheet("font-size: 9pt; color: #555; padding: 2px 8px;")
 
-    def update_status_map(self, text):
-        self.status_map_label.setText(text)
 
     def update_status_time(self, settings):
         """Status bar time left, from GameTime = "remaining/total" minutes."""
