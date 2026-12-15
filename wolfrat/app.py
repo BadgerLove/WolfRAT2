@@ -5152,13 +5152,10 @@ class SettingsTab(QWidget):
         self._save_vote_settings()
 
     def _vote_disable_failed(self):
-        if self.vote_enabled_cb.isChecked():
-            return
-        self._loading = True
-        try:
-            self.vote_enabled_cb.setChecked(self.mods_tab._vote_enabled)
-        finally:
-            self._loading = False
+        # 08 3.7: the owner's untick wins even when the 'vote cancelled' line
+        # can't be sent (not connected); the box used to tick itself back on.
+        self.server._log("Map votes switched off; the 'vote cancelled' line could not be sent.")
+        self._vote_disable_succeeded()
 
     def _on_vote_threshold_changed(self, val):
         if self._loading:
@@ -5209,13 +5206,9 @@ class SettingsTab(QWidget):
         self._save_skip_settings()
 
     def _skip_disable_failed(self):
-        if self.skip_enabled_cb.isChecked():
-            return
-        self._loading = True
-        try:
-            self.skip_enabled_cb.setChecked(self.mods_tab._skip_enabled)
-        finally:
-            self._loading = False
+        # 08 3.7: as for map votes, the untick wins.
+        self.server._log("Skip votes switched off; the 'vote cancelled' line could not be sent.")
+        self._skip_disable_succeeded()
 
     def _on_skip_threshold_changed(self, val):
         if self._loading:
@@ -5239,13 +5232,11 @@ class ChatBotTab(QWidget):
             parent=self, error_sink=self.server._log
         )
         self.bad_words = {}  # {word: action} e.g. {"nigger": "Kick", "cunt": "Warn"}
-        self.auto_swap_enabled = True
-        self.swap_trigger = "!switch"
         self._seen_chat_ids = set()  # msg ids we've already processed
         self._swap_cooldowns = {}  # player_name -> timestamp of last swap
         self._swap_pending = set()
-        self._chat_initialized = False  # skip first chat batch (old messages from before we connected)
         self._player_chat_times = {} # player_name -> list of timestamps
+        self._last_chat_read = 0.0   # 08 3.13: when the previous chat batch arrived
         self._spam_kick_cooldowns = {}  # player_name -> timestamp of last kick
         self._spam_kick_pending = set()
         self._chat_config = self._load_chat_config()
@@ -5260,6 +5251,59 @@ class ChatBotTab(QWidget):
         self.server.swap_guard = self.coop_guard
         self._coop_refused = {}  # player_name -> timestamp of the last co-op refusal
         self._build_ui()
+
+    # 08 3.9: read live from the box and field (they were fixed copies made
+    # at start, so !mycmd kept advertising !switch after it was changed).
+    @property
+    def auto_swap_enabled(self):
+        box = getattr(self, 'auto_swap_cb', None)
+        if box is not None:
+            return box.isChecked()
+        return bool(self._chat_config.get('auto_swap_enabled', True))
+
+    @property
+    def swap_trigger(self):
+        field = getattr(self, 'trigger_input', None)
+        text = field.text() if field is not None else self._chat_config.get('swap_trigger', '!switch')
+        return str(text or '').strip().lower() or '!switch'
+
+    def live_switch_word(self):
+        """The team-switch word players type now, or None when it is off."""
+        return self.swap_trigger if self.auto_swap_enabled else None
+
+    # Words a player must never be able to use as the switch word: a mod or
+    # player command (08 3.8: with '!swap' set, a mod typing '!swap Griefer'
+    # was swapped and killed himself).
+    @staticmethod
+    def _trigger_clash(word):
+        word = str(word or '').strip().lower()
+        if not word or word == '!switch':
+            return False
+        return word in ModsTab._mod_commands() or word in ModsTab.PLAYER_COMMANDS
+
+    def _trigger_edited(self):
+        word = self.trigger_input.text().strip().lower()
+        if self._trigger_clash(word):
+            QMessageBox.warning(
+                self, "Team switch word",
+                f"'{word}' is already a chat command, so it can't be the team "
+                "switch word (a mod typing it would be swapped too). Put back "
+                "to !switch.")
+            self.trigger_input.setText('!switch')
+        self._save_chat_config()
+
+    def _bad_words_in(self, said):
+        """[(word, action)] of the listed words in ``said`` (the words after
+        the speaker's name), each matched as a whole word (08 3.2: 'ass' hit
+        'pass', 'assault' and a player called Bass)."""
+        import re
+        low = str(said or '').lower()
+        hits = []
+        for word, action in self.bad_words.items():
+            word = str(word).strip().lower()
+            if word and re.search(rf"(?<![\w]){re.escape(word)}(?![\w])", low):
+                hits.append((word, action))
+        return hits
 
     def reset_chat(self):
         """Reset the per-player counters on reconnect.  Which chat lines are new
@@ -5337,6 +5381,8 @@ class ChatBotTab(QWidget):
         chat_layout = QVBoxLayout()
         self.chat_display = QTextEdit()
         self.chat_display.setReadOnly(True)
+        # 08 3.14: keep the last few thousand lines (it grew for ever).
+        self.chat_display.document().setMaximumBlockCount(3000)
         chat_layout.addWidget(self.chat_display)
 
         # Send chat
@@ -5389,8 +5435,13 @@ class ChatBotTab(QWidget):
 
         swap_layout.addWidget(QLabel("Trigger word:"), 1, 0)
         self.trigger_input = QLineEdit(self._chat_config.get('swap_trigger', '!switch'))
-        self.trigger_input.setPlaceholderText("e.g. !switch, !swap, !team")
-        self.trigger_input.textChanged.connect(self._save_chat_config)
+        self.trigger_input.setPlaceholderText("e.g. !switch or !team")
+        self.trigger_input.setToolTip(
+            "The whole message a player types to change team (e.g. !switch). "
+            "It must be the entire message; a chat command can't be used.")
+        if self._trigger_clash(self.trigger_input.text()):
+            self.trigger_input.setText('!switch')
+        self.trigger_input.editingFinished.connect(self._trigger_edited)
         swap_layout.addWidget(self.trigger_input, 1, 1)
 
         self.coop_block_cb = QCheckBox("Block team swaps on co-op maps (stops players joining the bots)")
@@ -5432,6 +5483,10 @@ class ChatBotTab(QWidget):
 
         spam_layout.addWidget(QLabel("secs)"))
         spam_layout.addStretch()
+        self.spam_cb.setToolTip(
+            "Exact only when WolfRAT runs on the server's own PC (it reads chat "
+            "10 times a second there). From another PC chat is read about every "
+            "5 seconds, and lines that arrive together are spread over that time.")
 
         filter_layout.addLayout(spam_layout)
 
@@ -5461,7 +5516,10 @@ class ChatBotTab(QWidget):
 
         filter_layout.addLayout(add_layout)
 
-        hint = QLabel("Each word can have its own action: Warn, Kick, or Ban")
+        hint = QLabel("Each word can have its own action: Warn, Kick, or Ban (Ban puts the "
+                      "player on WolfRAT's Bans list, name and address). Whole words only; "
+                      "a player's name is never checked.")
+        hint.setWordWrap(True)
         hint.setStyleSheet("font-size: 9pt; color: #6a6a20;")
         filter_layout.addWidget(hint)
 
@@ -5479,8 +5537,9 @@ class ChatBotTab(QWidget):
             )
 
     def _admin_chat_sent(self, message):
+        import html as _esc
         self.chat_display.append(
-            f"<span style='color: #e8c840'>[ADMIN] {message}</span>"
+            f"<span style='color: #e8c840'>[ADMIN] {_esc.escape(message)}</span>"
         )
         if self.chat_input.text().strip() == message:
             self.chat_input.clear()
@@ -5488,6 +5547,17 @@ class ChatBotTab(QWidget):
     def _add_bad_word(self):
         word = self.bad_word_input.text().strip().lower()
         action = self.bad_word_action.currentText()
+        if word:
+            try:
+                word.encode('latin-1')
+            except UnicodeEncodeError:
+                # 08 3.2: game chat can't carry these letters, so it would
+                # never match.
+                QMessageBox.warning(
+                    self, "Bad Words Filter",
+                    f"'{word}' has letters Joint Ops chat can't carry, so no "
+                    "player's line could ever match it. Not added.")
+                return
         if word and word not in self.bad_words:
             self.bad_words[word] = action
             self.bad_words_list.addItem(f"{word} → {action}")
@@ -5509,6 +5579,18 @@ class ChatBotTab(QWidget):
     def update_chat(self, messages: list):
         """The NEW chat lines, each once, with a checked speaker (the server
         manager does both: review 2026-12-15 patterns 7 and 11)."""
+        import html as _esc
+        now_read = time.time()
+        previous_read, self._last_chat_read = self._last_chat_read, now_read
+        # 08 3.13: lines that arrive in one read are spread over the time
+        # since the last read, not all stamped 'now' (a remote WolfRAT reads
+        # chat every ~5 s, so 6 lines typed over 5 s read as '6 in 0 s').
+        gap = min(10.0, now_read - previous_read) if previous_read else 0.0
+        per_player, seen_count = {}, {}
+        for msg in messages or ():
+            if isinstance(msg, dict) and msg.get('speaker'):
+                key = str(msg['speaker']).lower()
+                per_player[key] = per_player.get(key, 0) + 1
         for msg in messages or ():
             if not isinstance(msg, dict):
                 continue
@@ -5517,8 +5599,11 @@ class ChatBotTab(QWidget):
             # below crashed on it, abandoning the rest of the batch).
             if not text.strip():
                 continue
-            time_str = msg.get('time', '')
-            formatted = f"[{time_str}] {text}"
+            # 08 3.14: a player's text is shown as text (a '<' used to hide
+            # the rest of the line, and '<font size=40>' or a fake [FILTER]
+            # line were drawn as formatting); the time WolfRAT read it.
+            time_str = msg.get('time', '') or time.strftime('%H:%M:%S')
+            formatted = _esc.escape(f"[{time_str}] {text}")
             self.chat_display.append(f"<span style='color: #a89830'>{formatted}</span>")
 
             # Manual mode: the chat log is all this WolfRAT does with chat.
@@ -5537,10 +5622,11 @@ class ChatBotTab(QWidget):
             if not speaker:
                 continue
 
-            # Check for auto-swap trigger
+            # Check for auto-swap trigger: the WHOLE message (08 3.8: 'never
+            # type !switch, it kills you' used to swap the speaker).
             if self.auto_swap_cb.isChecked():
-                trigger = self.trigger_input.text().strip().lower()
-                if trigger and trigger in said.lower():
+                trigger = self.swap_trigger
+                if trigger and said.strip().lower() == trigger:
                     player_name = speaker
                     # Find player in current player list
                     found = False
@@ -5556,10 +5642,10 @@ class ChatBotTab(QWidget):
                             elif now - last_swap < 120:
                                 remaining = int(120 - (now - last_swap))
                                 self.chat_display.append(
-                                    f"<span style='color: #a89830'>[SWAP] {name} on cooldown ({remaining}s remaining)</span>")
+                                    f"<span style='color: #a89830'>[SWAP] {_esc.escape(name)} on cooldown ({remaining}s remaining)</span>")
                             elif name.lower() in self._swap_pending:
                                 self.chat_display.append(
-                                    f"<span style='color: #a89830'>[SWAP] {name} switch is already pending</span>"
+                                    f"<span style='color: #a89830'>[SWAP] {_esc.escape(name)} switch is already pending</span>"
                                 )
                             else:
                                 self._swap_pending.add(name.lower())
@@ -5580,11 +5666,16 @@ class ChatBotTab(QWidget):
                             break
                     if not found:
                         self.chat_display.append(
-                            f"<span style='color: #a89830'>[SWAP] Trigger detected but player '{player_name}' not found in player list</span>")
+                            f"<span style='color: #a89830'>[SWAP] Trigger detected but player '{_esc.escape(player_name)}' not found in player list</span>")
 
-            # Check for bad words (per-word action)
-            for word, action in self.bad_words.items():
-                if word in said.lower():
+            # Bad words: whole words, in the words after the name only, and
+            # the STRONGEST action once per line (08 3.2: three listed words
+            # used to fire warn, kick and ban, with two announcements).
+            hits = self._bad_words_in(said)
+            if hits:
+                strength = {'Warn': 0, 'Kick': 1, 'Ban': 2}
+                word, action = max(hits, key=lambda hit: strength.get(hit[1], 0))
+                if word:
                     player_name = speaker
                     # Find player in player list
                     player_target = None
@@ -5596,7 +5687,8 @@ class ChatBotTab(QWidget):
                             break
 
                     self.chat_display.append(
-                        f"<span style='color: #ff6040'>[FILTER] Bad word '{word}' from {display_name} - Action: {action}</span>")
+                        f"<span style='color: #ff6040'>[FILTER] Bad word '{_esc.escape(word)}' from "
+                        f"{_esc.escape(display_name)} - Action: {action}</span>")
 
                     if player_target is not None:
                         if action == 'Warn':
@@ -5608,7 +5700,7 @@ class ChatBotTab(QWidget):
                                 lambda _result, player_name=display_name: self.chat_display.append(
                                     f"<span style='color: #e8c840'>"
                                     f"[FILTER] Warning delivered to "
-                                    f"{player_name}</span>"
+                                    f"{_esc.escape(player_name)}</span>"
                                 ),
                                 f"Warn {display_name} for bad language",
                             )
@@ -5624,13 +5716,31 @@ class ChatBotTab(QWidget):
                                 f"Kick {display_name} for bad language",
                             )
                         elif action == 'Ban':
+                            # 08 3.1: WolfRAT's own ban list (name + address)
+                            # then a kick, as the Players tab and !ban do.  JO's
+                            # PLAYER BAN bans nobody (vault Systems/Bans.md
+                            # line 12: no CD keys any more).
+                            bans_tab = getattr(self.server, '_bans_tab', None)
+                            banned = False
+                            if bans_tab is not None:
+                                try:
+                                    banned = bool(bans_tab.ban_now(
+                                        display_name, reason=f"Bad language ({word})",
+                                        added_by="Chat Bot filter", kind="both"))
+                                except Exception as error:
+                                    self.server._log(f"[FILTER] Could not ban {display_name}: {error}")
+                            if not banned:
+                                self.chat_display.append(
+                                    f"<span style='color: #ff6040'>[FILTER] No ban list to add "
+                                    f"{_esc.escape(display_name)} to: kicked only</span>")
+                            outcome = "banned" if banned else "kicked"
                             submit_admin(
                                 self,
-                                lambda player_target=player_target: self.server.ban_player(
+                                lambda player_target=player_target: self.server.punt_player(
                                     player_target, "Bad language"
                                 ),
-                                lambda _result, player_name=display_name: self._send_automod_announcement(
-                                    f"{player_name} was banned for bad language"
+                                lambda _result, player_name=display_name, outcome=outcome: self._send_automod_announcement(
+                                    f"{player_name} was {outcome} for bad language"
                                 ),
                                 f"Ban {display_name} for bad language",
                             )
@@ -5649,6 +5759,11 @@ class ChatBotTab(QWidget):
                         continue
                     history = self._player_chat_times.get(player_name.lower(), [])
                     window = self.spam_time_spin.value()
+                    key = player_name.lower()
+                    count = per_player.get(key, 1)
+                    seen_count[key] = seen_count.get(key, 0) + 1
+                    if count > 1 and gap > 0:
+                        now = now_read - gap + gap * seen_count[key] / count
                     # keep only messages within the time window
                     history = [t for t in history if now - t <= window]
                     history.append(now)
@@ -5692,24 +5807,27 @@ class ChatBotTab(QWidget):
         self._save_chat_config()
 
     def _refuse_coop_switch(self, name, now):
+        import html as _esc
         self.chat_display.append(
-            f"<span style='color: #ff6040'>[SWAP] {name} asked to switch - "
+            f"<span style='color: #ff6040'>[SWAP] {_esc.escape(name)} asked to switch - "
             f"refused, co-op map</span>"
         )
         key = name.lower()
         if now - self._coop_refused.get(key, 0) < 60:
             return  # told them already; don't let them spam the server chat
         self._coop_refused[key] = now
+        # 08 3.18: a long name used to cut the line ('...on co-op map').
         self._send_automod_announcement(
-            f"{name}: {coop_guard.REFUSAL}"[:CHAT_MAX_LEN]
+            one_chat_line(f"{name}: {coop_guard.REFUSAL}", coop_guard.REFUSAL)
         )
 
     def _swap_succeeded(self, name, timestamp):
         key = name.lower()
         self._swap_pending.discard(key)
         self._swap_cooldowns[key] = timestamp
+        import html as _esc
         self.chat_display.append(
-            f"<span style='color: #e8c840'>[SWAP] {name} requested team switch - swapped and respawned</span>"
+            f"<span style='color: #e8c840'>[SWAP] {_esc.escape(name)} requested team switch - swapped and respawned</span>"
         )
 
     def _send_automod_announcement(self, message):
@@ -5725,8 +5843,9 @@ class ChatBotTab(QWidget):
         self._spam_kick_pending.discard(player_key)
         self._spam_kick_cooldowns[player_key] = timestamp
         self._player_chat_times[player_key] = []
+        import html as _esc
         self.chat_display.append(
-            f"<span style='color: #ff6040'>[ANTI-SPAM] {display_name} kicked for spam</span>"
+            f"<span style='color: #ff6040'>[ANTI-SPAM] {_esc.escape(display_name)} kicked for spam</span>"
         )
         self._send_automod_announcement(
             f"{display_name} was kicked for spamming the chat"
@@ -7843,6 +7962,7 @@ class ModsTab(QWidget):
         self._vote_pause = vote_pause.VotePause(self.runtime.path("wolfrat_vote_pause.json"))
         self._last_map_key = None   # the map being played (cancels votes at a change)
         self._list_last = {}        # lowercase name -> time of their last !list
+        self.switch_word = lambda: '!switch'   # the Chat Bot's live word (None = off), wired by MainWindow
         self._list_said_at = 0.0    # last public !list answer (any player)
         self._ping_last = {}        # lowercase name -> time of their last !ping
         self._skip_voters = set()
@@ -8694,9 +8814,17 @@ class ModsTab(QWidget):
             tell_phone(f"Player not found: {args[0]}" if args
                        else f"Add a player name: {cmd} <player>")
 
-        # !switch is handled by ChatBot for ALL players
-        if cmd == '!switch':
+        # The team-switch word is handled by the Chat Bot tab for ALL players.
+        # 08 3.9: the word the owner set NOW (it was always '!switch' here, so
+        # a changed word was swapped AND answered 'Unknown command').
+        try:
+            switch_word = self.switch_word()
+        except Exception:
+            switch_word = '!switch'
+        if switch_word and cmd == switch_word:
             return
+        if cmd == '!switch' and switch_word is None:
+            return   # team switching is off: nothing to say
 
         # !stats / !rank - lifetime stats, XP and rank (career.py).  !kd gives the
         # !stats answer too; with nothing to read (WolfRAT not on the server's PC)
@@ -13144,6 +13272,7 @@ class MainWindow(QMainWindow):
         # time between them and the end-of-match vote (13 #16); the map being
         # played from the server's memory when it is on this PC (13 #3).
         self.signals.missions_signal.connect(self.mods_tab.on_missions_updated)
+        self.mods_tab.switch_word = self.chatbot_tab.live_switch_word   # 08 3.9
         self.map_voting_tab.player_vote_running = self.mods_tab.player_vote_running
         self.map_voting_tab.loaded_map = lambda: (
             self.weather_tab.loaded_map()
