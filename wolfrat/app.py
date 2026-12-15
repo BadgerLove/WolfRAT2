@@ -1297,6 +1297,7 @@ class ServerTab(QWidget):
 
     def _load_last_server(self):
         """Load the last connected server details and populate the fields."""
+        self._servers_cfg_data = None          # read the file as it is now
         try:
             last = self._servers_cfg().get('last_server')
             if isinstance(last, dict) and isinstance(last.get('host'), str) and last.get('host'):

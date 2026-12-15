@@ -243,3 +243,13 @@ def test_missing_file_with_two_allowed_kinds_gives_an_empty_group(tmp_path):
     """A fresh install: no wolfrat_servers.json (expect dict or the old list) -> {} not None."""
     assert store.load_data(tmp_path / "a.json", label="A", expect=(dict, list)) == {}
     assert store.load_data(tmp_path / "b.json", label="B", expect=list) == []
+
+
+def test_read_again_after_being_set_aside_still_waits_for_the_message(tmp_path):
+    path = tmp_path / "a.json"
+    path.write_bytes(b"{half")
+    store.load(path, label="A")
+    store.load(path, label="A")                  # a second page reads the same file
+    assert store.save(path, {"x": 1}, label="A") and not path.exists()
+    store.mark_shown()
+    assert json.loads(path.read_text()) == {"x": 1}

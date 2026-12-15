@@ -309,7 +309,13 @@ def load(path, *, label: str, expect=dict, default=None,
                 pass
     if raw is None and error is None:
         with _lock:
-            _states[key] = _State(stamp=None, known=True)
+            old = _states.get(key)
+            fresh = _State(stamp=None, known=True)
+            if old is not None and old.held == _UNSEEN:
+                # Read again after it was set aside this run: still waiting for
+                # the owner's message, and so is anything already queued.
+                fresh.held, fresh.pending = old.held, old.pending
+            _states[key] = fresh
         return Loaded(_fresh(default), MISSING)
     if error is not None:
         message = (f"{label} ({os.path.basename(path)}) could not be opened ({error}). "
