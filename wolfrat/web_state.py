@@ -68,6 +68,15 @@ def chat_kind(message) -> tuple[str, Optional[str]]:
     uses to tell a player's line from a console line."""
     if message.get("own"):
         return "wolfrat", None
+    if "speaker" in message:
+        # The server manager's checked speaker (review 2026-12-15 pattern 11):
+        # a player on the server matched by name, never the words before a
+        # colon.  A wrapped tail shows under the player whose line it ends.
+        if message.get("continued"):
+            name = message.get("continues")
+            return ("player", str(name)) if name else ("console", None)
+        speaker = message.get("speaker")
+        return ("player", str(speaker)) if speaker else ("console", None)
     text = str(message.get("text", "") or "")
     if text.strip().startswith("Unknown command:"):
         return "console", None

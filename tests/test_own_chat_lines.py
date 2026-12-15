@@ -127,6 +127,8 @@ def test_replies_that_repeat_a_player_fit_one_line_or_say_less():
 
 def test_own_lines_are_marked_and_kept_from_the_vote_counter():
     manager = ServerManager()
+    manager.players = [{"name": "Kestrel", "id": "3"}, {"name": "fmj-badgerlove", "id": "4"}]
+    manager._apply_chat(())            # connected, chat empty: what follows is new
     raw = []
     manager.set_raw_chat_callback(raw.append)
     manager._remember_own_chat(("fmj-badgerlove: !1", "Welcome Kestrel"))
@@ -138,9 +140,9 @@ def test_own_lines_are_marked_and_kept_from_the_vote_counter():
         ("Welcome Kestrel", True),
     ]
     assert raw == ["Kestrel: hello"]
-    # the next poll still has them: same marks, no new messages
+    # the next poll still has them: same marks, only the new line handed on
     manager._apply_chat(("Kestrel: hello", "fmj-badgerlove: !1", "Welcome Kestrel", "Kestrel: !1"))
-    assert raw[-1] == "Kestrel: hello\nKestrel: !1"
+    assert raw == ["Kestrel: hello", "Kestrel: !1"]
     assert [bool(m.get("own")) for m in manager.chat_messages] == [False, True, True, False]
 
 

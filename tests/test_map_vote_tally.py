@@ -26,7 +26,8 @@ _app = QApplication.instance() or QApplication(sys.argv[:1])
 
 class Server:
     def __init__(self):
-        self.players = [{"id": 1, "name": "FMJ-BadgerLove"}, {"id": 2, "name": "Belsman"}]
+        self.players = [{"id": 1, "name": "FMJ-BadgerLove"}, {"id": 2, "name": "Belsman"},
+                        {"id": 3, "name": "A"}, {"id": 4, "name": "B"}, {"id": 5, "name": "C"}]
         self.player_entries = ()
         self.game_settings = GameSettings({})
 
@@ -58,9 +59,11 @@ def tab(monkeypatch):
 
 
 def feed_every_path(tab, name, opt):
-    """The same vote arriving by all three routes WolfRAT has ever used."""
-    tab._on_raw_chat(f"{name}: !{opt}\r\n")                     # raw chat listener, name as typed
-    tab.on_chat([{"name": name, "text": f"!{opt}"}])            # parsed chat
+    """The same vote arriving by every route there is.  (The raw-chat listener
+    that re-read the whole chat window is gone: review 2026-12-15 pattern 7.)"""
+    line = f"{name}: !{opt}"
+    tab.on_chat([{"id": 1, "text": line, "speaker": name, "said": f"!{opt}"}])   # from the server manager
+    tab.on_chat([{"id": 2, "text": line}])                      # a bare line: speaker found by name
     tab.on_vote(name.lower(), opt)                              # what the Mods tab used to forward
 
 
@@ -90,7 +93,7 @@ def test_options_four_and_five_count_like_the_others(tab):
 
 
 def test_server_lines_and_bad_options_are_ignored(tab):
-    tab._on_raw_chat("Server: !1\n")
+    tab.on_chat([{"id": 1, "text": "Server: !1"}])             # no player called Server
     tab.on_vote("server", 1)
     tab.on_vote("Belsman", 6)
     tab.on_vote("Belsman", 0)

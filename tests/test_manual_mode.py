@@ -352,7 +352,7 @@ def mods(qtbot, tmp_path):
     tab = app_module.ModsTab(ModServer(), app_module.MissionsStore(rt), rt)
     qtbot.addWidget(tab)
     tab.ran = []
-    tab._check_mod_command = tab.ran.append
+    tab._check_mod_command = lambda text, **_kw: tab.ran.append(text)
     tab.update_chat([])                             # first batch is history
     return tab
 
@@ -363,9 +363,11 @@ def test_manual_mode_leaves_chat_commands_to_the_other_wolfrat(mods):
     mods.update_chat([line])
     assert mods.ran == []
     manual_mode.state.choose(FULL)
-    mods.update_chat([line])                                  # same line, still in the chat window
-    assert mods.ran == []                                     # an old command is not run late
-    mods.update_chat([line, {"id": 2, "text": "Ham: !kick Griefer"}])
+    # The server manager hands each line over once (review 2026-12-15
+    # pattern 7), so the line skipped in Manual never comes back to run late.
+    mods.update_chat([])
+    assert mods.ran == []
+    mods.update_chat([{"id": 2, "text": "Ham: !kick Griefer"}])
     assert mods.ran == ["Ham: !kick Griefer"]
 
 

@@ -137,6 +137,12 @@ class FakeSession:
 def connected_manager():
     manager = ServerManager()
     manager._session = FakeSession()
+    # Connected with an empty chat window: from here every line is new (the
+    # first window after starting is old chat, review 2026-12-15 pattern 7).
+    manager._apply_chat(())
+    # These tests are about the feed, not about who speaks: no player list
+    # here, so lines from unknown names are not held for one.
+    manager.CHAT_HOLD_SECONDS = 0.0
     return manager
 
 
@@ -273,7 +279,11 @@ def test_own_lines_are_claimed():
     assert own == {"Welcome Kestrel": True, "Kestrel: !ping": False}
 
 
-def test_raw_chat_for_votes_and_heartbeat():
+def test_raw_chat_hands_each_line_on_once():
+    """The raw callback gets NEW lines only (review 2026-12-15 pattern 7: the
+    map vote counter used to re-read the whole window every pass and count
+    old votes).  The 5 s heartbeat re-applies the window, and hands on
+    nothing new."""
     feed, mem, manager, clock, _logs = make_feed()
     raw = []
     manager.set_raw_chat_callback(raw.append)
@@ -282,9 +292,9 @@ def test_raw_chat_for_votes_and_heartbeat():
     feed.step()                                       # unchanged within 5 s: not handed on
     assert raw == ["Kestrel: !1"]
     import time as _t
-    manager._memory_chat_applied = _t.monotonic() - 6  # 5 s on: handed on again, like the poll
+    manager._memory_chat_applied = _t.monotonic() - 6  # 5 s on: the window is applied again
     feed.step()
-    assert raw == ["Kestrel: !1", "Kestrel: !1"]
+    assert raw == ["Kestrel: !1"]                     # ... and nothing in it is new
     assert texts(manager) == ["Kestrel: !1"]
 
 
