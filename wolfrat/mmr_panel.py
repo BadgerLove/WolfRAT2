@@ -14,6 +14,7 @@ from typing import Callable
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QCheckBox, QGroupBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 
+from wolfrat import safe_store
 from wolfrat.mmr_collector import DATABASE_FILE, MatchCollector
 
 SETTINGS_FILE = "wolfrat_matches.json"
@@ -37,21 +38,21 @@ class MatchRecordsPanel(QGroupBox):
         self._timer.start(TICK_MS)
 
     # ---- settings file ----------------------------------------------------------
+    _LABEL = "Match records settings (wolfrat_matches.json)"
+
     def _load(self) -> dict:
-        try:
-            with open(self._path) as f:
-                data = json.load(f)
-            return data if isinstance(data, dict) else {}
-        except (OSError, ValueError):
-            return {}
+        # safe_store (review-1215 17-core pattern 1): BOM-tolerant; a damaged
+        # file is kept as .damaged-<date> and the owner told, never read as
+        # "no settings" and saved over.
+        data = safe_store.load_data(self._path, label=self._LABEL)
+        if "maps_out" in data:          # one wrong value: its own default, not a crash
+            data["maps_out"] = safe_store.str_list(safe_store.pick(data, "maps_out", [], list,
+                                                                    label=self._LABEL))
+        return data
 
     def _save(self) -> None:
-        try:
-            with open(self._path, "w") as f:
-                json.dump({"enabled": self.collector.enabled, "team_play": self.team_play,
-                           "maps_out": self.maps_out}, f, indent=2)
-        except OSError:
-            pass
+        safe_store.save(self._path, {"enabled": self.collector.enabled, "team_play": self.team_play,
+                           "maps_out": self.maps_out}, label=self._LABEL)
 
     def _configure(self) -> None:
         """Tell the collector what goes into the rating."""

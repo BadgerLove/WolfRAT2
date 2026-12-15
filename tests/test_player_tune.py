@@ -19,6 +19,13 @@ G = 70                       # the server Extra
 T0 = 1_700_000_000.0         # wall-clock seconds
 
 
+def _damaged(folder):
+    """The newest kept copy of a broken tune file (safe_store: .damaged-<date>, never written over)."""
+    kept = list(folder.glob(pt.FILE_NAME + ".damaged-*"))
+    assert kept, "no damaged copy kept"
+    return max(kept, key=lambda p: (p.stat().st_mtime_ns, len(p.name), p.name))
+
+
 def _row(name="ez", slot=3, ping=60, center=G, **counts):
     return lc.PlayerTuneRow(slot, name, ping, 0x100 + slot, center_ms=center, **counts)
 
@@ -736,12 +743,11 @@ def test_passers_by_on_the_server_value_are_dropped_after_60_days(tmp_path):
 
 def test_a_broken_file_is_kept_as_bad_and_it_starts_empty(tmp_path):
     path = tmp_path / pt.FILE_NAME
-    bad = tmp_path / (pt.FILE_NAME + ".bad")
     path.write_text("{not json", encoding="utf-8")
     logs = []
     t = pt.PlayerTuner(path, log=logs.append)
-    assert t.players == {} and not path.exists() and bad.read_text(encoding="utf-8") == "{not json"
-    assert "could not be read" in t.problem and "kept as wolfrat_player_tune.json.bad" in t.problem
+    assert t.players == {} and not path.exists() and _damaged(tmp_path).read_text(encoding="utf-8") == "{not json"
+    assert "could not be read" in t.problem and "kept as wolfrat_player_tune.json.damaged-" in t.problem
     assert len(logs) == 1 and logs[0].startswith("Auto-tune per player: ")
     for broken in ({"version": 1, "players": {"ez": {"offset": "lots"}}},
                    {"version": 1, "players": {"ez": {"offset": 30}}},          # not a 20 ms step
@@ -751,12 +757,15 @@ def test_a_broken_file_is_kept_as_bad_and_it_starts_empty(tmp_path):
         path.write_text(json.dumps(broken), encoding="utf-8")
         t = pt.PlayerTuner(path)
         assert t.players == {} and t.problem and not path.exists()
-        assert json.loads(bad.read_text(encoding="utf-8")) == broken
+        assert json.loads(_damaged(tmp_path).read_text(encoding="utf-8")) == broken   # each kept, none written over
     # A file that cannot be read is not what the .v2 copy is for.
     assert not (tmp_path / (pt.FILE_NAME + ".v2")).exists()
-    # It works on from empty and writes a good file again.
+    # It works on from empty and writes a good file again, once the owner has
+    # been shown the message about the damaged file (safe_store, review-1215).
     t.lock("ez", now=T0)
-    assert t.save(now=T0)
+    assert t.save(now=T0) and not path.exists()
+    from wolfrat import safe_store
+    safe_store.mark_shown()
     assert pt.PlayerTuner(path).entry("ez").locked
 
 
@@ -997,7 +1006,8 @@ def test_a_version_2_file_is_brought_to_version_3_once(tmp_path):
     assert more_logs == [] and not again.dirty and not again.problem
     assert {n: e.to_json() for n, e in again.players.items()} == saved["players"]
     assert path.read_bytes() == as_saved and copy.read_bytes() == before
-    assert sorted(p.name for p in tmp_path.iterdir()) == [pt.FILE_NAME, pt.FILE_NAME + ".v2"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == [pt.FILE_NAME, pt.FILE_NAME + ".bak",
+                                                          pt.FILE_NAME + ".v2"]
 
 
 def test_a_version_3_file_is_never_cleaned_up_or_merged_again(tmp_path):
@@ -1087,7 +1097,7 @@ def test_a_move_on_record_without_its_numbers_counts_as_learned_from_nothing(tmp
 
 
 def test_a_version_3_file_keeps_the_recent_shots_and_a_wrong_one_is_a_broken_file(tmp_path):
-    path, bad = tmp_path / pt.FILE_NAME, tmp_path / (pt.FILE_NAME + ".bad")
+    path = tmp_path / pt.FILE_NAME
     t = pt.PlayerTuner(path)
     s = Seat(t, name="Kit")
     s.look(dl=250)
@@ -1118,7 +1128,7 @@ def test_a_version_3_file_keeps_the_recent_shots_and_a_wrong_one_is_a_broken_fil
         data["players"]["Kit"]["window_up_wins"] = wrong
         path.write_text(json.dumps(data), encoding="utf-8")
         broken = pt.PlayerTuner(path)
-        assert broken.players == {} and not path.exists() and bad.exists()
+        assert broken.players == {} and not path.exists() and _damaged(tmp_path).exists()
         assert "window_up_wins is not a number" in broken.problem
     # A count below 0 there is read as 0, like a score.
     data["players"]["Kit"]["window_up_wins"] = -5

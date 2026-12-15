@@ -14,6 +14,7 @@ from PyQt6.QtWidgets import (QCheckBox, QFileDialog, QGroupBox, QHBoxLayout, QLa
                              QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
 from wolfrat import client_patcher as C
+from wolfrat import safe_store
 from wolfrat import server_patches as sp
 from wolfrat.protocol import wire_log
 from wolfrat.server_patcher import PatchError
@@ -108,19 +109,20 @@ class ClientPatcherPanel(QWidget):
         self.refresh()
 
     # ------------------------------------------------------------------
+    _LABEL = "Client patcher settings (wolfrat_client_patcher.json)"
+
     def _load_path(self) -> str:
-        try:
-            return json.loads(Path(self._settings_file).read_text(encoding="utf-8")).get("exe", "")
-        except (OSError, ValueError, TypeError, AttributeError):
+        # safe_store (review-1215 17-core pattern 1).
+        if self._settings_file is None:
             return ""
+        data = safe_store.load_data(self._settings_file, label=self._LABEL)
+        return safe_store.pick(data, "exe", "", str, label=self._LABEL)
 
     def _save_path(self):
         if self._settings_file is None:
             return
-        try:
-            Path(self._settings_file).write_text(json.dumps({"exe": self.path}), encoding="utf-8")
-        except OSError as exc:
-            wire_log(f"[PATCHER] could not remember the client exe: {exc}")
+        if not safe_store.save(self._settings_file, {"exe": self.path}, label=self._LABEL, indent=None):
+            wire_log("[PATCHER] could not remember the client exe (the log says why)")
 
     def _choose(self):
         start = os.path.dirname(self.path) if self.path else ""

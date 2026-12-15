@@ -44,6 +44,7 @@ import threading
 import time
 
 from wolfrat import manual_mode
+from wolfrat import safe_store
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Callable, Optional, Sequence
@@ -113,7 +114,8 @@ class MapRule:
         if not map_key(match):
             return None
         weapons = {}
-        for name, word in (data.get("weapons") or {}).items():
+        given = data.get("weapons")
+        for name, word in (given.items() if isinstance(given, dict) else ()):
             word = str(word).upper()
             if word in WeaponMode.__members__:
                 weapons[str(name)] = word
@@ -137,30 +139,54 @@ class MapWeaponsConfig:
 
     @classmethod
     def from_json(cls, data: dict) -> "MapWeaponsConfig":
-        config = cls(enabled=bool(data.get("enabled", False)))
+        # One wrong value or rule costs only itself, never every rule
+        # (review-1215 05-missions B11, 07-weapons).
+        config = cls(enabled=safe_store.pick(data, "enabled", False, bool, label=LABEL))
         no_rule = data.get("no_rule")
-        config.no_rule = no_rule if no_rule in NO_RULE_LABELS else NO_RULE_ALL_YES
-        for item in data.get("rules") or ():
-            rule = MapRule.from_json(item) if isinstance(item, dict) else None
+        config.no_rule = no_rule if isinstance(no_rule, str) and no_rule in NO_RULE_LABELS else NO_RULE_ALL_YES
+        rules = data.get("rules")
+        for item in (rules if isinstance(rules, list) else ()):
+            try:
+                rule = MapRule.from_json(item) if isinstance(item, dict) else None
+            except Exception:
+                rule = None
             if rule is not None:
                 config.rules.append(rule)
         return config
 
 
+LABEL = "Map Weapons rules (wolfrat_map_weapons.json)"
+
+
 def load_config(path: str) -> MapWeaponsConfig:
-    try:
-        with open(path, encoding="utf-8") as handle:
-            return MapWeaponsConfig.from_json(json.load(handle))
-    except (OSError, ValueError, TypeError, AttributeError):
-        return MapWeaponsConfig()
+    # safe_store (review-1215 17-core pattern 1): BOM-tolerant; a damaged file
+    # is kept aside and the owner told, never replaced by an empty one.
+    return MapWeaponsConfig.from_json(safe_store.load_data(path, label=LABEL))
 
 
-def save_config(path: str, config: MapWeaponsConfig) -> None:
-    """Write the new file first, then swap it in."""
-    temp = path + ".tmp"
-    with open(temp, "w", encoding="utf-8") as handle:
-        json.dump(config.to_json(), handle, indent=1)
-    os.replace(temp, path)
+def _merge(base, disk, ours):
+    """Two WolfRATs on one folder (07-weapons): rules merge map by map."""
+    if not isinstance(disk, dict):
+        return ours
+    out = safe_store.merge3({k: v for k, v in (base or {}).items() if k != "rules"},
+                            {k: v for k, v in disk.items() if k != "rules"},
+                            {k: v for k, v in ours.items() if k != "rules"})
+    rule_key = lambda r: map_key(str(r.get("match") or "")) if isinstance(r, dict) else None  # noqa: E731
+    out["rules"] = safe_store.merge_lists((base or {}).get("rules") or [],
+                                          disk.get("rules") if isinstance(disk.get("rules"), list) else [],
+                                          ours["rules"], rule_key)
+    return out
+
+
+def save_config(path: str, config: MapWeaponsConfig) -> bool:
+    """Write safely (temp file + swap, .bak kept).  False = not written (logged);
+    never raises (a failed save gave the crash box, 05-missions B11).  The other
+    copy's rules, if a second WolfRAT changed the file, are taken in."""
+    def adopt(merged):
+        other = MapWeaponsConfig.from_json(merged)
+        config.enabled, config.no_rule = other.enabled, other.no_rule
+        config.rules[:] = other.rules
+    return safe_store.save(path, config.to_json(), label=LABEL, indent=1, merge=_merge, adopt=adopt)
 
 
 def rule_for(map_name: Optional[str], rules: Sequence[MapRule]) -> Optional[MapRule]:

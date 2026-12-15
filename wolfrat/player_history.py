@@ -38,24 +38,39 @@ class PlayerRecord:
     @classmethod
     def from_json(cls, data: dict) -> "PlayerRecord":
         rec = cls(str(data.get("name", "")))
-        for ip, meta in (data.get("ips") or {}).items():
+        ips = data.get("ips")
+        for ip, meta in (ips.items() if isinstance(ips, dict) else ()):
             try:
                 rec.ips[str(ip)] = [int(meta[0]), float(meta[1])]
             except (TypeError, ValueError, IndexError):
                 continue
-        rec.first_seen = float(data.get("first_seen") or 0.0)
-        rec.last_seen = float(data.get("last_seen") or 0.0)
-        rec.visits = int(data.get("visits") or 0)
-        for line in data.get("chat") or []:
+        # One bad value costs that value, never the record or the whole file
+        # (review-1215 12-bans 3.7).
+        rec.first_seen = _number(data.get("first_seen"), float)
+        rec.last_seen = _number(data.get("last_seen"), float)
+        rec.visits = _number(data.get("visits"), int)
+        chat = data.get("chat")
+        for line in (chat if isinstance(chat, list) else ()):
             if isinstance(line, list) and len(line) == 2:
-                rec.chat.append([float(line[0]), str(line[1])])
+                try:
+                    rec.chat.append([float(line[0]), str(line[1])])
+                except (TypeError, ValueError):
+                    continue
         return rec
+
+
+def _number(value, kind):
+    try:
+        return kind(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return kind(0)
 
 
 class PlayerHistory:
     def __init__(self):
         self._players: dict[str, PlayerRecord] = {}
         self.dirty = False
+        self.skipped = 0          # unreadable records left out at load
 
     # -- feeding it ----------------------------------------------------------
     def observe(self, players: Iterable[dict], ips: dict, now: float) -> None:
@@ -115,9 +130,14 @@ class PlayerHistory:
     def from_json(cls, data) -> "PlayerHistory":
         history = cls()
         if isinstance(data, dict):
-            for item in data.get("players") or []:
+            players = data.get("players")
+            for item in (players if isinstance(players, list) else ()):
                 if isinstance(item, dict) and item.get("name"):
-                    rec = PlayerRecord.from_json(item)
+                    try:
+                        rec = PlayerRecord.from_json(item)
+                    except Exception:
+                        history.skipped += 1
+                        continue
                     history._players[rec.name.lower()] = rec
         return history
 

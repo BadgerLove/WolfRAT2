@@ -23,6 +23,9 @@ from pathlib import Path
 
 from PyQt6.QtCore import QByteArray
 
+from wolfrat import safe_store
+
+LABEL = "Window size and place (wolfrat_window.json)"
 FILENAME = "wolfrat_window.json"
 
 # Anything smaller than this in the plain fallback fields is taken as junk.
@@ -33,22 +36,16 @@ _MAX_SANE = 20000
 def load(path: str | os.PathLike) -> dict:
     """Read the saved window state; ``{}`` if there is none or it is unreadable."""
 
-    try:
-        with open(path, "r", encoding="utf-8") as handle:
-            data = json.load(handle)
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
+    # safe_store (review-1215 17-core pattern 1): BOM-tolerant, a damaged file
+    # kept aside; nothing worth troubling the owner with beyond the notice.
+    return safe_store.load_data(path, label=LABEL)
 
 
 def save(path: str | os.PathLike, state: dict) -> None:
     """Write the window state (temp file then replace, so a crash can't leave half a file)."""
 
-    path = Path(path)
-    tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(state, handle, indent=2)
-    os.replace(tmp, path)
+    if not safe_store.save(path, state, label=LABEL, backup=False):
+        raise OSError("window size not saved (the log says why)")
 
 
 def capture(window) -> dict:

@@ -18,6 +18,7 @@ from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QCheckBox, QGroupBox, QLabel, QVBoxLayout
 
 from wolfrat import manual_mode
+from wolfrat import safe_store
 from wolfrat.keep_stats import StatsKeeper, status_text
 
 SETTINGS_FILE = "wolfrat_keep_stats.json"
@@ -46,22 +47,18 @@ class KeepStatsPanel(QGroupBox):
         self._timer.start(TICK_MS)
 
     # ---- settings file ----------------------------------------------------------
+    _LABEL = "Restore disconnected stats settings (wolfrat_keep_stats.json)"
+
     def _load(self) -> dict:
-        try:
-            with open(self._path) as f:
-                data = json.load(f)
-            return data if isinstance(data, dict) else {}
-        except (OSError, ValueError):
-            return {}
+        # safe_store (review-1215 17-core pattern 1): BOM-tolerant; a damaged
+        # file is kept as .damaged-<date> and the owner told, never read as
+        # "no settings" and saved over.
+        return safe_store.load_data(self._path, label=self._LABEL)
 
     def _save(self) -> None:
-        try:
-            with open(self._path, "w") as f:
-                json.dump({"enabled": self.keeper.enabled,
+        safe_store.save(self._path, {"enabled": self.keeper.enabled,
                            "team_change": self.keeper.keep_on_team_change,
-                           "hung_copy": self.keeper.hand_over_hung}, f, indent=2)
-        except OSError:
-            pass
+                           "hung_copy": self.keeper.hand_over_hung}, label=self._LABEL)
 
     # ---- UI -------------------------------------------------------------------------
     def _build(self) -> None:
