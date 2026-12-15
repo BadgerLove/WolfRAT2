@@ -279,7 +279,7 @@ def test_500_waits_longer_each_time(tmp_path, hub, monkeypatch):
     for _ in range(3):
         link._next_send = 0.0
         link.outbox.retry_now()
-        before = time.time()
+        before = link.wait_clock()
         link.step()
         waits.append(link._next_send - before)
     assert waits[0] < waits[1] < waits[2] and link.outbox.length() >= 3
@@ -295,7 +295,7 @@ def test_429_waits_as_long_as_the_hub_asks(tmp_path, hub):
     hello_only(link)
     hub.mode = "429"
     link._next_send = 0.0
-    before = time.time()
+    before = link.wait_clock()
     link.step()
     assert 6.5 <= link._next_send - before <= 8.0
     assert link.outbox.length() >= 3
