@@ -63,6 +63,15 @@ _HELP = (
 
 _HELP_SHORT = "WolfRAT's own ban list - by name or IP, removed on sight. Hover here for how it works."
 
+
+def _fit(text: str, limit: int = MAX_CHAT_LEN) -> str:
+    """One chat line, cut at a word with '...' when too long - never mid-word (12-bans 3.19)."""
+    text = " ".join(str(text).split())
+    if len(text) <= limit:
+        return text
+    cut = text[:limit - 3].rsplit(" ", 1)[0].rstrip(" -:,")
+    return (cut or text[:limit - 3]) + "..."
+
 _TABLE_STYLE = "QTableWidget { background: #0a0a00; color: #d0c060; gridline-color: #2a2a00; }"
 
 
@@ -287,15 +296,27 @@ class BansTab(QWidget):
         return {"players": safe_store.merge_lists((base or {}).get("players") or [],
                                                   disk.get("players") or [], ours.get("players") or [], key)}
 
-    def save(self) -> None:
+    HISTORY_SAVE_SECONDS = 300      # 'last seen' alone is written at most this often (12-bans 3.8)
+
+    def save(self, force: bool = False) -> None:
         self.verdicts.dirty = False
-        files = (
-            (BANS_FILE, self.bans.to_json(), self._merge_bans, self._adopt_bans),
-            (HISTORY_FILE, self.history.to_json(), self._merge_history, self._adopt_history),
-            (CHECKS_FILE, {"config": self.checks.to_json(), "cache": self.verdicts.to_json()}, None, None),
-            (IDLE_FILE, self.idle_cfg.to_json(), None, None),
-        )
-        for name, payload, merge, adopt in files:
+        # The history (up to 5,000 names x 200 chat lines) is the one big file: it goes
+        # out at once for a real change (a new name, visit, address or chat line), and
+        # otherwise every HISTORY_SAVE_SECONDS while players are on, and at close.
+        mono = time.monotonic()
+        history_due = (force or getattr(self.history, "important", True)
+                       or mono - getattr(self, "_history_saved_at", -1e9) >= self.HISTORY_SAVE_SECONDS)
+        files = [
+            (BANS_FILE, lambda: self.bans.to_json(), self._merge_bans, self._adopt_bans),
+            (CHECKS_FILE, lambda: {"config": self.checks.to_json(), "cache": self.verdicts.to_json()}, None, None),
+            (IDLE_FILE, lambda: self.idle_cfg.to_json(), None, None),
+        ]
+        if history_due:
+            files.insert(1, (HISTORY_FILE, lambda: self.history.to_json(), self._merge_history,
+                             self._adopt_history))
+            self._history_saved_at = mono
+        for name, build, merge, adopt in files:
+            payload = build()
             if not safe_store.save(self._file(name), payload, label=self._LABELS[name], indent=None,
                                    merge=merge, adopt=adopt):
                 if safe_store.is_locked(self._file(name)):
@@ -307,7 +328,14 @@ class BansTab(QWidget):
                     self.log(f"Could not save {name}: the file is busy or can't be written "
                              f"(another program may have it open)")
         self._dirty = False
-        self.history.dirty = False
+        if history_due:
+            self.history.dirty = False
+            self.history.important = False
+
+    def shutdown(self) -> None:
+        """At close: write anything still waiting (the history's 'last seen' times)."""
+        if self._dirty or self.history.dirty or self.verdicts.dirty:
+            self.save(force=True)
 
     # ---- UI ------------------------------------------------------------------
     @staticmethod
@@ -330,6 +358,7 @@ class BansTab(QWidget):
         self.pages.addTab(self._scrolling(self._build_checks_page()), "Connection checks")
         self.pages.addTab(self._scrolling(self._build_idle_page()), "Idle kick")
         self.log_text = QPlainTextEdit(); self.log_text.setReadOnly(True)
+        self.log_text.setMaximumBlockCount(1000)       # never grows for ever (12-bans 3.24)
         self.log_text.setMaximumHeight(56)
         self.log_text.setStyleSheet("font-family: Consolas, monospace; font-size: 9pt; background-color: #0a0a00; "
                                     "color: #a89830; border: 1px solid #3a3a00;")
@@ -420,7 +449,9 @@ class BansTab(QWidget):
         add_row.addWidget(QLabel("For:")); add_row.addWidget(self.add_expiry); add_row.addWidget(self.add_btn)
         list_layout.addLayout(add_row)
         self.announce_cb = QCheckBox("Tell the server in chat when a banned player is removed")
-        self.announce_cb.setChecked(True)
+        # Remembered (12-bans 3.15): kept in wolfrat_ip_checks.json with the other page settings.
+        self.announce_cb.setChecked(getattr(self.checks, "announce_removals", True))
+        self.announce_cb.toggled.connect(self._announce_toggled)
         list_layout.addWidget(self.announce_cb)
         splitter.addWidget(list_box)
         splitter.setStretchFactor(0, 1); splitter.setStretchFactor(1, 2)
@@ -475,7 +506,14 @@ class BansTab(QWidget):
             self.save()
 
     def _idle_exempt(self) -> set:
+        # The whole whitelist, as the page promises: addresses, ranges and wildcard
+        # names too, not only plain names (12-bans 3.9).
+        now = self._clock()
         names = {e.value.lower() for e in self.bans.whitelist if e.kind == KIND_NAME}
+        for player in self._online:
+            name = str(player.get("name", ""))
+            if name and br.find_match(self.bans.whitelist, name, self._ips.get(name, "") or "", now):
+                names.add(name.lower())
         if self.idle_cfg.exempt_mods:
             try:
                 names |= {str(n).lower() for n in self._mods()}
@@ -756,8 +794,14 @@ class BansTab(QWidget):
             return                       # Manual mode: nobody is removed automatically
         now = self._clock()
         present = set()
+        counts: dict = {}
+        for player in self._online:
+            key = str(player.get("name", "")).lower()
+            counts[key] = counts.get(key, 0) + 1
         for player in self._online:
             name = str(player.get("name", ""))
+            if counts.get(name.lower(), 0) > 1:
+                continue                 # two players, one name: whose address? (12-bans 3.10)
             ip = self._ips.get(name, "")
             if not ip or ip_checks.is_private(ip):
                 continue
@@ -789,7 +833,8 @@ class BansTab(QWidget):
             except Exception as exc:
                 self.log(f"Punt failed for {name}: {exc}")
             if self.announce_cb.isChecked():
-                self._announce(f"{name} removed - {outcome.reason}"[:MAX_CHAT_LEN])
+                # Never the provider or country in public (12-bans 3.20): the log has them.
+                self._announce(_fit(f"{name} removed - connection check"))
         self._check_acted = {k: t for k, t in self._check_acted.items() if k in present}
 
     def _build_whitelist_page(self):
@@ -893,8 +938,13 @@ class BansTab(QWidget):
                 text = f"{removal.name} removed - banned"
                 if removal.entry.reason:
                     text += f": {removal.entry.reason}"
-                self._announce(text[:MAX_CHAT_LEN])
+                self._announce(_fit(text))            # cut at a word, never mid-word (12-bans 3.19)
             self._dirty = True
+        unsure = getattr(self.enforcer, "unsure", [])
+        if unsure and unsure != getattr(self, "_unsure_said", None):
+            self.log("Two players share the name " + ", ".join(unsure) + ": their addresses can't be told "
+                     "apart, so address bans and connection checks are not acted on for them")
+        self._unsure_said = unsure
 
     def on_chat(self, messages: list) -> None:
         """Player history: what each player said, from the NEW chat lines.
@@ -926,7 +976,9 @@ class BansTab(QWidget):
         added = []
         ip = self.ip_of(name)
         if kind in ("both", KIND_NAME) and name:
-            entry = BanEntry(KIND_NAME, name, reason, added_by or self.admin_name, now, expires, linked=ip)
+            # A real player's name: matched exactly, a '*' in it is a letter (12-bans 3.11).
+            entry = BanEntry(KIND_NAME, name, reason, added_by or self.admin_name, now, expires, linked=ip,
+                             exact=True)
             self.bans.add(entry); added.append(entry)
         if kind in ("both", KIND_IP):
             if ip:
@@ -935,10 +987,13 @@ class BansTab(QWidget):
                 self.bans.add(entry); added.append(entry)
             elif kind == KIND_IP:
                 self.log(f"No IP known for {name} - cannot IP-ban (is the server on this PC?)")
+            else:
+                self.log(f"No IP known for {name} - banned by name only (is the server on this PC?)")
         for entry in added:
             self.log(f"Banned {entry.kind} {entry.value}" + (f" ({entry.linked})" if entry.linked else "")
                      + (f" - {entry.reason}" if entry.reason else "")
                      + f" (by {entry.added_by}, until {br.format_expiry(entry.expires_at)})")
+            self._say_if_whitelisted(entry, now)
         if added and manual_mode.quiet():
             self.log("Manual mode: this WolfRAT is not keeping banned players out. Ask the admin "
                      "of the server's own WolfRAT to add this ban too.")
@@ -961,6 +1016,11 @@ class BansTab(QWidget):
         return len(gone)
 
     # ---- button handlers ----------------------------------------------------------
+    def _announce_toggled(self, checked: bool) -> None:
+        self.checks.announce_removals = bool(checked)
+        self._dirty = True
+        self.save()
+
     def _expiry_code(self, combo: QComboBox) -> str:
         return EXPIRY_CHOICES[combo.currentIndex()][1]
 
@@ -999,19 +1059,48 @@ class BansTab(QWidget):
             except Exception as exc:
                 self.log(f"Punt failed for {name}: {exc}")
 
+    def _say_if_whitelisted(self, entry: BanEntry, now: float) -> None:
+        """12-bans 3.22: a ban the whitelist beats does nothing - say so."""
+        white = self.bans.covering_whitelist(entry, now)
+        if white is not None:
+            self.log(f"Note: {entry.value} is covered by the whitelist ({white.kind} {white.value}), so this "
+                     f"ban does nothing until that whitelist entry is removed")
+
+    def _wide_range_ok(self, value: str) -> bool:
+        """A range wider than a /16 (or 0.0.0.0/0) asks first, naming who it would
+        remove now (12-bans 3.17)."""
+        size = br.ip_pattern_size(value)
+        if size <= br.WIDE_RANGE:
+            return True
+        now = self._clock()
+        hit = [str(p.get("name", "")) for p in self._online
+               if br.ip_matches(value, self._ips.get(str(p.get("name", "")), "") or "")
+               and br.find_match(self.bans.whitelist, str(p.get("name", "")),
+                                 self._ips.get(str(p.get("name", "")), "") or "", now) is None]
+        who = (" It would remove " + ", ".join(hit[:8]) + (" and more" if len(hit) > 8 else "") + " now."
+               if hit else "")
+        return table_selection.confirm(
+            self, "Ban a wide range",
+            f"{value} covers {size:,} addresses.{who} Ban it anyway?")
+
     def _add_typed(self):
         value = self.add_value.text().strip()
         if not value:
             return
-        rows = br.parse_import(f"{value} | {self.add_reason.text().strip().replace('|', '/')} | "
-                               f"{self._expiry_code(self.add_expiry) or 'never'}",
-                               now=self._clock(), added_by=self.admin_name)
-        if not rows or rows[0].entry is None:
-            self.log(f"Not added: {rows[0].problem if rows else 'nothing to add'}")
+        # The box holds ONE value: a clan tag like [FMJ]Troll or #1Sniper is a name, not a
+        # comment or a section (12-bans 3.12).
+        row = br.parse_single(value, self.add_reason.text().strip(), self._expiry_code(self.add_expiry) or "never",
+                              now=self._clock(), added_by=self.admin_name, wide_ok=True)
+        if row.entry is None:
+            self.log(f"Not added: {row.problem}")
             return
-        self.bans.add(rows[0].entry)
-        e = rows[0].entry
+        if row.entry.kind == KIND_IP and not self._wide_range_ok(row.entry.value):
+            self.log(f"Not added: {row.entry.value} (a wide range, not confirmed)")
+            return
+        self.bans.add(row.entry)
+        e = row.entry
         self.log(f"Banned {e.kind} {e.value}" + (f" - {e.reason}" if e.reason else ""))
+        self._say_if_whitelisted(e, self._clock())
         self.add_value.clear(); self.add_reason.clear()
         self._dirty = True
         self._refresh_ban_table(); self.save()
@@ -1067,8 +1156,17 @@ class BansTab(QWidget):
         dialog = ImportDialog(self._clock(), self.admin_name, self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
-        new = sum(1 for entry in dialog.entries() if self.bans.add(entry))
-        total = len(dialog.entries())
+        wide = [e.value for e in dialog.entries() if e.kind == KIND_IP and br.ip_pattern_size(e.value) > br.WIDE_RANGE]
+        if wide and not table_selection.confirm(
+                self, "Import wide ranges",
+                f"{len(wide)} line(s) ban a range wider than 65,536 addresses ({', '.join(wide[:4])}"
+                f"{' ...' if len(wide) > 4 else ''}). Import them too? (No = import the rest)"):
+            self.log("Wide ranges left out of the import: " + ", ".join(wide))
+            entries = [e for e in dialog.entries() if e.value not in wide]
+        else:
+            entries = dialog.entries()
+        new = sum(1 for entry in entries if self.bans.add(entry))
+        total = len(entries)
         self.log(f"Imported {total} entr{'y' if total == 1 else 'ies'} ({new} new, {total - new} updated).")
         self._dirty = True
         self._refresh_ban_table(); self.save()
@@ -1088,13 +1186,13 @@ class BansTab(QWidget):
         value = self.white_value.text().strip()
         if not value:
             return
-        rows = br.parse_import(f"{value} | {self.white_note.text().strip().replace('|', '/')}",
-                               now=self._clock(), added_by=self.admin_name)
-        if not rows or rows[0].entry is None:
-            self.log(f"Not added: {rows[0].problem if rows else 'nothing to add'}")
+        row = br.parse_single(value, self.white_note.text().strip(), "never", now=self._clock(),
+                              added_by=self.admin_name, wide_ok=True)     # one value (12-bans 3.12)
+        if row.entry is None:
+            self.log(f"Not added: {row.problem}")
             return
-        self.bans.add(rows[0].entry, whitelist=True)
-        self.log(f"Whitelisted {rows[0].entry.kind} {rows[0].entry.value}")
+        self.bans.add(row.entry, whitelist=True)
+        self.log(f"Whitelisted {row.entry.kind} {row.entry.value}")
         self.white_value.clear(); self.white_note.clear()
         self._dirty = True
         self._refresh_white_table(); self.save()
@@ -1233,9 +1331,25 @@ class BansTab(QWidget):
         self.copy_unblock_btn.setEnabled(is_ip)
         self.remove_btn.setEnabled(entry is not None)
 
+    CLOCK_JUMP_SECONDS = 3600
+
+    def _clock_jumped(self) -> bool:
+        """True while the PC's clock has lately jumped by more than an hour against
+        the steady clock: ended bans are then kept, not deleted (12-bans 3.14: a
+        clock 400 days ahead for one tick wiped every timed ban)."""
+        wall, steady = self._clock(), time.monotonic()
+        last = getattr(self, "_clock_seen", None)
+        self._clock_seen = (wall, steady)
+        if last is not None and abs((wall - last[0]) - (steady - last[1])) > self.CLOCK_JUMP_SECONDS:
+            self._purge_paused_until = steady + 86400
+            self.log("The PC's clock jumped - ended bans are kept for a day before any is taken off")
+        return steady < getattr(self, "_purge_paused_until", 0.0)
+
     def _housekeeping(self):
         self._retry_locked()
-        gone = self.bans.purge_expired(self._clock())
+        if self.verdicts.prune(self._clock()):         # 12-bans 3.23: old look-ups go
+            self._dirty = True
+        gone = 0 if self._clock_jumped() else self.bans.purge_expired(self._clock())
         if gone:
             self.log(f"{gone} expired ban(s) dropped off the list")
             self._dirty = True

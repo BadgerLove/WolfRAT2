@@ -13099,6 +13099,8 @@ class MainWindow(QMainWindow):
             ("web server", self.web_server.stop),
             ("stats database", self.stats_store.close),
             ("career database", self.career_panel.shutdown),
+            # the player history's 'last seen' times (written every 5 min, 12-bans 3.8)
+            ("bans and player history", self.bans_tab.shutdown),
             # what auto-tune per player has learned (saved at most once a minute)
             ("lag comp auto-tune", self.lag_comp_panel.shutdown),
             # its worker thread (17-core fault 22: close() had no caller)

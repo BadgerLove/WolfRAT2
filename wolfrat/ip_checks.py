@@ -47,6 +47,9 @@ class ChecksConfig:
     country_mode: str = COUNTRY_OFF
     countries: list = field(default_factory=list)   # ISO codes, upper case
     action_country: int = ACTION_KICK
+    # The Ban list page's "Tell the server in chat when a banned player is removed"
+    # (kept here so it survives a restart, 12-bans 3.15).
+    announce_removals: bool = True
 
     def to_json(self) -> dict:
         return asdict(self)
@@ -57,6 +60,7 @@ class ChecksConfig:
         if not isinstance(data, dict):
             return cfg
         cfg.enabled = bool(data.get("enabled", False))
+        cfg.announce_removals = data.get("announce_removals", True) is not False
         cfg.provider = data.get("provider") if data.get("provider") in (PROVIDER_IPAPI, PROVIDER_PROXYCHECK) else PROVIDER_IPAPI
         cfg.api_key = str(data.get("api_key") or "")
         cfg.action_proxy = _clamp_action(data.get("action_proxy"), ACTION_KICK)
@@ -208,7 +212,7 @@ def lookup_proxycheck(ip: str, api_key: str = "", fetch: Callable[[str], dict] =
         return Verdict(ip, now, source="proxycheck", error="no answer for this address")
     kind = str(row.get("type") or "")
     is_proxy = str(row.get("proxy") or "").lower() == "yes"
-    hosting = kind.lower() in ("hosting", "business") and not is_proxy and kind.lower() == "hosting"
+    hosting = kind.lower() == "hosting" and not is_proxy
     return Verdict(ip, now, proxy=is_proxy, hosting=hosting, kind=kind if is_proxy else "",
                    country=str(row.get("isocode") or ""), country_name=str(row.get("country") or ""),
                    region=str(row.get("region") or ""), provider=str(row.get("provider") or ""), source="proxycheck")
@@ -245,6 +249,16 @@ class VerdictCache:
     def forget(self, ip: str) -> None:
         if self._by_ip.pop(ip, None) is not None:
             self.dirty = True
+
+    KEEP_SECONDS = 8 * 86400     # a verdict is used for 7 days; older ones are dropped (12-bans 3.23)
+
+    def prune(self, now: float) -> int:
+        old = [ip for ip, v in self._by_ip.items() if now - float(v.checked_at or 0) > self.KEEP_SECONDS]
+        for ip in old:
+            del self._by_ip[ip]
+        if old:
+            self.dirty = True
+        return len(old)
 
     def to_json(self) -> dict:
         return {"verdicts": [v.to_json() for v in self._by_ip.values()]}

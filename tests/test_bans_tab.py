@@ -143,6 +143,12 @@ def test_expired_entries_drop_off_in_housekeeping(tmp_path):
     rig = Rig(tmp_path)
     rig.tab.bans.add(br.BanEntry("name", "Troll", added_at=NOW, expires_at=NOW + 10))
     rig.now = NOW + 11
+    rig.tab._clock_seen = (rig.now, __import__("time").monotonic())   # no clock jump seen
+    rig.tab._housekeeping()
+    assert len(rig.tab.bans.entries) == 1           # ended, but kept a day (12-bans 3.14)
+    assert rig.tab.bans.check("Troll", "", rig.now) is None             # and it lets him in
+    rig.now = NOW + 10 + 86400 + 1
+    rig.tab._clock_seen = (rig.now, __import__("time").monotonic())
     rig.tab._housekeeping()
     assert rig.tab.bans.entries == [] and "expired" in rig.logged[-1]
 
@@ -244,7 +250,7 @@ def test_vpn_is_kicked_once_per_visit_and_the_verdict_shows_in_the_table(tmp_pat
     rig.tab._on_verdict(ic.Verdict("198.51.100.92", rig.now, country="GB", provider="Zen"))
     rig.tab._on_verdict(ic.Verdict("5.6.7.8", rig.now, proxy=True, kind="VPN", country="DE", provider="NordVPN"))
     assert rig.punts == [("Troll", "Kicked: VPN connection (NordVPN)")]
-    assert rig.said == ["Troll removed - VPN connection (NordVPN)"]
+    assert rig.said == ["Troll removed - connection check"]     # no provider in public (12-bans 3.20)
     assert rig.tab.online_table.item(0, 2).text() == "VPN (DE, NordVPN)"
     assert rig.tab.online_table.item(1, 2).text() == "clear (GB, Zen)"
     rig.poll(("Troll", "5.6.7.8"), ("Dale", "198.51.100.92"))          # still there 5 s later: no repeat
