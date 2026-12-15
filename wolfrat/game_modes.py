@@ -61,6 +61,36 @@ def has_teams(game_type: Optional[int], teams_seen=None) -> bool:
     return False
 
 
+def engine_has_no_teams(game_type: Optional[int]) -> bool:
+    """The engine itself only knows teams in game types with the 0x10000 bit
+    (GameEvent_ProcessScoring, Kong L266631-266638): in King of the Hill it scores a
+    kill on your own side as an enemy kill (the kills counter goes up).  Callers that
+    count kills from that counter take such a team kill back out themselves."""
+    return game_type is None or not (game_type & TEAM_BIT)
+
+
+def teams_seen_in_memory(mem, entities, team_offset: int) -> set:
+    """The team bytes of the given entity pointers (best effort; a failed read is skipped)."""
+    seen = set()
+    for entity in entities:
+        if not entity:
+            continue
+        try:
+            seen.add(mem.read(entity + team_offset, 1)[0])
+        except Exception:
+            continue
+    return seen
+
+
+def round_has_teams(game_type: Optional[int], mem, entities, team_offset: int) -> bool:
+    """has_teams() for a memory reader: the team bytes are only read for King of the Hill."""
+    if game_type is None or not has_teams(game_type):
+        return False
+    if game_type & TEAM_BIT:
+        return True
+    return has_teams(game_type, teams_seen_in_memory(mem, entities, team_offset))
+
+
 TEAM_GAME_SQL = "((r.game_type & %d) <> 0 OR r.game_type IN (%s))" % (
     TEAM_BIT, ", ".join(str(int(g)) for g in sorted(TWO_TEAM_EXTRA)))
 
