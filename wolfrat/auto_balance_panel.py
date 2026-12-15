@@ -22,6 +22,7 @@ from typing import Callable, Optional
 from PyQt6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QLabel, QSpinBox, QVBoxLayout, QWidget
 
 from wolfrat import coop_guard
+from wolfrat import game_modes
 from wolfrat import manual_mode
 from wolfrat import chat_speaker
 from wolfrat.auto_balance import (DEFAULT_GAP, DEFAULT_TRIGGER, FAIR_SCORE, MODE_JOINTOPS, MODE_LABELS,
@@ -374,6 +375,10 @@ class AutoBalancePanel(QWidget):
         if game_type is not None and coop_guard.is_coop(game_type):
             return "Paused - co-op map."
         if not self._team_game():
+            if game_type is not None and game_modes.has_teams(game_type):
+                # King of the Hill (0x00001) is two teams (Dale 2026-12-15); whether the automatic
+                # balance should run on it is not decided yet: it does not, as before.
+                return "Paused - WolfRAT's automatic balance does not run on King of the Hill."
             if game_type is None:
                 return ("Paused - not a team game, going by the map's name "
                         f"({self.current_map_source() or 'no map yet'}). WolfRAT can only read the "

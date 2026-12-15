@@ -1977,9 +1977,20 @@ class ServerManager:
             ),
         )
 
+    # A four-team game (kong.c 243910-243914: TDM, TKOTH and Flagball with the team count
+    # set to 4): the admin swap only flips between teams 1 and 2 (kong.c 39047-39048).
+    FOUR_TEAM_REFUSAL = ("This game has more than two teams - WolfRAT only balances "
+                         "Joint Ops and Rebels")
+
+    def _four_teams(self) -> bool:
+        return any(player.team in (3, 4) for player in self.player_entries
+                   if player.server_id != 0)
+
     def mix_teams(self) -> TeamWorkflow:
         if self.swaps_blocked():
             return self._completed_team_workflow(COOP_REFUSAL)
+        if self._four_teams():
+            return self._completed_team_workflow(self.FOUR_TEAM_REFUSAL)
         players = [
             player
             for player in self.player_entries
@@ -2006,6 +2017,21 @@ class ServerManager:
                 targets, session, expected_roster
             )
         )
+        # Said once the moves are done (review 2026-12-15 B17: Balance Teams moved players
+        # without a word).  The line rides beside the result: a refused chat line never
+        # makes moves that were made look failed.
+        to_team = "Rebels" if larger is team_one else "Joint Ops"
+        line = (f"Teams balanced by the admin: "
+                f"{', '.join(player.name for player in moves)} to {to_team}")
+
+        def say_moved(done: Future) -> None:
+            try:
+                if _result_succeeded(done.result()):
+                    self.send_chat(line)
+            except Exception as error:         # the moves stand; only the line is lost
+                wire_log(f"[BALANCE] Balance Teams line not sent: {error}")
+
+        completion.add_done_callback(say_moved)
         return TeamWorkflow(
             tuple(f"Swapping {player.name}" for player in moves),
             completion,
@@ -2015,6 +2041,8 @@ class ServerManager:
         """Randomly shuffle ALL players across both teams."""
         if self.swaps_blocked():
             return self._completed_team_workflow(COOP_REFUSAL)
+        if self._four_teams():
+            return self._completed_team_workflow(self.FOUR_TEAM_REFUSAL)
         all_players = [
             player
             for player in self.player_entries
