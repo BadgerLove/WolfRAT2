@@ -476,3 +476,17 @@ def test_a_rating_thread_still_finishing_after_a_close_does_not_run_on_beside_th
     assert calls[1] is not old and calls[1].is_alive()
     collector._close()
     assert not calls[1].is_alive()
+
+def test_a_long_death_loop_logs_one_line_a_minute_with_the_total():
+    s = logged_sim()
+    s.look([], over=1)
+    deaths = 1
+    s.look([medic(deaths=deaths)])
+    for _ in range(90):                                   # 90 s of the loop, 46 deaths a second
+        deaths += 46
+        s.look([medic(deaths=deaths)])
+    s.look([medic(deaths=deaths)], over=1)
+
+    lines = [line for line in s.lines if 'not counted' in line]
+    assert deaths_kept(s) == 1
+    assert len(lines) == 2 and lines[-1].endswith('%d left out so far' % (46 * 61))

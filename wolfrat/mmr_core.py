@@ -184,6 +184,7 @@ class Tracker:
         # GONE_SECONDS): when the same round is found under way again, only what was gained
         # since is counted, never the whole board a second time (04-players fault 22).
         self.carry = None
+        self.dropped = {}          # name_lower -> [deaths left out, time of the last log line] (death loop)
 
     # ---- rounds ----------------------------------------------------------------------------------
 
@@ -392,7 +393,7 @@ class Tracker:
             gained = [a - b for a, b in zip(now, last)]
             restored = self._restored(name_lower, gained, frame.t)
             if looked is not None:
-                self._cap_deaths(p.name, gained, frame.t - looked)
+                self._cap_deaths(p.name, gained, frame.t - looked, frame.t)
             if not p.team or p.spectator:
                 # team 0 = a spectator (kong.c 243877); the spectator flag the server's own alive
                 # count skips (Game_CountAlivePlayersPerTeam @0x5001C0) is taken the same way, so
@@ -431,17 +432,22 @@ class Tracker:
             if name_lower and any(raw[d - 1] for d in ONLY_UP):
                 r['saved'][name_lower] = {'raw': raw, 'until': frame.t + 3600.0, 'back': None}
 
-    def _cap_deaths(self, name, gained, gap):
+    def _cap_deaths(self, name, gained, gap, t):
         """Never credit a jump of the death counter that no real player can make in ``gap``
         seconds (the spawn death loop, 2026-12-13: +414 and +636 in minutes).  The jump is
         not counted at all; the baseline still moves on to the new value (the caller has set
-        it), so the next look starts clean.  One line in the log names it."""
+        it), so the next look starts clean.  The log names it, one line a minute per player
+        with the total left out so far (as career.py)."""
         index = NAMED['deaths'] - 1
         jump = gained[index]
         if jump > max_deaths(gap):
             gained[index] = 0
-            self.log('deaths of %s jumped by %d in %.1f s: not counted (no player can die that often; '
-                     'a spawn death loop?)' % (name, jump, gap))
+            dropped = self.dropped.setdefault(name.lower(), [0, None])
+            dropped[0] += jump
+            if dropped[1] is None or t - dropped[1] >= 60.0:
+                dropped[1] = t
+                self.log('deaths of %s jumped by %d in %.1f s: not counted (no player can die that often; '
+                         'a spawn death loop?) - %d left out so far' % (name, jump, gap, dropped[0]))
 
     def _restored(self, name_lower, gained, t):
         """WolfRAT has just written a leaver's old stats back: take them off what was 'gained' this second.
