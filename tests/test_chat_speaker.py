@@ -373,3 +373,43 @@ def test_a_second_vote_starts_empty(voting):
     open_vote(tab)                                    # !startvote / Start Vote Now again
     server._apply_chat(("Alice: !2", "Bob: !2"))      # the old lines are still in the window
     assert tab._votes == {}
+
+
+# ---- auto-balance volunteers and the Bans history on the real chat path ---------------
+
+def test_an_old_volunteer_line_is_never_counted_again(tmp_path):
+    """04-players fault 27: after ~2,500 lines an old !1 came back as new."""
+    from tests.test_auto_balance import Rig as BalanceRig, roster
+    from wolfrat import auto_balance as ab
+    rig = BalanceRig(tmp_path)
+    rig.choose(ab.MODE_WOLFRAT)
+    players = roster(6, 4)
+    manager = ServerManager()
+    manager.players = players
+    manager.set_callbacks(on_chat=rig.panel.on_chat)
+    manager._apply_chat(())
+    manager._apply_chat(("Blue2: !1",))                    # typed long before any warning
+    rig.poll(players)
+    rig.poll(players, ab.SETTLE_SECONDS)                    # the warning starts
+    for _ in range(3):
+        manager._apply_chat(("Blue2: !1",))                # still in the server's window
+    assert not any("volunteered" in line for line in rig.said)
+    manager._apply_chat(("Blue2: !1", "Blue4: !1", "Blue3: " + "W" * 40, "  Blue5: !1"))
+    assert [line for line in rig.said if "volunteered" in line] == ["Blue4 volunteered to join Rebels"]
+
+
+def test_bans_history_records_each_line_once_under_the_real_speaker(tmp_path):
+    """12-bans 3.16: the same window polled again recorded old lines again."""
+    from tests.test_bans_tab import Rig as BansRig
+    rig = BansRig(tmp_path)
+    rig.poll(("Troll", "5.6.7.8"), ("Ham", "1.2.3.4"))
+    manager = ServerManager()
+    manager.players = [{"id": "1", "name": "Troll"}, {"id": "2", "name": "Ham"}]
+    manager.set_callbacks(on_chat=rig.tab.on_chat)
+    manager._apply_chat(())
+    window = ("Troll: u all suck", "Troll: " + "W" * 40, "  Ham: wrapped tail")
+    for _ in range(5):
+        manager._apply_chat(window)
+    troll = [text for _when, text in rig.tab.history.get("Troll").chat]
+    assert troll == ["u all suck", "W" * 40 + " Ham: wrapped tail"]
+    assert list(rig.tab.history.get("Ham").chat) == []
