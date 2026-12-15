@@ -75,7 +75,7 @@ def for_admin(text: str, extended: bool, keep: bool = False) -> str:
         return text
     if extended:
         return announce_lines.tidy(text)
-    return " ".join(chat_markup.visible(text).split())
+    return chat_markup.visible(text)          # the splitter squeezes the spaces
 
 
 def for_helper(text: str) -> Optional[str]:
