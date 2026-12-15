@@ -36,7 +36,9 @@ from .admin_commands import (
 from . import chat_out, wire_text
 from .coop_guard import REFUSAL as COOP_REFUSAL
 from .admin_session import (
+    BadCredentialError,
     CommandResult,
+    LoginRejectedError,
     RawResult,
     RequestPriority,
     RetailAdminSession,
@@ -302,6 +304,11 @@ class ServerManager:
         # (the Server tab sets it; False again when he connects).
         self.connect_refused = False
         self.disconnected_on_purpose = False
+        # The last connect failed because the server did not accept the
+        # admin user name / password (or they can never work): the Server
+        # tab stops auto-reconnect instead of writing them into the server's
+        # admin log every 30 s for ever (review 2026-12-15, Server 8).
+        self.login_rejected = False
 
     @property
     def proto(self) -> _ProtocolView:
@@ -374,6 +381,7 @@ class ServerManager:
 
     def connect(self, host, port=4000, username="", password=""):
         generation = self.disconnect()
+        self.login_rejected = False
         with self._lock:
             if self._closed:
                 return False, "Connection failed: server manager is closed"
@@ -406,6 +414,11 @@ class ServerManager:
             if not self._connection_is_current(session, generation):
                 session.close()
                 return False, "Connection failed: connection was cancelled"
+            # From here a drop ends this session: the Server tab reconnects
+            # (new session, Manual mode, polls), nothing logs in behind it.
+            stay_down = getattr(session, "stay_down_after_drop", None)
+            if stay_down is not None:
+                stay_down()
             with self._lock:
                 # Log the full picture once per connection.
                 self._wire_seen.clear()
@@ -439,6 +452,7 @@ class ServerManager:
             if session is not None:
                 session.close()
             self.connect_refused = _connect_refused(error)
+            self.login_rejected = isinstance(error, (LoginRejectedError, BadCredentialError))
             self._log(f"Connection failed: {error}")
             return False, f"Connection failed: {error}"
 
@@ -658,6 +672,19 @@ class ServerManager:
                 return
             for reply in result.replies:
                 self._log(f"<< {_redact_setting_lines(reply)}")
+        if result.accepted and _raw_may_change_lists(result.command):
+            # A typed console change (MISSION REMOVE 3, PLAYER KICK 5 ...)
+            # shifts rows the tabs hold.  Re-read the lists now instead of
+            # at the next 5 s poll, so a click right after acts on the new
+            # rows (review 2026-12-15, pattern 8).
+            self._refresh_after_raw_change()
+
+    def _refresh_after_raw_change(self) -> None:
+        for refresh in (self.refresh_missions, self.refresh_players):
+            try:
+                refresh(quiet=True)
+            except Exception as error:      # disconnected meanwhile: the poll catches up
+                self._log(f"__QUIET__refresh after a console command failed: {error}")
 
     def _operation_failed(self, error: Exception) -> None:
         self._log(f"Admin operation failed: {error}")
@@ -2134,9 +2161,15 @@ class ServerManager:
         # generation, so ServerManager.is_connected becomes False. Without it
         # the UI reconnect tick sees is_connected == True and refuses to
         # reconnect, stranding the client silently.
-        self.disconnect()
-        if self._on_disconnect_ui:
-            self._on_disconnect_ui()
+        try:
+            self.disconnect()
+        except Exception as error:
+            # (a worker stuck past the close wait) - the UI must still hear
+            # about it, or it shows Connected and never reconnects (core 16).
+            self._log(f"Disconnect after the stale watchdog failed: {error}")
+        finally:
+            if self._on_disconnect_ui:
+                self._on_disconnect_ui()
 
     def _poll_tick(
         self,
@@ -2509,6 +2542,18 @@ def _shuffle_moves(
         ]
         return tuple(as_is if len(as_is) <= len(flipped) else flipped)
     return ()
+
+
+_RAW_LIST_READS = {("MISSION", "LIST"), ("MISSION", "AVAILABLE"), ("PLAYER", "LIST")}
+
+
+def _raw_may_change_lists(command: str) -> bool:
+    """True for a typed console command that can move rows in the player
+    list or the map list (any MISSION / PLAYER command but the list reads)."""
+    words = str(command or "").upper().split()
+    if len(words) < 2 or words[0] not in ("MISSION", "PLAYER"):
+        return False
+    return (words[0], words[1]) not in _RAW_LIST_READS
 
 
 def _result_succeeded(result: object) -> bool:

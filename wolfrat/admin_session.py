@@ -11,9 +11,11 @@ from collections import deque
 from concurrent.futures import Future, InvalidStateError
 from dataclasses import dataclass, field
 from enum import IntEnum
+import select
 import socket
 import struct
 import threading
+import time
 from typing import Callable, Protocol
 
 from . import server_process
@@ -42,7 +44,40 @@ class RetailProtocolError(AdminSessionError):
 
 
 class StaleIdentityError(AdminSessionError):
-    """A mutation targets a record superseded by a newer retail query."""
+    """A mutation targets a record superseded by a newer retail query.
+
+    The session no longer raises this (the revision check was switched off
+    in v2.5.0, c8e8a6a: every 5 s poll made every held row 'stale').  The
+    protection lives in protocol.py: a player by id + name, a queue row by
+    index + file.  Kept because the live audit (live_retail.py) still names
+    it."""
+
+
+class RequestNotSentError(AdminSessionError):
+    """The request never reached the server: safe to send again.
+
+    Queued requests used to fail with the error of the one in flight
+    ("timed out"), so a caller could not tell 'never sent' from 'sent, and
+    it may have happened' (review 2026-12-15, core fault 20)."""
+
+
+class StrayReplyError(RequestNotSentError):
+    """Bytes were waiting before a command was sent: an answer nobody asked
+    for.  Every later answer would reach the wrong caller, so the link is
+    dropped and opened again (core review: proven on a fake server; the
+    retail engine answers only commands, kong.c CAdminServer_SendResponse)."""
+
+
+class LoginRejectedError(AdminSessionError):
+    """The server did not accept the admin user name / password.
+
+    JO answers a good login at once and sends nothing at all for a bad one
+    (kong.c CAdminServer_HandleLogin @0x405870, L39999-40053; its caller at
+    L40872 ignores the failure), so a bad login shows as no reply."""
+
+
+class BadCredentialError(ValueError):
+    """A user name or password the game's login can never take."""
 
 
 class RequestPriority(IntEnum):
@@ -145,6 +180,22 @@ class SocketTransport:
         sock.settimeout(timeout)
         return sock.recv(size)
 
+    def pending_bytes(self) -> bool:
+        """True when the server has sent bytes nobody has read yet.  A
+        closed or reset socket is False here: the send then fails the
+        normal way."""
+        with self._lock:
+            sock = self._socket
+        if sock is None:
+            return False
+        try:
+            readable, _, _ = select.select([sock], [], [], 0)
+            if not readable:
+                return False
+            return bool(sock.recv(1, socket.MSG_PEEK))
+        except (OSError, ValueError):
+            return False
+
     def close(self) -> None:
         with self._lock:
             self._closed = True
@@ -242,6 +293,8 @@ class RetailAdminSession:
         *,
         transport_factory: Callable[[], ByteTransport] = SocketTransport,
         timeout: float = 15.0,
+        answer_deadline: float | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._validate_credential("username", username)
         self._validate_credential("password", password)
@@ -251,6 +304,19 @@ class RetailAdminSession:
         self._password = password
         self._transport_factory = transport_factory
         self._timeout = timeout
+        # One limit for a whole answer (every frame of it), on top of the
+        # per-read timeout: a server trickling a byte every 14 s held the
+        # link for ever (core fault 21).
+        self._answer_deadline = (
+            float(answer_deadline) if answer_deadline is not None
+            else 2.0 * float(timeout)
+        )
+        self._clock = clock
+        # False once ServerManager owns this session: after a drop it stays
+        # down (requests fail as 'not sent') and the Server tab's reconnect
+        # opens a new session, instead of a chat line or a poll logging in
+        # again behind the tab's back (Server 17).
+        self._relogin = True
         self._condition = threading.Condition()
         self._interactive_requests: deque[_Request] = deque()
         self._background_requests: deque[_Request] = deque()
@@ -269,9 +335,17 @@ class RetailAdminSession:
         try:
             encoded = value.encode("ascii")
         except UnicodeEncodeError as error:
-            raise ValueError(f"{field} must be ASCII") from error
+            raise BadCredentialError(
+                f"{field} must be ASCII: the game's login takes plain English "
+                "letters, digits and signs only") from error
         if len(encoded) > 32:
-            raise ValueError(f"{field} exceeds the 32-byte retail auth field")
+            raise BadCredentialError(
+                f"{field} exceeds the 32-byte retail auth field (32 characters at most)")
+
+    def stay_down_after_drop(self) -> None:
+        """Once logged in, never log in again by itself after a drop."""
+        with self._condition:
+            self._relogin = False
 
     def execute_raw(self, command: str) -> Future:
         spec = raw_command(command)
@@ -292,7 +366,6 @@ class RetailAdminSession:
             priority = RequestPriority(priority)
         except (TypeError, ValueError) as error:
             raise ValueError("unknown retail request priority") from error
-        self._validate_identity(operation)
         future: Future = Future()
         token = (
             (coalesce_key, operation.text, False)
@@ -347,13 +420,6 @@ class RetailAdminSession:
                 if not self._has_observers(request):
                     self._forget_coalesced(request)
                     continue
-            try:
-                self._validate_identity(request.spec)
-            except StaleIdentityError as error:
-                self._settle_exception(request.observers, error)
-                with self._condition:
-                    self._forget_coalesced(request)
-                continue
             generation = None
             try:
                 # Cancellation before a request is committed means no auth or
@@ -363,18 +429,21 @@ class RetailAdminSession:
                         self._forget_coalesced(request)
                         continue
                 generation = self._ensure_authenticated()
-                assert self._transport is not None
+                transport = self._transport
+                assert transport is not None
                 with self._condition:
                     if not self._has_observers(request):
                         self._forget_coalesced(request)
                         continue
+                self._refuse_stray_bytes(transport)
+                with self._condition:
                     # This is the request's commit point. Cancellation after
                     # it cannot retract bytes, so the worker still drains and
                     # applies the reply to preserve stream correlation.
                     request.sent = True
-                self._transport.sendall(self._command_packet(request.spec.text))
+                transport.sendall(self._command_packet(request.spec.text))
                 replies = self._receive_replies(
-                    self._transport, request.spec.reply_policy
+                    transport, request.spec.reply_policy
                 )
                 accepted = (
                     self._accepted(replies)
@@ -474,12 +543,34 @@ class RetailAdminSession:
             except InvalidStateError:
                 pass
 
+    @staticmethod
+    def _refuse_stray_bytes(transport: ByteTransport) -> None:
+        """One command on the wire at a time means nothing is waiting before
+        a send.  If something is, the stream is out of step: drop the link."""
+        probe = getattr(transport, "pending_bytes", None)
+        if probe is None:
+            return
+        try:
+            waiting = bool(probe())
+        except Exception:
+            waiting = False
+        if waiting:
+            raise StrayReplyError(
+                "not sent: the server sent an answer nobody asked for, so the "
+                "link is opened again to keep every answer with its own command"
+            )
+
     def _ensure_authenticated(self) -> int:
         with self._condition:
             if self._closed:
                 raise AdminSessionError("session is closed")
             if self._transport is not None:
                 return self._generation
+            if not self._relogin and self._generation > 0:
+                raise RequestNotSentError(
+                    "not sent: the connection to the server dropped "
+                    "(WolfRAT reconnects by itself)"
+                )
         transport = self._transport_factory()
         with self._condition:
             if self._closed:
@@ -501,9 +592,17 @@ class RetailAdminSession:
                 challenge, self._username, self._password
             )
             transport.sendall(self._frame(auth_payload))
-            login_reply = self._decode_text(self._read_frame(transport))
+            try:
+                login_reply = self._decode_text(self._read_frame(transport))
+            except (TimeoutError, socket.timeout) as error:
+                # The challenge came, the login reply never did: that is
+                # how JO answers a wrong user name or password.
+                raise LoginRejectedError(
+                    "the server did not accept this admin user name / password "
+                    "(no answer to the login)"
+                ) from error
             if "logged in" not in login_reply.lower():
-                raise AdminSessionError(
+                raise LoginRejectedError(
                     login_reply or "server rejected the credentials"
                 )
             with self._condition:
@@ -536,8 +635,15 @@ class RetailAdminSession:
             self._background_requests.clear()
             self._coalesced.clear()
         self._settle_exception(current.observers, error)
+        # Requests still in the queue were never sent: their own error, so a
+        # caller can send them again safely.  Only ``current`` may have
+        # reached the server.
+        not_sent = (
+            error if isinstance(error, RequestNotSentError)
+            else RequestNotSentError(f"not sent: connection lost ({error})")
+        )
         for request in pending:
-            self._settle_exception(request.observers, error)
+            self._settle_exception(request.observers, not_sent)
 
     def _close_generation(self, generation: int | None) -> None:
         with self._condition:
@@ -547,13 +653,14 @@ class RetailAdminSession:
         if transport is not None:
             transport.close()
 
-    def _read_text_frame(self, transport: ByteTransport) -> str:
-        return self._decode_text(self._read_frame(transport))
+    def _read_text_frame(self, transport: ByteTransport, deadline: float | None = None) -> str:
+        return self._decode_text(self._read_frame(transport, deadline))
 
     def _receive_replies(self, transport: ByteTransport, policy) -> tuple[str, ...]:
         replies: list[str] = []
+        deadline = self._clock() + self._answer_deadline
         while not policy.is_complete(replies):
-            replies.append(self._read_text_frame(transport))
+            replies.append(self._read_text_frame(transport, deadline))
         return tuple(replies)
 
     def _apply_snapshot(self, spec: CommandSpec, value: object) -> None:
@@ -569,14 +676,10 @@ class RetailAdminSession:
             if apply is not None:
                 self._snapshot = apply(spec.operation, value)
 
-    def _validate_identity(self, spec: CommandSpec) -> None:
-        # Identity validation is disabled — the JO server doesn't track
-        # revisions and the polling loop refreshes snapshots frequently,
-        # causing false "stale identity" rejections on valid commands.
-        return
-
-    def _read_frame(self, transport: ByteTransport) -> bytes:
-        header = self._recv_exact(transport, HEADER_SIZE)
+    def _read_frame(self, transport: ByteTransport, deadline: float | None = None) -> bytes:
+        if deadline is None:
+            deadline = self._clock() + self._answer_deadline
+        header = self._recv_exact(transport, HEADER_SIZE, deadline)
         if header[:4] != MAGIC:
             raise RetailProtocolError(
                 f"bad retail packet magic {header[:4].hex()}"
@@ -586,13 +689,23 @@ class RetailAdminSession:
             raise RetailProtocolError(
                 f"bad retail packet length {total_length}"
             )
-        return self._recv_exact(transport, total_length - HEADER_SIZE)
+        return self._recv_exact(transport, total_length - HEADER_SIZE, deadline)
 
-    def _recv_exact(self, transport: ByteTransport, size: int) -> bytes:
+    def _recv_exact(self, transport: ByteTransport, size: int,
+                    deadline: float | None = None) -> bytes:
         chunks: list[bytes] = []
         remaining = size
         while remaining:
-            chunk = transport.recv(remaining, self._timeout)
+            wait = self._timeout
+            if deadline is not None:
+                left = deadline - self._clock()
+                if left <= 0:
+                    raise TimeoutError(
+                        f"timed out: the server's answer took over "
+                        f"{self._answer_deadline:.0f} s"
+                    )
+                wait = min(wait, left)
+            chunk = transport.recv(remaining, wait)
             if not chunk:
                 raise ConnectionError(
                     f"retail server closed with {remaining} bytes outstanding"
@@ -701,7 +814,8 @@ class RetailAdminSession:
                 self._transport = None
                 self._connecting_transport = None
             worker = self._worker
-        error = AdminSessionError("session is closed")
+        # Still queued = never sent.
+        error = RequestNotSentError("session is closed")
         for request in pending:
             self._settle_exception(request.observers, error)
         closed_transport_ids: set[int] = set()

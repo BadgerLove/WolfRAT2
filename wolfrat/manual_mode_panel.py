@@ -35,10 +35,14 @@ MEMORY_ON = ("On the server's own PC these keep running in Manual mode on purpos
 class ManualModeDialog(QDialog):
     """Asked once per server when WolfRAT connects from another PC."""
 
-    def __init__(self, server: str, parent=None, by_hand: bool = False):
+    def __init__(self, server: str, parent=None, by_hand: bool = False,
+                 reason: Optional[str] = None):
         super().__init__(parent)
         self.choice: Optional[str] = None
+        # ``reason``: why it asks, when it is not 'another PC' (a second
+        # WolfRAT on the server's own PC, review 2026-12-15 pattern 5).
         self.setWindowTitle("WolfRAT - automatic features" if by_hand
+                            else "WolfRAT - another WolfRAT on this server" if reason
                             else "WolfRAT - connecting from another PC")
         self.setModal(True)
         self.setMinimumWidth(560)
@@ -46,6 +50,7 @@ class ManualModeDialog(QDialog):
         layout.setSpacing(10)
 
         head = QLabel(f"Automatic features on {server}" if by_hand
+                      else reason if reason
                       else f"This WolfRAT is not on the same PC as the server ({server}).")
         head.setWordWrap(True)
         head.setStyleSheet("font-size: 11pt; font-weight: bold; color: #e8c840;")

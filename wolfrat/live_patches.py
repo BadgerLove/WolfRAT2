@@ -249,6 +249,11 @@ class ChuteKeeper:
         self._gave_up_on = None          # cave a rewrite failed on: no retry storm
         self._reapply_retry_at = 0.0     # a failed put-back tries again from then
         self._reapply_error = ""         # reported once, not every retry
+        # The server process this WolfRAT last saw the spacebar parachute ON
+        # in.  Back to stock in that SAME process is not a restart: another
+        # admin or WolfRAT switched it off, and it is not put back over them
+        # (review 2026-12-15, Server 7).
+        self._seen_on_pid = None
 
     def changed(self):
         self.dirty = True
@@ -256,7 +261,17 @@ class ChuteKeeper:
         self._reapply_retry_at = 0.0
         self._reapply_error = ""
 
-    def tick(self, mem, wish: ChuteWish, *, writable: bool, reapply: bool) -> KeeperResult:
+    def tick(self, mem, wish: ChuteWish, *, writable: bool, reapply: bool,
+             pid=None) -> KeeperResult:
+        """``pid``: the server process ``mem`` belongs to (None = unknown,
+        today's behaviour)."""
+        result = self._tick(mem, wish, writable=writable, reapply=reapply, pid=pid)
+        if pid is not None and result.state.on:
+            self._seen_on_pid = pid
+        return result
+
+    def _tick(self, mem, wish: ChuteWish, *, writable: bool, reapply: bool,
+              pid=None) -> KeeperResult:
         state = chute_state(mem)
         if state.kind == UNKNOWN:              # not ours to touch; keep the admin's tick
             self.dirty = False
@@ -279,6 +294,13 @@ class ChuteKeeper:
             except LivePatchError as exc:
                 return KeeperResult(state, ChuteWish(state.on), f"Spacebar parachute: {exc}")
         if wish.on and state.kind == STOCK:
+            if pid is not None and pid == self._seen_on_pid:
+                # Same server process, no restart: someone switched it off.
+                self._seen_on_pid = None
+                return KeeperResult(state, ChuteWish(False),
+                                    "The spacebar parachute was switched off in the server "
+                                    "by someone else (another admin or WolfRAT) - unticked "
+                                    "here, not put back.")
             if not reapply:
                 return KeeperResult(state, ChuteWish(False),
                                     "The spacebar parachute is no longer in the server "
