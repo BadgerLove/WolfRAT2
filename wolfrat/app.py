@@ -851,6 +851,13 @@ class ServerTab(QWidget):
         info_layout.addWidget(QLabel("Players:"), 3, 0)
         info_layout.addWidget(self.player_count_label, 3, 1)
 
+        # Where chat / joins / map changes come from (01-server 55, 56): the
+        # server's memory, or the 5 s admin poll and why.  Row 4 is 'Automatic:'.
+        self.chat_source_label = QLabel("-")
+        self.chat_source_label.setWordWrap(True)
+        info_layout.addWidget(QLabel("Chat read from:"), 5, 0)
+        info_layout.addWidget(self.chat_source_label, 5, 1)
+
         self._info_layout = info_layout
         info_group.setLayout(info_layout)
         left.addWidget(info_group)
@@ -876,6 +883,19 @@ class ServerTab(QWidget):
 
         # Load saved servers
         self._load_saved_servers()
+
+    def set_chat_source(self, status: str | None) -> None:
+        """The memory chat reader's state, in a line (01-server 55, 56)."""
+        status = (status or "").strip()
+        if not status or status == "Not started.":
+            text = "-"
+        elif status.startswith("Reading chat"):
+            text = "The server's memory (instant)."
+        else:
+            text = f"The admin link every 5 s. Not reading memory: {status}"
+        if self.chat_source_label.text() != text:
+            self.chat_source_label.setText(text)
+            self.chat_source_label.setToolTip(status)
 
     def add_link_panel(self, panel: QWidget) -> None:
         """'Game server on this PC' sits beside Connection and Status."""
@@ -11925,6 +11945,9 @@ class MainWindow(QMainWindow):
         self._autoconnect_timer = QTimer(self)
         self._autoconnect_timer.setSingleShot(True)
         self._autoconnect_timer.timeout.connect(self._auto_connect_last)
+        # Server connection page: where chat is read from (01-server 55, 56)
+        self._chat_source_timer = QTimer(self)
+        self._chat_source_timer.timeout.connect(self._refresh_chat_source)
         self._feedback_timer = QTimer(self)
         self._feedback_timer.setSingleShot(True)
         self._feedback_timer.timeout.connect(self._clear_feedback)
@@ -12777,6 +12800,7 @@ class MainWindow(QMainWindow):
         self._started = True
         self._web_led_timer.start(100)
         self.memory_feed.start()
+        self._chat_source_timer.start(2000)
         self.match_records_panel.start()
         self.global_stats_panel.start()
         if self.runtime.web_autostart_enabled:
@@ -12928,6 +12952,12 @@ class MainWindow(QMainWindow):
 
     def _refresh_web_led(self):
         self.update_web_led(self.web_server.is_running)
+
+    def _refresh_chat_source(self):
+        try:
+            self.server_tab.set_chat_source(getattr(self.memory_feed, "status", None))
+        except Exception as exc:                  # a status line never takes the window down
+            wire_log(f"[MEMFEED] status line: {exc}")
 
     def set_connected(self, connected, text="Connected"):
         if connected:
