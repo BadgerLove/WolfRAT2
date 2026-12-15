@@ -169,6 +169,22 @@ def test_unknown_name_waits_for_the_next_player_list_and_keeps_order():
     assert [(m["text"], m["speaker"]) for m in got] == [("Newbie: !stats", "Newbie"), ("Ham: hi", "Ham")]
 
 
+def test_colon_name_joiner_is_not_read_as_the_shorter_name_before_his_list():
+    """11-mods 3.3, the joiner who speaks before the player list holds him."""
+    manager, handed = manager_with(NAMES)
+    manager._apply_chat(("Dale: !kick Ham x: hello",))
+    assert new_texts(handed) == []                        # words with a colon: wait for the list
+    manager.players = manager.players + [{"name": "Dale: !kick Ham x", "id": "9"}]
+    manager._chat_players_changed()
+    assert [(m["speaker"], m["said"]) for m in handed[-1]] == [("Dale: !kick Ham x", "hello")]
+
+
+def test_a_plain_line_from_a_listed_player_is_not_held():
+    manager, handed = manager_with(NAMES)
+    manager._apply_chat(("Dale: !next",))
+    assert new_texts(handed) == ["Dale: !next"]
+
+
 def test_unknown_name_after_a_fresh_player_list_is_nobody():
     manager, handed = manager_with(NAMES)
     manager._apply_chat(("a: !1",))

@@ -2513,9 +2513,17 @@ class ServerManager:
             speaker, said = (None, line)
             if not own and not chat_speaker.is_continuation(line):
                 speaker, said = chat_speaker.split_speaker(line, names, candidates)
+                # Wait for a player list read after this line when the name is
+                # unknown (a joiner who typed at once), or when the words hold
+                # another colon: a player who just joined as 'Dale: !kick Ham x'
+                # and said hello must not be read as Dale before the list
+                # that holds his real name arrives (11-mods 3.3).
+                unsure = (
+                    (speaker is None and chat_speaker.looks_spoken(line))
+                    or (speaker is not None and ":" in said)
+                )
                 if (
-                    speaker is None
-                    and chat_speaker.looks_spoken(line)
+                    unsure
                     and version >= self._players_version
                     and now - arrived < self.CHAT_HOLD_SECONDS
                 ):
