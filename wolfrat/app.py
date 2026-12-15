@@ -8390,6 +8390,26 @@ class ModsTab(QWidget):
         if sender != 'web_admin' and sender not in self.mods:
             wire_log(f"[MODS] sender '{sender}' not in mods {list(self.mods.keys())} - ignoring")
             return
+        # A moderator is known by name only (11-mods 3.1).  While two players
+        # on the server carry that name, nobody can tell which one typed, so
+        # no mod command runs under it and the owner is told (review
+        # 2026-12-15 pattern 11).
+        if sender != 'web_admin':
+            same_name = [
+                p for p in (getattr(self.server, 'players', None) or ())
+                if str(p.get('name', '')).strip().lower() == sender
+            ]
+            if len(same_name) > 1:
+                display = self.mods.get(sender, sender)
+                wire_log(f"[MODS] {len(same_name)} players called '{display}' - {cmd} refused")
+                if hasattr(self, 'mod_log'):
+                    self.mod_log.addItem(
+                        f"[{now}] {len(same_name)} players called {display} are on the server: "
+                        f"{cmd} refused (a moderator is known by name only)"
+                    )
+                refuse("Two players share that name: mod commands paused.",
+                       "Send same-name refusal")
+                return
         # ...and a rank that includes this command
         if sender != 'web_admin' and not self.roster.allows(sender, cmd):
             rank = self.roster.rank_of(sender).name

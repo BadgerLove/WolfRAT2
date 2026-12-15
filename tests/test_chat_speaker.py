@@ -262,6 +262,21 @@ def test_a_line_is_never_run_twice(mods):
     assert actions == ["Kick Griefer"]
 
 
+def test_mod_commands_pause_while_two_players_share_the_moderators_name(mods):
+    """11-mods 3.1 / probe A5: a second 'Dale' joins; nobody can tell which typed."""
+    server, tab, actions = mods
+    server.players.append({"name": "dale", "id": "9", "team": 1, "revision": 7})
+    server._chat_players_changed()
+    server._apply_chat(("Dale: !kick Griefer", "dale: !next"))
+    assert actions == []
+    assert any("2 players called Dale" in tab.mod_log.item(i).text()
+               for i in range(tab.mod_log.count()))
+    server.players.pop()                                 # the stranger leaves
+    server._chat_players_changed()
+    server._apply_chat(("Dale: !kick Griefer", "dale: !next", "Dale: !kick Griefer"))
+    assert actions == ["Kick Griefer"]
+
+
 def test_bare_lines_use_the_same_rule(mods):
     """A caller holding a bare line (no speaker) gets the same check."""
     server, tab, actions = mods
