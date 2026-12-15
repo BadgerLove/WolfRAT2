@@ -3388,6 +3388,15 @@ class MissionsTab(QWidget):
                     f"{busy}\n\nNothing was changed. Wait until it has "
                     "finished, then try again.")
             return False
+        if getattr(self, "_rescan_running", False):
+            # 05 (suspected list): a Rescan renumbers the server's map list
+            # under a load; Rescan already waits for a load, now the other way.
+            busy = "Rescan Maps is still running (a few seconds)."
+            self.server._log(f"{label}: not started. {busy}")
+            if report is None and on_stopped is None:
+                QMessageBox.information(self, "Map list busy",
+                                        f"{busy}\n\nNothing was changed. Try again in a moment.")
+            return False
         state = {"label": label, "done": 0, "total": len(entries)}
         self._feed = state
         self._feed_report = report
@@ -4309,7 +4318,9 @@ class MissionsTab(QWidget):
             report=report, on_stopped=stopped,
         ):
             last["state"] = "stopped"
-            busy = self._feed_busy_text() or "The map list is busy."
+            busy = self._feed_busy_text() or (
+                "Rescan Maps is still running." if getattr(self, "_rescan_running", False)
+                else "The map list is busy.")
             return False, f"{busy} Wait until it has finished, then try again.", 409
         text = (
             f"Clearing the rotation and adding '{name}'" if replace
@@ -9646,13 +9657,13 @@ class ModsTab(QWidget):
                         )
                     except ValueError:
                         refuse(
-                            f"Map is queued more than once: {name}",
+                            self._fit_line("Map is queued more than once: ", name, ""),
                             "Reject ambiguous mission switch",
                         )
                         return
                     if entry is None:
                         refuse(
-                            f"Map queue changed: {name}",
+                            self._fit_line("Map queue changed: ", name, ""),
                             "Reject stale mission switch",
                         )
                         return
@@ -9663,7 +9674,7 @@ class ModsTab(QWidget):
                         add_if_missing=source == "available",
                     ),
                     context=f"Switch to mission {name}",
-                    announcement=f"Switching to {name}...",
+                    announcement=self._fit_line("Switching to ", name, "..."),
                     log_message=f"[{now}] {sender} switched to {name}",
                 )
             else:
@@ -9693,14 +9704,14 @@ class ModsTab(QWidget):
             ]
             if len(queued) > 1:
                 refuse(
-                    f"Map is queued more than once: {name}",
+                    self._fit_line("Map is queued more than once: ", name, ""),
                     "Reject ambiguous next mission",
                 )
                 self.mod_log.addItem(f"[{now}] {sender} tried !setnext {name} - queued more than once")
                 return
             if not queued and source == "rotation":
                 refuse(
-                    f"Map queue changed: {name}",
+                    self._fit_line("Map queue changed: ", name, ""),
                     "Reject stale next mission",
                 )
                 return
@@ -9719,8 +9730,8 @@ class ModsTab(QWidget):
                 on_success=queued_by_hand,
                 context=f"Queue mission {name} as next",
                 announcement=(
-                    f"Next map: {name} (added to rotation)" if add_first
-                    else f"Next map: {name}"
+                    self._fit_line("Next map: ", name, " (added to rotation)") if add_first
+                    else self._fit_line("Next map: ", name, "")
                 ),
                 log_message=(
                     f"[{now}] {sender} set next map to {name}"
