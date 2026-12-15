@@ -679,8 +679,11 @@ class ServerManager:
             except Exception as error:
                 self._operation_failed(error)
                 return
+            # Each answer carries the command it belongs to: other tabs'
+            # traffic lands between them (review 03-console 5).
             for reply in result.replies:
-                self._log(f"<< {_redact_setting_lines(reply)}")
+                text = _redact_setting_lines(reply).rstrip("\r\n")
+                self._log(f"<< [{result.command}] {text}")
         if result.accepted and _raw_may_change_lists(result.command):
             # A typed console change (MISSION REMOVE 3, PLAYER KICK 5 ...)
             # shifts rows the tabs hold.  Re-read the lists now instead of

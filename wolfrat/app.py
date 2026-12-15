@@ -1334,7 +1334,15 @@ class ConsoleTab(QWidget):
         super().__init__()
         self.server = server
         self._max_lines = 5000
+        self._in_flight = None          # the command on its way, until its answer or failure
+        self._last_sent = ("", 0.0)    # (text, monotonic time) of the last command sent
         self._build_ui()
+        # Never stuck greyed out: re-open the box if no answer or failure ever
+        # arrives (the admin link answers or fails within ~30 s).
+        self._in_flight_timer = QTimer(self)
+        self._in_flight_timer.setSingleShot(True)
+        self._in_flight_timer.setInterval(45000)
+        self._in_flight_timer.timeout.connect(lambda: self._command_done(None))
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
@@ -1343,7 +1351,11 @@ class ConsoleTab(QWidget):
 
         # Better Console vs Raw Console toggle
         filter_layout = QHBoxLayout()
-        self.better_console_cb = QCheckBox("Better Console (Hide repetitive polling)")
+        self.better_console_cb = QCheckBox("Better Console (hide WolfRAT's automatic reads every 5 s)")
+        self.better_console_cb.setToolTip(
+            "Hides the player list, map list, settings and chat reads WolfRAT makes by itself "
+            "every 5 seconds, and their answers.\nUntick it to see every command on the admin "
+            "link: on a busy server that fills the view within minutes.")
         self.better_console_cb.setChecked(True)  # Default to on
         self.better_console_cb.setStyleSheet("font-weight: bold; color: #e8c840;")
         filter_layout.addWidget(self.better_console_cb)
@@ -1375,6 +1387,11 @@ class ConsoleTab(QWidget):
 
         self.cmd_input = QLineEdit()
         self.cmd_input.setPlaceholderText("Type a command and press Enter...")
+        self.cmd_input.setToolTip(
+            "One admin command at a time, e.g. PLAYER LIST, PLAYER PUNT 3, MISSION CYCLE, "
+            "CHAT SEND hello.\nCHAT SEND goes out exactly as typed (white): start the text "
+            "with a colour code such as <c40e040> to colour it.\nThe server answers OK to "
+            "every CMD command even when the game ignored it; PLAYER commands are reliable.")
         self.cmd_input.setStyleSheet("""
             QLineEdit {
                 background-color: #0a0a00;
@@ -1396,6 +1413,7 @@ class ConsoleTab(QWidget):
         send_btn.setFixedWidth(80)
         send_btn.clicked.connect(self._send_command)
         cmd_layout.addWidget(send_btn)
+        self.send_btn = send_btn
 
         clear_btn = SatisfyingButton("Clear")
         clear_btn.setFixedWidth(80)
@@ -1407,16 +1425,15 @@ class ConsoleTab(QWidget):
     def log(self, msg: str):
         """Append a log line without flicker."""
         if self.better_console_cb.isChecked():
-            # Filter out the noisy repetitive polling commands and responses
+            # The 5 s poll's commands and answers come marked __QUIET__
+            # (protocol.py); nothing else needs filtering (review 03-console 8).
             if msg.startswith("__QUIET__"):
                 return
-            if "<< MISSION LIST =" in msg or "<< CURRENT STATE =" in msg or "<< GAME SETTINGS =" in msg or "<< CHAT =" in msg or "<< PLAYER LIST =" in msg:
-                return
-            # Don't filter out manual 'mission available' since that's rare, but filter the auto stuff.
 
         # Strip internal __QUIET__ tag if it made it here (i.e. if Better Console is unchecked)
         if msg.startswith("__QUIET__"):
-            msg = msg.replace("__QUIET__", "")
+            msg = msg.replace("__QUIET__", "", 1)
+        msg = msg.rstrip("\r\n")
 
         # Check if user is scrolled to bottom before adding text
         scrollbar = self.console.verticalScrollBar()
@@ -1428,24 +1445,134 @@ class ConsoleTab(QWidget):
         if at_bottom:
             scrollbar.setValue(scrollbar.maximum())
 
+    # Plain words for the raw console's refusals (review 03-console 6).
+    _REFUSAL_WORDS = (
+        ("ascii only", "Commands only take plain letters, numbers and punctuation "
+                       "(no accents or emoji)."),
+        ("unsupported raw player verb: kick", "The server's kick is PLAYER PUNT <player number>."),
+        ("goto is blocked", "GOTO is blocked here: use Skip / Next map on the Missions tab."),
+        ("quit is not safe", "QUIT would end WolfRAT's admin connection, so it is never sent."),
+        ("peterrabbit is not safe", "PETERRABBIT is never sent from WolfRAT."),
+        ("player all mutation", "Only PLAYER PUNT ALL works on everyone. For BAN, KILL, "
+                                "SWAPTEAM and ZEROSCORE use the player's number."),
+        ("retail tokens", "Too many words: the server reads at most 25 words in a command "
+                          "(a chat line at most 23)."),
+        ("non-host range 1-250", "The player number must be 1 to 250 (0 is the server itself)."),
+        ("numeric retail id", "Use the player's number (the ID column on the Players tab)."),
+    )
+
+    @classmethod
+    def _plain_refusal(cls, reason: str) -> str:
+        low = str(reason or "").casefold()
+        for key, words in cls._REFUSAL_WORDS:
+            if key in low:
+                return words
+        return str(reason or "refused")
+
     def _send_command(self):
-        cmd = self.cmd_input.text().strip()
+        from wolfrat import admin_commands
+        text = self.cmd_input.text()
+        cmd = text.strip()
         if not cmd:
+            return
+        if self._in_flight is not None:
+            # Enter pressed again (or held) while the last command is on its
+            # way: MISSION CYCLE would skip two maps (review 03-console 2).
+            return
+        if "\n" in cmd or "\r" in cmd:
+            count = len([line for line in cmd.splitlines() if line.strip()])
+            self.log(f"Not sent: the box holds {count} lines. Send one command at a time.")
             return
         if not self.server.is_connected:
             self.log("⚠ Not connected to server")
             return
+        same, at = self._last_sent
+        if cmd == same and time.monotonic() - at < 1.0:
+            return                      # a repeat of the same text within a second
+        try:
+            # The same checks the session makes, run BEFORE anything is shown as
+            # sent, so a refused command never looks sent (review 03-console 6).
+            admin_commands.raw_command(cmd)
+        except ValueError as error:
+            self.log(f"Not sent: {self._plain_refusal(str(error))}")
+            return
+        self._in_flight = cmd
+        self._last_sent = (cmd, time.monotonic())
+        self.cmd_input.setEnabled(False)
+        self.send_btn.setEnabled(False)
+        self._in_flight_timer.start()
+
         submit_admin(
             self,
-            lambda: self.server.execute_raw(cmd),
-            lambda _result: self._raw_command_accepted(cmd),
-            "Raw console command",
+            lambda: _ConsoleAnswer.wrap(self.server.execute_raw(cmd)),
+            lambda answer: self._raw_command_accepted(cmd, answer),
+            "Console command",
+            on_failure=lambda _message: self._command_done(cmd),
             policy=CompletionPolicy.ACCEPTED,
         )
 
-    def _raw_command_accepted(self, command):
+    def _command_done(self, command):
+        if command is not None and self._in_flight != command:
+            return
+        self._in_flight = None
+        self._in_flight_timer.stop()
+        self.cmd_input.setEnabled(True)
+        self.send_btn.setEnabled(True)
+        self.cmd_input.setFocus()
+
+    def _raw_command_accepted(self, command, answer=None):
+        self._command_done(command)
+        result = getattr(answer, "result", answer)
+        if result is not None and getattr(result, "accepted", True) is not True:
+            self.log(f"[{command}] The server refused it (its answer is just above). "
+                     "The box keeps the text so you can correct it.")
+            return
         if self.cmd_input.text().strip() == command:
             self.cmd_input.clear()
+        upper = command.upper().split()
+        if upper and upper[0] == "CMD":
+            # CAdminServer_HandleCmdCommand @0x404900 (Kong.c L39330-39368)
+            # sends "OK - Command executed." whatever the game did with it.
+            self.log(f"[{command}] Note: the server says OK to every CMD command, even when the "
+                     "game ignored it. Check in game that it worked. PLAYER commands "
+                     "(PUNT, BAN, KILL, SWAPTEAM) are reliable.")
+        elif upper[:2] == ["MISSION", "ADD"]:
+            # HandleMissionAdd @0x403D90 (Kong.c L38850-38868) answers "OK - Entry
+            # Added" even when no round is running and nothing was added.
+            state = str((getattr(self.server, "game_state", None) or {}).get("mode", "") or "")
+            if state and "game" not in state.casefold():
+                self.log(f"[{command}] Note: the server is not in a round right now "
+                         f"(state: {state}), so the map may not be in the rotation. "
+                         "Check the Missions tab.")
+
+
+class _ConsoleAnswer:
+    """A raw console result handed to the dispatcher as 'accepted', so the
+    Console itself says, once, when the server refused it."""
+
+    accepted = True
+    verified = None
+
+    def __init__(self, result):
+        self.result = result
+
+    @classmethod
+    def wrap(cls, inner):
+        from concurrent.futures import Future
+        outer = Future()
+
+        def finished(done):
+            try:
+                result = done.result()
+            except BaseException as error:      # noqa: BLE001 - handed to the dispatcher
+                outer.set_exception(error)
+                return
+            # A refusal by the server is shown by the Console, once: its own
+            # answer is already on screen above (review 03-console 6).
+            outer.set_result(cls(result))
+
+        inner.add_done_callback(finished)
+        return outer
 
 
 class PlayerTableModel(QAbstractTableModel):
