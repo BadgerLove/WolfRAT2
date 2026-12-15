@@ -3,14 +3,18 @@ import struct
 import threading
 import time
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 
 from wolfrat.admin_session import (
+    BadCredentialError,
+    LoginRejectedError,
+    RequestNotSentError,
     RequestPriority,
     RetailAdminSession,
     RetailProtocolError,
     SocketTransport,
-    StaleIdentityError,
+    StrayReplyError,
 )
 from wolfrat.admin_commands import AdminCommands, AdminOperation
 
@@ -406,8 +410,11 @@ class RetailAdminSessionTests(unittest.TestCase):
 
         with self.assertRaises(TimeoutError):
             first.result(timeout=1)
-        with self.assertRaises(TimeoutError):
+        # The queued one never reached the server: its own error, so the
+        # caller knows it is safe to send again (review 2026-12-15, core 20).
+        with self.assertRaises(RequestNotSentError) as caught:
             queued.result(timeout=1)
+        self.assertIn("not sent", str(caught.exception))
         self.assertTrue(transport.closed)
         self.assertFalse(session.connected)
         self.assertEqual(2, len(transport.sent))
@@ -532,14 +539,25 @@ class RetailAdminSessionTests(unittest.TestCase):
         self.assertTrue(session.connected)
         self.assertFalse(transport.closed)
 
-    def test_stale_identity_is_rejected_before_any_bytes_are_sent(self):
+    # Pattern 8 (review 2026-12-15): the session's revision check was switched
+    # off on purpose in v2.5.0 (c8e8a6a): the revision is one counter for the
+    # whole session, so every 5 s poll made every held row "stale".  The
+    # identity rules now live in ServerManager (protocol.py): a player by id +
+    # name, a queue row by index + file.  These three tests used to expect the
+    # old check; they now pin what the session does today, and the rules
+    # themselves are tested in test_server_manager.py and below.
+
+    def test_session_sends_a_player_held_from_an_older_list(self):
+        """A newer PLAYER LIST with the same id + name does not make a held
+        player unusable: that false 'stale identity' is what broke every
+        command in 2.5.0."""
         transport = ScriptedTransport(
             [
                 server_frame(b"J" * 32 + b"\x00"),
                 server_frame(b"User logged in\x00"),
                 server_frame(b"Alice\t7\t1\x00"),
                 server_frame(b"Alice\t7\t2\x00"),
-                server_frame(b"OK\x00"),
+                server_frame(b"OK - Player Killed.\x00"),
             ]
         )
         session = RetailAdminSession(
@@ -552,80 +570,72 @@ class RetailAdminSessionTests(unittest.TestCase):
         self.addCleanup(session.close)
 
         session.execute(AdminCommands.players()).result(timeout=1)
-        stale_alice = session.snapshot.players[0]
+        held_alice = session.snapshot.players[0]
         session.execute(AdminCommands.players()).result(timeout=1)
-        current_alice = session.snapshot.players[0]
-
-        with self.assertRaises(StaleIdentityError):
-            session.execute(AdminCommands.kill(stale_alice))
-        self.assertEqual(3, len(transport.sent))
-        accepted = session.execute(AdminCommands.kill(current_alice)).result(
-            timeout=1
+        self.assertEqual(
+            (held_alice.server_id, held_alice.name),
+            (session.snapshot.players[0].server_id, session.snapshot.players[0].name),
         )
+
+        accepted = session.execute(AdminCommands.kill(held_alice)).result(timeout=1)
         self.assertTrue(accepted.accepted)
         self.assertEqual(4, len(transport.sent))
 
-    def test_queued_identity_is_rechecked_after_an_earlier_refresh(self):
-        transport = ScriptedTransport(
-            [
-                server_frame(b"K" * 32 + b"\x00"),
-                server_frame(b"User logged in\x00"),
-                server_frame(b"Alice\t7\t1\x00"),
-            ]
-        )
-        session = RetailAdminSession(
-            "127.0.0.1",
-            username="admin",
-            password="secret",
-            transport_factory=lambda: transport,
-            timeout=0.5,
-        )
-        self.addCleanup(session.close)
+    def test_manager_refuses_a_held_player_whose_slot_now_has_another_name(self):
+        """Today's player rule: id + name.  Checked before any bytes go out."""
+        from tests.test_server_manager import FakeSession
+        from wolfrat.admin_commands import PlayerEntry
+        from wolfrat.protocol import ServerManager
 
-        session.execute(AdminCommands.players()).result(timeout=1)
-        alice = session.snapshot.players[0]
-        refresh = session.execute(AdminCommands.players())
-        transport.wait_for_sends(3)
-        queued_kill = session.execute(AdminCommands.kill(alice))
-        transport.queue(server_frame(b"Alice\t7\t2\x00"))
+        sessions = []
 
-        refresh.result(timeout=1)
-        with self.assertRaises(StaleIdentityError):
-            queued_kill.result(timeout=1)
-        self.assertEqual(3, len(transport.sent))
-        self.assertTrue(session.connected)
+        def factory(*args, **kwargs):
+            sessions.append(FakeSession(*args, **kwargs))
+            return sessions[-1]
 
-    def test_accepted_raw_mutation_invalidates_authoritative_identities(self):
-        mission_row = (
-            b"0: CP08.BMS - () () () <CURRENT MISSION> <>\x00"
+        manager = ServerManager(session_factory=factory, verification_attempts=1,
+                                verification_delay=0)
+        self.addCleanup(manager.disconnect)
+        self.assertTrue(manager.connect("127.0.0.1", 4000, "admin", "pw")[0])
+        manager.stop_polling()
+        session = sessions[-1]
+        held = manager.player_entries[1]                 # Alice, id 12
+        session.snapshot = replace(
+            session.snapshot,
+            players=(session.snapshot.players[0], PlayerEntry(12, "Bob", 2)),
         )
-        transport = ScriptedTransport(
-            [
-                server_frame(b"R" * 32 + b"\x00"),
-                server_frame(b"User logged in\x00"),
-                server_frame(mission_row),
-                server_frame(b"OK - Mission Removed.\x00"),
-            ]
-        )
-        session = RetailAdminSession(
-            "127.0.0.1",
-            username="admin",
-            password="secret",
-            transport_factory=lambda: transport,
-            timeout=0.25,
-        )
-        self.addCleanup(session.close)
+        session.specs.clear()
 
-        session.execute(AdminCommands.missions()).result(timeout=1)
-        mission = session.snapshot.missions[0]
-        raw = session.execute_raw("MISSION REMOVE 0")
-        stale_typed = session.execute(AdminCommands.remove_mission(mission))
+        with self.assertRaisesRegex(ValueError, "Alice.*Bob"):
+            manager.kill_player(held)
+        self.assertEqual([], session.specs)
 
-        self.assertTrue(raw.result(timeout=1).accepted)
-        with self.assertRaises(StaleIdentityError):
-            stale_typed.result(timeout=1)
-        self.assertEqual(3, len(transport.sent))
-        self.assertEqual(session.snapshot.missions, ())
+    def test_manager_refuses_a_queue_row_whose_file_changed(self):
+        """Today's map rule: queue index + file name."""
+        from tests.test_server_manager import FakeSession
+        from wolfrat.admin_commands import MissionEntry
+        from wolfrat.protocol import ServerManager
+
+        sessions = []
+
+        def factory(*args, **kwargs):
+            sessions.append(FakeSession(*args, **kwargs))
+            return sessions[-1]
+
+        manager = ServerManager(session_factory=factory, verification_attempts=1,
+                                verification_delay=0)
+        self.addCleanup(manager.disconnect)
+        self.assertTrue(manager.connect("127.0.0.1", 4000, "admin", "pw")[0])
+        manager.stop_polling()
+        session = sessions[-1]
+        held = manager.mission_entries[0]                # 4: CP08.BMS
+        session.snapshot = replace(session.snapshot,
+                                   missions=(MissionEntry(4, "AS-OTHER.BMS"),))
+        session.specs.clear()
+
+        with self.assertRaisesRegex(ValueError, "CP08.BMS.*AS-OTHER.BMS"):
+            manager.remove_mission(held)
+        self.assertEqual([], session.specs)
 
     def test_raw_read_does_not_invalidate_authoritative_identities(self):
         transport = ScriptedTransport(
@@ -863,6 +873,114 @@ class RetailAdminSessionTests(unittest.TestCase):
             for packet in transport.sent[1:]
         ]
         self.assertEqual(["PLAYER LIST", "PLAYER LIST"], commands)
+
+
+class LinkFixesTests(unittest.TestCase):
+    """Review 2026-12-15 (core-link): the admin link's own faults."""
+
+    @staticmethod
+    def _session(transport, **kwargs):
+        kwargs.setdefault("timeout", 0.25)
+        return RetailAdminSession("127.0.0.1", username="admin", password="secret",
+                                  transport_factory=lambda: transport, **kwargs)
+
+    def test_one_deadline_for_a_whole_answer(self):
+        """A byte every 0.1 s (each read well inside its own 0.25 s) used to
+        be waited out however long it took (core fault 21)."""
+        reply = server_frame(b"GAME\x00")
+        transport = ScriptedTransport([server_frame(b"D" * 32 + b"\x00"),
+                                       server_frame(b"User logged in\x00")])
+        session = self._session(transport, answer_deadline=0.5)
+        self.addCleanup(session.close)
+
+        def trickle():
+            transport.wait_for_sends(2)
+            for byte in reply:
+                time.sleep(0.1)
+                transport.queue(bytes([byte]))
+
+        threading.Thread(target=trickle, daemon=True).start()
+        started = time.monotonic()
+        with self.assertRaises(TimeoutError) as caught:
+            session.execute_raw("GET GAMESTATE").result(timeout=5)
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertIn("answer took over", str(caught.exception))
+
+    def test_an_answer_nobody_asked_for_drops_the_link_before_sending(self):
+        """One extra answer would hand every later answer to the wrong
+        caller for good; the command is not sent and says so."""
+        transport = ScriptedTransport([server_frame(b"S" * 32 + b"\x00"),
+                                       server_frame(b"User logged in\x00"),
+                                       server_frame(b"GAME\x00")])
+        waiting = [False]
+        transport.pending_bytes = lambda: waiting[0]
+        session = self._session(transport)
+        self.addCleanup(session.close)
+        self.assertEqual("GAME", session.execute_raw("GET GAMESTATE").result(timeout=1).replies[0])
+
+        waiting[0] = True                       # a stray frame is sitting there
+        with self.assertRaises(StrayReplyError) as caught:
+            session.execute_raw("PLAYER LIST").result(timeout=1)
+        self.assertIsInstance(caught.exception, RequestNotSentError)
+        self.assertEqual(2, len(transport.sent))  # auth + GET GAMESTATE only
+        self.assertTrue(transport.closed)
+
+    def test_socket_transport_sees_waiting_bytes(self):
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        self.addCleanup(server.close)
+        transport = SocketTransport()
+        self.addCleanup(transport.close)
+        transport.connect("127.0.0.1", server.getsockname()[1], 2)
+        peer, _ = server.accept()
+        self.addCleanup(peer.close)
+        self.assertFalse(transport.pending_bytes())
+        peer.sendall(b"x")
+        deadline = time.monotonic() + 2
+        while not transport.pending_bytes() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(transport.pending_bytes())
+        self.assertEqual(b"x", transport.recv(1, 1))  # a peek, not a read
+
+    def test_a_login_with_no_answer_is_a_wrong_password(self):
+        """JO sends nothing back to a bad login (kong.c HandleLogin)."""
+        transport = ScriptedTransport([server_frame(b"W" * 32 + b"\x00")])
+        session = self._session(transport, timeout=0.05)
+        self.addCleanup(session.close)
+        with self.assertRaises(LoginRejectedError) as caught:
+            session.execute_raw("GET GAMESTATE").result(timeout=2)
+        self.assertIn("user name / password", str(caught.exception))
+
+    def test_a_password_the_game_cannot_take_is_refused_at_once(self):
+        for password in ("pässword", "x" * 33):
+            with self.assertRaises(BadCredentialError):
+                RetailAdminSession("127.0.0.1", username="admin", password=password)
+            with self.assertRaises(ValueError):           # still a ValueError for old callers
+                RetailAdminSession("127.0.0.1", username="admin", password=password)
+
+    def test_a_managed_session_does_not_log_in_again_by_itself(self):
+        """After a drop, a chat line or a poll used to log in again behind the
+        Server tab's back (Server 17); the tab's reconnect now does it."""
+        first = ScriptedTransport([server_frame(b"A" * 32 + b"\x00"),
+                                   server_frame(b"User logged in\x00"),
+                                   server_frame(b"GAME\x00")])
+        spare = ScriptedTransport([server_frame(b"B" * 32 + b"\x00"),
+                                   server_frame(b"User logged in\x00"),
+                                   server_frame(b"GAME\x00")])
+        transports = iter((first, spare))
+        session = RetailAdminSession("127.0.0.1", username="admin", password="secret",
+                                     transport_factory=lambda: next(transports), timeout=0.05)
+        self.addCleanup(session.close)
+        session.execute_raw("GET GAMESTATE").result(timeout=1)
+        session.stay_down_after_drop()
+        with self.assertRaises(TimeoutError):          # the drop
+            session.execute_raw("PLAYER LIST").result(timeout=2)
+        self.assertFalse(session.connected)
+        with self.assertRaises(RequestNotSentError):
+            session.execute_raw("CHAT SEND hi").result(timeout=1)
+        self.assertEqual([], spare.sent)               # no second login
+        self.assertFalse(session.connected)
 
 
 if __name__ == "__main__":

@@ -38,6 +38,19 @@ NO_SERVER = ("WolfRAT can check this when it runs on the same PC as the game ser
              "link it on the Server connection page.")
 
 
+def _headline_for(why: str) -> str:
+    """The one-line headline for a reason from the Weather tab."""
+    if not why or "not running" in why:
+        return NO_SERVER_HEADLINE
+    if "Not connected" in why:
+        return "Not connected to a game server yet"
+    if "another PC" in why:
+        return "The game server is on another PC"
+    if "not the build" in why:
+        return "This server's exe is not a build WolfRAT knows"
+    return "WolfRAT cannot read the game server"
+
+
 def rows_html(findings) -> str:
     """The rows as one rich-text table.  One wrapping label draws reliably;
     a grid of separate wrapping labels in a scroll area left blank gaps
@@ -62,10 +75,14 @@ class ServerPatchesPanel(QGroupBox):
     ``live(address, size)`` peeks at that running server (speed + memory)."""
 
     def __init__(self, exe_path: Callable[[], str], live: Optional[sp.LiveRead] = None,
-                 parent=None):
+                 parent=None, reason: Optional[Callable[[], str]] = None):
         super().__init__("Server patches (read from the server)", parent)
         self._exe_path = exe_path
         self._live = live
+        # Why there is no server right now (the Weather tab's own words): not
+        # connected, on another PC, Windows refused, a build WolfRAT does not
+        # know.  Without it every case read 'No game server on this PC'.
+        self._reason = reason
         self._seen = None                 # (path, sizes, mtimes) of the last check
         self.report: Optional[sp.Report] = None
 
@@ -131,7 +148,14 @@ class ServerPatchesPanel(QGroupBox):
         if not path:
             self._seen = None
             self.report = None
-            self._show_message(NO_SERVER)
+            why = ""
+            if self._reason is not None:
+                try:
+                    why = self._reason() or ""
+                except Exception:
+                    why = ""
+            self._show_message(f"{why} {NO_SERVER}".strip() if why else NO_SERVER,
+                               _headline_for(why))
             return
         stamp = self._stamp(path)
         if not force and stamp == self._seen:
@@ -141,8 +165,8 @@ class ServerPatchesPanel(QGroupBox):
         self._show(self.report)
 
     # ------------------------------------------------------------------
-    def _show_message(self, text: str):
-        self.headline_lbl.setText(NO_SERVER_HEADLINE)
+    def _show_message(self, text: str, headline: str = NO_SERVER_HEADLINE):
+        self.headline_lbl.setText(headline)
         self.headline_lbl.setToolTip("")
         self.headline_lbl.setStyleSheet("color: #a89830; font-weight: bold;")
         self.rows_lbl.setText(f'<span style="color:#a89830">{html.escape(text)}</span>')

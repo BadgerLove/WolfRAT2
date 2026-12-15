@@ -98,7 +98,11 @@ def acquire(data_dir) -> InstanceLock:
     """Take the folder's mutex, or share it when another WolfRAT has it
     (``first`` is then False).  Never raises: if Windows will not say, WolfRAT
     starts as if it were alone."""
-    name = mutex_name(data_dir)
+    return acquire_named(mutex_name(data_dir))
+
+
+def acquire_named(name: str) -> InstanceLock:
+    """``acquire`` for any mutex name."""
     if sys.platform != "win32":
         return InstanceLock(name, None, True)
     try:
@@ -124,6 +128,86 @@ def held_elsewhere(data_dir) -> bool:
 
 
 _held: Optional[InstanceLock] = None      # kept for as long as this WolfRAT runs
+
+
+# ------------------------------------------------- one WolfRAT per server
+# Review 2026-12-15, pattern 5: two WolfRATs on the server's own PC, run from
+# two folders, both found the server process, so both ran in Full mode and
+# every welcome, vote and spree went out twice (Messages 11, Sprees 13, Map
+# Voting 13).  The folder mutex above cannot see that.  So each WolfRAT also
+# holds a mutex named after the server PROCESS it is connected to; the second
+# one to connect finds it taken and is asked the Manual mode question.  It
+# cannot see a WolfRAT on another PC (the admin protocol shows no other
+# admins): that stays Manual mode's question, as before.  A WolfRAT older
+# than 2.10.45 holds no such mutex and is not seen.
+SERVER_MUTEX_PREFIX = "Global\\WolfRAT2-server-"
+
+_server_held: Optional[InstanceLock] = None
+_server_held_key: Optional[tuple] = None
+
+
+def process_start_time(pid: int) -> int:
+    """When the process started (Windows FILETIME), 0 when Windows will not
+    say.  With the pid it names one run of one server: a pid Windows hands
+    out again later is another key."""
+    if not pid or sys.platform != "win32":
+        return 0
+    try:
+        k = _kernel32()
+        k.GetProcessTimes.argtypes = (ctypes.c_void_p,) + (ctypes.POINTER(ctypes.c_uint64),) * 4
+        handle = k.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return 0
+        try:
+            times = [ctypes.c_uint64() for _ in range(4)]
+            if not k.GetProcessTimes(handle, *[ctypes.byref(t) for t in times]):
+                return 0
+            return int(times[0].value)
+        finally:
+            k.CloseHandle(handle)
+    except Exception:
+        return 0
+
+
+def server_mutex_name(pid: int, started: int = 0) -> str:
+    return f"{SERVER_MUTEX_PREFIX}{int(pid)}-{int(started)}"
+
+
+def claim_server(pid: int, started: Optional[int] = None,
+                 acquire_fn: Callable[[str], InstanceLock] = None) -> bool:
+    """Connected to the server process ``pid`` on this PC.  True when this
+    WolfRAT is the only one on it (it now holds the server's mutex, and keeps
+    holding it over map changes); False when another WolfRAT already does.
+    Never raises: if Windows will not say, True (as before this check)."""
+    global _server_held, _server_held_key
+    if started is None:
+        started = process_start_time(pid)
+    key = (int(pid), int(started))
+    if _server_held_key == key and _server_held is not None:
+        return True                    # a reconnect to the same server: still ours
+    release_server()
+    lock = (acquire_fn or acquire_named)(server_mutex_name(*key))
+    if not lock.first:
+        lock.release()
+        return False
+    _server_held, _server_held_key = lock, key
+    return True
+
+
+def release_server() -> None:
+    """Let go of the server's mutex (Disconnect, or another server)."""
+    global _server_held, _server_held_key
+    lock, _server_held, _server_held_key = _server_held, None, None
+    if lock is not None:
+        try:
+            lock.release()
+        except Exception:
+            pass
+
+
+def holding_server() -> Optional[tuple]:
+    """(pid, start time) of the server this WolfRAT holds, or None."""
+    return _server_held_key
 
 
 def claim(data_dir, ask: Callable[[], bool], wait_seconds: float = RECHECK_SECONDS,

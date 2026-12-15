@@ -43,6 +43,7 @@ from wolfrat import rank_tone
 from wolfrat import mycmd
 from wolfrat import mmr_reply
 from wolfrat import single_instance
+from wolfrat import server_process
 from wolfrat import window_size
 from wolfrat import crash_report
 from wolfrat import page_guard
@@ -715,6 +716,14 @@ class ServerTab(QWidget):
         self._pending_connect = None
         self._connect_thread = None
         self._closing = False
+        # The server the owner last pressed Connect for (host, port, user,
+        # password).  Auto-reconnect goes back to THIS one, never to what is
+        # typed in the boxes at that moment (review 2026-12-15, Server 6).
+        self._reconnect_target = None
+        # Logins that worked this session; a 'no reply to the login' from one
+        # of these may be a server stall and gets a few more tries.
+        self._logged_in_with = set()
+        self._login_rejects = 0
         # MainWindow sets this: told (host, port) before the socket opens,
         # so Manual mode is decided before the first player list arrives.
         self.before_connect = None
@@ -806,6 +815,8 @@ class ServerTab(QWidget):
 
         self.auto_reconnect_cb = QCheckBox("Auto-Reconnect")
         self.auto_reconnect_cb.setChecked(True)
+        # Unticking stops the try already waiting (Server 42).
+        self.auto_reconnect_cb.toggled.connect(self._auto_reconnect_toggled)
         btn_layout.addWidget(self.auto_reconnect_cb)
 
         conn_layout.addLayout(btn_layout, 4, 0, 1, 2)
@@ -888,14 +899,22 @@ class ServerTab(QWidget):
         """Players' exes: the Client patcher page."""
         self._client_patcher_slot.addWidget(panel)
 
-    def _do_connect(self):
+    def _do_connect(self, *_clicked, target=None):
+        """The Connect button (and auto-connect at start) reads the boxes;
+        auto-reconnect passes ``target``, the server it was on."""
         if self._closing:
             return
         self._manual_disconnect = False
         self.server.disconnected_on_purpose = False
         self.reconnect_timer.stop()
 
-        host = self.host_input.text().strip()
+        if target is not None:
+            host, port, username, password = target
+        else:
+            host = self.host_input.text().strip()
+            port = self.port_input.value()
+            username = self.user_input.text().strip()
+            password = self.pass_input.text().strip()
         if not host:
             # Don't show dialog during auto-reconnect
             if self._reconnect_attempts > 0:
@@ -904,12 +923,26 @@ class ServerTab(QWidget):
             else:
                 QMessageBox.warning(self, "Error", "Please enter a server address.")
             return
-
-        port = self.port_input.value()
-        username = self.user_input.text().strip()
-        password = self.pass_input.text().strip()
+        if target is None:
+            # 'host:port' typed in the address box: the port goes in the Port
+            # box, not to the name lookup ("getaddrinfo failed", Server 41).
+            head, sep, tail = host.rpartition(":")
+            if sep and head and tail.isdigit() and 1 <= int(tail) <= 65535 and ":" not in head:
+                host, port = head.strip(), int(tail)
+                self.host_input.setText(host)
+                self.port_input.setValue(port)
+            chosen = (host, port, username, password)
+            if chosen != self._reconnect_target:
+                # The owner picked a server: the memory features let go of
+                # the one they held until the new link says where it is.
+                server_process.forget()
+                self._login_rejects = 0
+            self._reconnect_target = chosen
 
         self.connect_btn.setEnabled(False)
+        self.status_label.setText("Connecting...")
+        self.status_label.setToolTip(f"{host}:{port}")
+        self.status_label.setStyleSheet("font-size: 14pt; font-weight: bold; color: #e8c840;")
         self.log(f"Connecting to {host}:{port} as {username}...")
         if self.before_connect is not None:
             try:
@@ -951,12 +984,21 @@ class ServerTab(QWidget):
         self._pending_connect = None
         self._connect_thread = None
 
+        if success and not self.server.is_connected:
+            # The link dropped in the last moments of the connect (a server
+            # still loading a map): not connected, so retry now rather than
+            # show Connected and wait a minute for the watchdog (Server 18).
+            self.log("Connected, but the link dropped straight away - trying again.")
+            success = False
+            msg = "Connection failed: the link dropped straight after logging in"
         if success:
             if pending is None:
                 self.server.disconnect()
                 return
             host, port, username, password = pending
             self._reconnect_attempts = 0
+            self._login_rejects = 0
+            self._logged_in_with.add(pending)
             self.status_label.setText("Connected")
             self.status_label.setStyleSheet("font-size: 14pt; font-weight: bold; color: #e8c840;")
             self.connect_btn.setEnabled(False)
@@ -973,7 +1015,45 @@ class ServerTab(QWidget):
             # Presets are loaded on demand via the Load button
         else:
             self.connect_btn.setEnabled(True)
+            # The reason stays on the page, not only in the wire log (Server 38).
+            self.status_label.setText("Not Connected")
+            self.status_label.setToolTip(str(msg))
+            self.status_label.setStyleSheet("font-size: 14pt; font-weight: bold; color: #ff6040;")
+            if getattr(self.server, "login_rejected", False) and self._stop_after_login_reject(pending):
+                return
             self._handle_connect_failure()
+
+    # A login the server never answered: JO answers a good login at once and
+    # says nothing at all to a bad one (kong.c CAdminServer_HandleLogin
+    # @0x405870, L39999-40053: no reply on failure).  Every try writes the name
+    # and password into the server's admin log, so WolfRAT stops trying.
+    # Credentials that already worked this session get this many more tries
+    # first: a server stalling between the challenge and the reply looks the
+    # same.
+    LOGIN_REJECT_RETRIES = 2
+
+    def _stop_after_login_reject(self, pending) -> bool:
+        """True when auto-reconnect must stop: wrong user name or password."""
+        self._login_rejects += 1
+        worked_before = pending is not None and pending in self._logged_in_with
+        if worked_before and self._login_rejects <= self.LOGIN_REJECT_RETRIES:
+            self.log("The server did not answer the login (it may be busy) - "
+                     f"trying again ({self._login_rejects} of {self.LOGIN_REJECT_RETRIES}).")
+            return False
+        self.reconnect_timer.stop()
+        self._reconnect_attempts = 0
+        self.status_label.setText("Wrong user name or password")
+        self.status_label.setStyleSheet("font-size: 14pt; font-weight: bold; color: #ff6040;")
+        self.log("The server did not accept this admin user name / password. Auto-reconnect "
+                 "has stopped (each try is written in the server's admin log): check them and "
+                 "press Connect.")
+        try:
+            self.signals.log_signal.emit(
+                "Connection failed: the server did not accept this admin user name / password. "
+                "WolfRAT stopped retrying - check them on the Server tab and press Connect.")
+        except Exception:
+            pass
+        return True
 
     # First retries come quickly: a map load drops the admin connection and
     # the new map's first seconds matter (map weapons, first blood). Dale,
@@ -1004,7 +1084,21 @@ class ServerTab(QWidget):
         delay_s = delay_ms // 1000
         self.log(f"{reason} in {delay_s}s... (Attempt {self._reconnect_attempts})")
         self.reconnect_timer.start(delay_ms)
+        self.status_label.setText(f"Reconnecting in {delay_s} s (attempt {self._reconnect_attempts})")
+        self.status_label.setStyleSheet("font-size: 14pt; font-weight: bold; color: #e8c840;")
+        # Disconnect stays usable while retries wait: it is how the owner
+        # stops a retry loop (Server 42).
+        self.disconnect_btn.setEnabled(True)
         self.signals.reconnecting_signal.emit(self._reconnect_attempts)
+
+    def _auto_reconnect_toggled(self, on: bool) -> None:
+        if on or not self.reconnect_timer.isActive():
+            return
+        self.reconnect_timer.stop()
+        self._reconnect_attempts = 0
+        self.disconnect_btn.setEnabled(False)
+        self.status_label.setText("Not Connected")
+        self.log("Auto-Reconnect switched off: the waiting retry was cancelled.")
 
     def _handle_connect_failure(self):
         if not self._manual_disconnect and self.auto_reconnect_cb.isChecked():
@@ -1016,6 +1110,10 @@ class ServerTab(QWidget):
         self.connect_btn.setEnabled(True)
         self.disconnect_btn.setEnabled(False)
         self.refresh_btn.setEnabled(False)
+        # The old server's name, mode and player count are not this link's
+        # any more (Server 40); the next connect fills them in again.
+        for label in (self.server_name_label, self.game_mode_label, self.player_count_label):
+            label.setText("-")
 
         if not self._manual_disconnect and self.auto_reconnect_cb.isChecked():
             # A connect already in flight re-arms itself if it fails.
@@ -1029,7 +1127,8 @@ class ServerTab(QWidget):
         if not self.server.is_connected:
             self.log(f"Auto-reconnecting... (Attempt {self._reconnect_attempts})")
             try:
-                self._do_connect()
+                # Back to the server it was on, not what is typed now.
+                self._do_connect(target=self._reconnect_target)
             except Exception as e:
                 self.log(f"Reconnect attempt error: {e}")
                 self._handle_connect_failure()
@@ -1051,9 +1150,14 @@ class ServerTab(QWidget):
         self.server.disconnected_on_purpose = True
         self._pending_connect = None
         self._reconnect_attempts = 0
+        self._reconnect_target = None
         self.reconnect_timer.stop()
         self.server.disconnect()
         self.server.stop_polling()
+        # No link now: memory features let go of the server, and the
+        # 'one WolfRAT per server' hold goes (pattern 9, pattern 5).
+        server_process.forget()
+        single_instance.release_server()
         self.handle_disconnect_ui()
         self.log("Disconnected from server.")
         self.signals.disconnected_signal.emit()
@@ -11770,7 +11874,8 @@ class MainWindow(QMainWindow):
         )
         self.weather_tab.link_changed.connect(self.server_link_panel.refresh)
         self.server_tab.add_link_panel(self.server_link_panel)
-        self.server_patches_panel = ServerPatchesPanel(self.weather_tab.server_exe, self.weather_tab.read_server)
+        self.server_patches_panel = ServerPatchesPanel(self.weather_tab.server_exe, self.weather_tab.read_server,
+                                                       reason=self.weather_tab.server_problem)
         self.weather_tab.link_changed.connect(self.server_patches_panel.refresh)
         self.server_tab.add_patches_panel(self.server_patches_panel)
         self.live_patches_panel = LivePatchesPanel(
@@ -12256,9 +12361,19 @@ class MainWindow(QMainWindow):
 
     def _manual_mode_session_ready(self):
         """Connecting thread, logged in, nothing read yet: a server on this
-        PC is never asked about, so settle that before the first poll."""
-        from wolfrat import server_process
-        manual_mode.state.resolve(server_process.server_pid() is not None)
+        PC is never asked about, so settle that before the first poll.
+
+        Unless another WolfRAT on this PC is already connected to the same
+        server process (two folders): then this one is asked, like one on
+        another PC (review 2026-12-15, pattern 5)."""
+        pid = server_process.server_pid()
+        shared = False
+        if pid is not None:
+            shared = not single_instance.claim_server(pid)
+        elif server_process.on_another_pc():
+            single_instance.release_server()
+        self._server_shared_pid = pid if shared else None
+        manual_mode.state.resolve(pid is not None and not shared)
 
     def _manual_mode_connected(self):
         state = manual_mode.state
@@ -12267,8 +12382,13 @@ class MainWindow(QMainWindow):
                 "Manual mode: this WolfRAT only does what you click on this server. "
                 "Change it on the Server tab.")
         elif state.mode == manual_mode.UNDECIDED:
-            self.server_tab.log(
-                "Connected from another PC: automatic features are paused until you answer.")
+            if getattr(self, "_server_shared_pid", None) is not None:
+                self.server_tab.log(
+                    "Another WolfRAT on this PC is already connected to this server: "
+                    "automatic features are paused until you answer.")
+            else:
+                self.server_tab.log(
+                    "Connected from another PC: automatic features are paused until you answer.")
             schedule_once(self, 400, self._manual_mode_ask)
 
     def _manual_mode_ask(self, by_hand=False):
@@ -12279,7 +12399,11 @@ class MainWindow(QMainWindow):
             return
         self._manual_mode_dialog_open = True
         try:
-            dialog = ManualModeDialog(state.key, self, by_hand=by_hand)
+            shared = getattr(self, "_server_shared_pid", None)
+            reason = None if by_hand or shared is None else (
+                f"Another WolfRAT on this PC is already connected to this server "
+                f"({state.key}, game server process {shared}).")
+            dialog = ManualModeDialog(state.key, self, by_hand=by_hand, reason=reason)
             dialog.exec()
             choice = dialog.choice
         except Exception as error:          # the question must never take WolfRAT down
@@ -12355,7 +12479,9 @@ class MainWindow(QMainWindow):
             self.status_connected_label.setText(" ● Connected ")
             self.status_connected_label.setStyleSheet("font-size: 9pt; color: #50ff50; padding: 2px 8px;")
         else:
-            self.status_connected_label.setText(" ● Disconnected ")
+            # The text was ignored: the bar never said 'Reconnecting'
+            # (review 2026-12-15, Server 38).
+            self.status_connected_label.setText(f" ● {text or 'Disconnected'} ")
             self.status_connected_label.setStyleSheet("font-size: 9pt; color: #ff6040; padding: 2px 8px;")
 
     def _auto_connect_last(self):
