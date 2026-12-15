@@ -217,11 +217,29 @@ def test_the_32_hz_joexefix_leftover_byte_still_leaves_room(tmp_path):
     img.data[img.offset(0x794E40)] = 0xFF                            # the stray byte the 32 Hz exes carry
     assert P.hole_room(img)
     img.data[img.offset(0x794E00)] = 0x12                            # anything else: no room
+    img.data[img.offset(0x4C4B13)] = 0x04                            # a 32 Hz exe
     state = P.read_state(server(tmp_path, bytes(img.data)))
-    assert not state.hole_room and not P.speed_allowed(state, 64)[0]
+    assert not state.hole_room and not P.speed_allowed(state, 64)[0]   # raising it needs hole-skip
     assert P.speed_allowed(state, 32)[0]
     with pytest.raises(P.PatchError, match="hole-skip"):
         P.build(state.exe_path, everything(speed=64))
+
+
+def test_staying_at_the_exes_own_speed_is_always_allowed(tmp_path):
+    """review 2026-12-15 (01-server 35): a 64 / 125 Hz exe with something else at
+    the hole-skip spot could get no patch at all unless it dropped to 32 Hz."""
+    for hz, byte in ((64, "b802000000"), (125, "b801000000")):
+        folder = tmp_path / str(hz)
+        folder.mkdir()
+        sites = {**STOCK, 0x4C4B12: byte, 0x626954: "e9aabbccdd909090"}   # a foreign jump there
+        state = P.read_state(server(folder, fake_exe(sites)))
+        assert state.hole_skip is None and not state.hole_room
+        assert P.speed_allowed(state, hz)[0]
+        result = P.build(state.exe_path, P.Choice(speed=hz, memory=192, kill_list=True))
+        assert "Kill List crash fix" in result.changed
+        assert not any("Hole-skip" in c for c in result.changed)
+        assert sp.Exe(open(result.exe_path, "rb").read()).read(0x626954, 8) == bytes.fromhex("e9aabbccdd909090")
+    assert P.speed_allowed(state, 64)[0]                            # 125 -> 64: going down stays allowed
 
 
 def test_a_speed_setting_without_a_name_can_still_be_patched(tmp_path):
@@ -435,7 +453,7 @@ def test_keep_page_sees_onhook_taking_over_the_redeploy(tmp_path):
     def live(address, size):
         return hooked[:size] if address == sp.KEEP_DEPLOY_CALL else None
     by = {f.key: f for f in sp.check(path, live).findings}
-    assert "onHook" in by["keep_claymore"].detail and by["keep_claymore"].level == sp.INFO
+    assert "hook DLL" in by["keep_claymore"].detail and by["keep_claymore"].level == sp.INFO
 
 
 def test_revive_after_fall_is_one_byte_and_off_by_default(tmp_path):
@@ -507,7 +525,7 @@ def test_first_person_needs_its_cave_free_and_sees_onhook(tmp_path):
     path = server(folder, fake_exe(), cfg="mp_3rdperson_driver = 0\n")
     hooked = b"\xe9" + struct.pack("<i", 0x10000000 - (sp.FP_SITE + 5))
     by = {f.key: f for f in sp.check(path, lambda a, n: hooked[:n] if a == sp.FP_SITE else None).findings}
-    assert by["first_person"].level == sp.GOOD and "onHook" in by["first_person"].detail
+    assert by["first_person"].level == sp.GOOD and "hook DLL" in by["first_person"].detail
 
 
 def test_dll_checksum_matches_pefile_style():
