@@ -346,3 +346,103 @@ def test_an_empty_salt_file_is_replaced_and_the_owner_told(tmp_path):
     assert len(salt) >= mc.MIN_SALT
     assert os.path.exists(str(tmp_path / mc.SALT_FILE) + ".short")
     assert "scrambles" in collector.notice
+
+
+# ---- fault 3 (R1): two people on together are never one player through a third name ------------------
+
+def _visits(db, name, ip, joined, left):
+    db.execute("INSERT INTO sessions (name_lower, name, joined, left, ip_hash) VALUES (?,?,?,?,?)",
+               (name.lower(), name, joined, left, ip))
+    db.execute("INSERT INTO player_ips VALUES (?,?,?,?,1) ON CONFLICT(name_lower, ip_hash) DO NOTHING",
+               (name.lower(), ip, joined, joined))
+
+
+def test_two_people_on_together_are_not_linked_through_a_guest_who_used_both_networks():
+    from wolfrat import mmr_alts as ma
+    db = mmr_core.open_db(":memory:")
+    _visits(db, "Anna", "home-a", 0, 36000)              # Anna and Carl on together for ten hours
+    _visits(db, "Carl", "home-c", 0, 36000)
+    _visits(db, "Guest", "home-a", 40000, 41000)         # a guest at Anna's, then at Carl's
+    _visits(db, "Guest", "home-c", 50000, 51000)
+
+    links = ma.from_db(db, ma.AltBook(), {"anna": 500, "carl": 500, "guest": 10}, 60000.0)
+
+    assert links.groups == ()
+    assert links.of("anna") != links.of("carl")
+    assert links.unsure == (("guest", ("anna", "carl")),)
+
+
+def test_a_default_name_used_at_six_homes_links_nobody():
+    from wolfrat import mmr_alts as ma
+    db = mmr_core.open_db(":memory:")
+    for i in range(6):
+        _visits(db, "Reg%d" % i, "home%d" % i, 0, 36000)              # all six on together every night
+        _visits(db, "Player", "home%d" % i, 40000 + i * 100, 40050 + i * 100)
+
+    links = ma.from_db(db, ma.AltBook(), {}, 60000.0)
+
+    assert links.groups == ()
+    assert [name for name, _heads in links.unsure] == ["player"]
+
+
+def test_a_real_alt_on_one_network_is_still_linked():
+    from wolfrat import mmr_alts as ma
+    db = mmr_core.open_db(":memory:")
+    _visits(db, "Main", "home", 0, 1000)
+    _visits(db, "Alt", "home", 2000, 3000)
+    _visits(db, "Rival", "elsewhere", 0, 3000)
+
+    links = ma.from_db(db, ma.AltBook(), {"main": 90, "alt": 5}, 4000.0)
+
+    assert links.of("alt") == "main" and links.unsure == ()
+
+
+# ---- fault 24 (R8): a new name in a house of two goes to neither ---------------------------------------
+
+def test_a_new_name_from_a_house_of_two_is_linked_to_neither_and_listed():
+    from wolfrat import mmr_alts as ma
+    auto = [("kevin", "naro"), ("aaron", "kevin"), ("aaron", "naro")]
+
+    links = ma.build({"kevin": 300, "naro": 200}, auto, apart=[("kevin", "naro")])
+
+    assert links.groups == () and links.of("aaron") == "aaron"
+    assert links.unsure == (("aaron", ("kevin", "naro")),)
+    # the owner's word settles it: linked by hand, it is his
+    links = ma.build({"kevin": 300, "naro": 200}, auto, apart=[("kevin", "naro")], manual=[("aaron", "naro")])
+    assert links.of("aaron") == "naro" and links.unsure == ()
+
+
+# ---- fault 57 (R11): the Linked names window keeps the owner's pick across a redraw --------------------
+
+def test_the_linked_names_window_keeps_the_pick_and_lists_the_not_sure_names(qt_app):
+    from wolfrat import mmr_alts as ma
+    from wolfrat.mmr_alts_dialog import ROLE, LinkedNamesDialog
+
+    class Book:
+        def __init__(self):
+            self.alts = ma.AltBook()
+            self.names = {"elk road": "elk road", "epste1n": "Epste1n", "kevin": "Kevin", "naro": "Naro",
+                          "aaron": "Aaron"}
+            self.work()
+
+        def work(self):
+            self.links = ma.build({"elk road": 50}, [("elk road", "epste1n"), ("kevin", "naro"), ("aaron", "kevin"),
+                                                     ("aaron", "naro")], apart=[("kevin", "naro")])
+            self.ratings = Ratings.from_duels({("elk road", "kevin"): 5}, main=self.links.main)
+
+    book = Book()
+    dialog = LinkedNamesDialog(book)
+    top = dialog.tree.topLevelItem(0)
+    dialog.tree.setCurrentItem(top.child(1))
+    assert dialog.separate_btn.isEnabled()
+
+    book.work()                                              # a round ends: worked out again, a new Links
+    dialog.refresh()
+
+    assert dialog.tree.currentItem() is not None
+    assert dialog.tree.currentItem().data(0, ROLE)[0] == "epste1n" and dialog.separate_btn.isEnabled()
+    assert [dialog.unsure_list.item(i).text() for i in range(dialog.unsure_list.count())] == [
+        "Aaron   -   could be Kevin or Naro"]
+    dialog.unsure_list.setCurrentRow(0)
+    assert dialog.first_combo.currentText() == "Aaron"
+    dialog.close()
