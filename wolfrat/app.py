@@ -1229,6 +1229,15 @@ class ServerTab(QWidget):
             parsed = self._parse_server_item(item.text())
             if parsed is not None:
                 self._server_creds.pop(parsed, None)
+                # The 'last server' copy kept its password in the file after a
+                # delete (review 01-server 13): forget it too.  A later connect
+                # to that server saves it again as usual.
+                last = self._servers_cfg().get('last_server')
+                if isinstance(last, dict) and (
+                        str(last.get('host', '')), last.get('port'), str(last.get('user', ''))) == parsed:
+                    self._servers_cfg().pop('last_server', None)
+                    self.log(f"Deleted {item.text()}: WolfRAT no longer connects to it by "
+                             "itself at start (connect once to save it again).")
             self.server_list.takeItem(row)
             self._persist_servers()
 
