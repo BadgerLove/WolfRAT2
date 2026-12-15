@@ -54,7 +54,7 @@ try:
 except ImportError:                       # pragma: no cover - always bundled in the exe
     certifi = None
 
-from wolfrat import career, mmr_alts, mmr_core
+from wolfrat import career, mmr_alts, mmr_core, safe_store
 from wolfrat.mmr_rating import Ratings
 
 SETTINGS_FILE = "wolfrat_global.json"
@@ -142,24 +142,27 @@ def plain_error(exc: BaseException) -> str:
 
 # ---- the settings file --------------------------------------------------------------------------
 
+SETTINGS_LABEL = "Global TAC stats settings and server key (wolfrat_global.json)"
+
+
 def load_settings(folder: str) -> dict:
-    try:
-        with open(os.path.join(folder, SETTINGS_FILE), encoding="utf-8") as f:
-            data = json.load(f)
-        if not isinstance(data, dict):
-            data = {}
-    except (OSError, ValueError):
-        data = {}
+    # safe_store (review-1215 17-core pattern 1): a damaged file is kept aside
+    # (the server key can be read back from it) and the owner told, never
+    # saved over with a blank key.
+    data = safe_store.load_data(os.path.join(folder, SETTINGS_FILE), label=SETTINGS_LABEL)
+    if not isinstance(data.get("key"), (str, type(None))):
+        data["key"] = None
+    if not isinstance(data.get("hub"), (str, type(None))):
+        data["hub"] = None
     return {"use_mmr": data.get("use_mmr") is True, "use_stats": data.get("use_stats") is True,
             "key": str(data.get("key") or "").strip(), "hub": str(data.get("hub") or HUB_URL).rstrip("/")}
 
 
 def save_settings(folder: str, settings: dict) -> None:
     path = os.path.join(folder, SETTINGS_FILE)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({k: settings.get(k) for k in ("use_mmr", "use_stats", "key", "hub")}, f, indent=2)
-    os.replace(tmp, path)
+    if not safe_store.save(path, {k: settings.get(k) for k in ("use_mmr", "use_stats", "key", "hub")},
+                           label=SETTINGS_LABEL):
+        raise OSError("not written (the log says why)")
 
 
 # ---- the queue on disk --------------------------------------------------------------------------

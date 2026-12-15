@@ -39,11 +39,60 @@ MMR_OUT_GAME_TYPES = {DEATHMATCH: "Deathmatch"}
 REDNECK = "redneckchristmas"
 
 
-def has_teams(game_type: Optional[int]) -> bool:
-    """True for a game type played by two teams (co-op included: humans against bots)."""
+def has_teams(game_type: Optional[int], teams_seen=None) -> bool:
+    """True for a game type played by two teams (co-op included: humans against bots).
+
+    King of the Hill counts as two teams only when players are SEEN on both team 1 and
+    team 2 (``teams_seen``: the team numbers of the players in the round, or None when
+    the caller can't say, which counts as yes).  Our records hold no KOTH round yet
+    (checked 2026-12-15 on a copy: DM, TDM, TKOTH, FB, AAS, co-op only), and in
+    deathmatch the server puts everybody on team 1 (mmr_collector.py comment, records:
+    every DM kill is team 1 on team 1).  Should a KOTH server ever do the same, this
+    keeps every kill from being taken for a team kill."""
     if game_type is None:
         return False
-    return bool(game_type & TEAM_BIT) or game_type in TWO_TEAM_EXTRA
+    if game_type & TEAM_BIT:
+        return True
+    if game_type in TWO_TEAM_EXTRA:
+        if teams_seen is None:
+            return True
+        seen = set(teams_seen)
+        return 1 in seen and 2 in seen
+    return False
+
+
+def engine_has_no_teams(game_type: Optional[int]) -> bool:
+    """The engine itself only knows teams in game types with the 0x10000 bit
+    (GameEvent_ProcessScoring, Kong L266631-266638): in King of the Hill it scores a
+    kill on your own side as an enemy kill (the kills counter goes up).  Callers that
+    count kills from that counter take such a team kill back out themselves."""
+    return game_type is None or not (game_type & TEAM_BIT)
+
+
+def teams_seen_in_memory(mem, entities, team_offset: int) -> set:
+    """The team bytes of the given entity pointers (best effort; a failed read is skipped)."""
+    seen = set()
+    for entity in entities:
+        if not entity:
+            continue
+        try:
+            seen.add(mem.read(entity + team_offset, 1)[0])
+        except Exception:
+            continue
+    return seen
+
+
+def round_has_teams(game_type: Optional[int], mem, entities, team_offset: int) -> bool:
+    """has_teams() for a memory reader: the team bytes are only read for King of the Hill."""
+    if game_type is None or not has_teams(game_type):
+        return False
+    if game_type & TEAM_BIT:
+        return True
+    return has_teams(game_type, teams_seen_in_memory(mem, entities, team_offset))
+
+
+TEAM_GAME_SQL = "((r.game_type & %d) <> 0 OR r.game_type IN (%s))" % (
+    TEAM_BIT, ", ".join(str(int(g)) for g in sorted(TWO_TEAM_EXTRA)))
 
 
 def is_redneck(mission: Optional[str]) -> bool:
@@ -76,5 +125,5 @@ MMR_ROUND_SQL = ("r.id IS NOT NULL AND NOT (r.game_type IS NOT NULL AND (%s OR %
 NEVER_IN_MMR_TEXT = "deathmatch, co-op, Redneck Christmas and kills on or by AI"
 
 
-__all__ = ["has_teams", "is_redneck", "round_counts_for_mmr", "MMR_ROUND_SQL", "NEVER_IN_MMR_TEXT",
+__all__ = ["has_teams", "TEAM_GAME_SQL", "is_redneck", "round_counts_for_mmr", "MMR_ROUND_SQL", "NEVER_IN_MMR_TEXT",
            "TEAM_BIT", "DEATHMATCH", "KING_OF_THE_HILL", "SEARCH_AND_DESTROY"]

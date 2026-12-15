@@ -137,7 +137,15 @@ def timelines_from_json(data) -> dict:
     if not isinstance(data, dict):
         return out
     for name, rows in data.items():
-        steps = [s for s in (TimedStep.from_json(r) for r in (rows or ())) if s is not None]
+        # One bad step is left out, never the page (review-1215 05-missions B17, 14-weather 2).
+        steps = []
+        for row in (rows if isinstance(rows, list) else ()):
+            try:
+                step = TimedStep.from_json(row)
+            except Exception:
+                step = None
+            if step is not None:
+                steps.append(step)
         if str(name).strip() and steps:
             out[str(name)] = sort_steps(steps)
     return out

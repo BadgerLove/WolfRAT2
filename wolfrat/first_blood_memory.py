@@ -135,6 +135,7 @@ class FirstBloodMemory:
         self._timer = timer
         self._seen: dict = {}            # slot -> _Seen at the last poll
         self._deaths: dict = {}          # victim slot -> _Death not yet matched to a kill
+        self._teamkills: dict = {}       # killer slot -> KOTH team kills its kills counter will show
         self._counting = False           # a first look has been taken
         self._new_map = False            # counting starts from 0 once the map is running
         self._pid = None
@@ -145,7 +146,7 @@ class FirstBloodMemory:
         """Start counting again.  ``new_map``: a real map change - every counter
         started at 0 when it loaded, so kills already there are this map's (a
         poll during the old map's round-over wait counts nothing)."""
-        self._seen, self._deaths = {}, {}
+        self._seen, self._deaths, self._teamkills = {}, {}, {}
         self._counting = False
         self._new_map = new_map
 
@@ -222,7 +223,7 @@ class FirstBloodMemory:
             # The round is over: no first blood until the next map is running, and
             # that map starts every counter at 0 (the latch only comes down in
             # Game_StartMission, after the stats reset).
-            self._seen, self._deaths = {}, {}
+            self._seen, self._deaths, self._teamkills = {}, {}, {}
             self._counting, self._new_map = False, True
             return []
         rows = self._read_slots(mem)
@@ -245,6 +246,11 @@ class FirstBloodMemory:
             if last is None or last.name != row.name:
                 continue                         # someone new in this slot: count from what they have
             gained = row.kills - last.kills
+            pending = self._teamkills.get(slot, 0)
+            if pending and gained > 0:           # KOTH team kills the counter took as kills
+                taken = min(gained, pending)
+                gained -= taken
+                self._teamkills[slot] = pending - taken
             if gained <= 0:
                 continue                         # same, or lower (team change, Zero Score): count from here
             if skip(row.name.strip()):
@@ -258,6 +264,7 @@ class FirstBloodMemory:
                               first.victim.strip() if first else ""))
         self._deaths = {v: d for v, d in self._deaths.items()
                         if now - d.seen < DEATH_KEEP_SECONDS and v in rows}
+        self._teamkills = {k: n for k, n in self._teamkills.items() if n > 0 and k in rows}
         # In the order they happened.  Kills with no clock (a bot, a victim who left)
         # go after: the server keeps no time for them, so their order is slot order.
         found.sort(key=lambda k: (k.clock is None, k.clock or 0, k.slot))
@@ -288,8 +295,9 @@ class FirstBloodMemory:
         """Every player who died since the last poll and was killed by an enemy
         player: (death clock, killer's slot), kept until that killer's counter
         shows the kill (the two can fall either side of a read)."""
+        from wolfrat import game_modes
         by_entity = {r.entity: slot for slot, r in rows.items() if r.entity}
-        game_type = None
+        game_type = teams = None
         for slot, row in rows.items():
             last = before.get(slot)
             if (not row.died_at or not row.entity or last is None or last.name != row.name
@@ -301,8 +309,12 @@ class FirstBloodMemory:
                 continue                         # no player killed them, or a suicide
             if game_type is None:
                 game_type = _u32(mem, GAME_TYPE_VA)
-            if game_type & TEAMS and (mem.read(attacker + TEAM_OFFSET, 1)
-                                      == mem.read(row.entity + TEAM_OFFSET, 1)):
+                # King of the Hill is two teams too (Dale 2026-12-15; game_modes.py)
+                teams = game_modes.round_has_teams(game_type, mem, by_entity, TEAM_OFFSET)
+            if teams and (mem.read(attacker + TEAM_OFFSET, 1)
+                          == mem.read(row.entity + TEAM_OFFSET, 1)):
+                if game_modes.engine_has_no_teams(game_type):
+                    self._teamkills[killer] = self._teamkills.get(killer, 0) + 1
                 continue                         # a team kill
             self._deaths[slot] = _Death(row.died_at, killer, row.name, now)
 

@@ -17,8 +17,10 @@ from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
                              QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout)
 
+from wolfrat import safe_store
 from wolfrat import career
 from wolfrat.career import CareerStore, CareerTracker, Rank, build_ranks
+from wolfrat.kill_feed_memory import KillFeedMemory
 
 SETTINGS_FILE = "wolfrat_career.json"
 DATABASE_FILE = "wolfrat_career.db"
@@ -54,9 +56,26 @@ class RanksDialog(QDialog):
             row.addWidget(button)
         layout.addLayout(row)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        self.problem_lbl = QLabel()
+        self.problem_lbl.setWordWrap(True)
+        self.problem_lbl.setStyleSheet("color: #c03030;")
+        layout.addWidget(self.problem_lbl)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    def accept(self) -> None:
+        """Never close with a row that can't be read: it would be dropped without a word."""
+        bad = self.bad_rows()
+        if bad:
+            self.table.clearSelection()
+            for at in bad:
+                self.table.selectRow(at)
+            self.problem_lbl.setText(
+                "Row " + ", ".join(str(at + 1) for at in bad) + ": the XP must be a whole number "
+                "(for example 5000, 5,000 or 5k). Fix or remove the marked rows, then press OK.")
+            return
+        super().accept()
 
     def _fill(self, rows) -> None:
         self.table.setRowCount(0)
@@ -82,14 +101,71 @@ class RanksDialog(QDialog):
     def _defaults(self) -> None:
         self._fill(career.DEFAULT_RANKS)
 
+    @staticmethod
+    def parse_xp(text: str) -> Optional[int]:
+        """'5000', '5,000', '9 000', '5k', '1.5k', '2m' -> the number; anything else None."""
+        raw = str(text or "").replace(",", "").replace(" ", "").replace(" ", "").lower()
+        scale = 1
+        if raw.endswith("k"):
+            raw, scale = raw[:-1], 1000
+        elif raw.endswith("m"):
+            raw, scale = raw[:-1], 1000000
+        if not raw or not raw.isascii():
+            return None
+        try:
+            value = float(raw) * scale
+        except ValueError:
+            return None
+        if value < 0 or value != value or value > 10 ** 12 or (scale == 1 and not raw.isdigit()):
+            return None
+        return int(round(value))
+
+    def _row(self, at: int) -> tuple:
+        name = self.table.item(at, 0).text().strip() if self.table.item(at, 0) else ""
+        xp = self.parse_xp(self.table.item(at, 1).text() if self.table.item(at, 1) else "")
+        return name, xp
+
+    def bad_rows(self) -> list:
+        """Rows with a name but an XP that can't be read (an empty row is just left out)."""
+        bad = []
+        for at in range(self.table.rowCount()):
+            name, xp = self._row(at)
+            raw = self.table.item(at, 1).text().strip() if self.table.item(at, 1) else ""
+            if (name or raw) and (not name or xp is None):
+                bad.append(at)
+        return bad
+
     def rows(self) -> list:
         found = []
         for at in range(self.table.rowCount()):
-            name = self.table.item(at, 0).text().strip() if self.table.item(at, 0) else ""
-            xp = (self.table.item(at, 1).text() if self.table.item(at, 1) else "").replace(",", "").strip()
-            if name and xp.isdigit():
-                found.append((name, int(xp)))
+            name, xp = self._row(at)
+            if name and xp is not None:
+                found.append((name, xp))
         return found
+
+
+class _HandleReader:
+    """KillFeedMemory's reader, on a server handle somebody else holds (never released here)."""
+
+    def __init__(self, source: Callable[[], object]) -> None:
+        self._source = source
+        self.status = "Server's memory not read on this PC."
+
+    def handle(self):
+        try:
+            return self._source()
+        except Exception:
+            return None
+
+    @property
+    def pid(self):
+        mem = self.handle()
+        if mem is None:
+            return None
+        return getattr(mem, "pid", None) or id(mem)     # a new handle = a new count
+
+    def release(self, _why: str) -> None:
+        pass
 
 
 class CareerPanel(QGroupBox):
@@ -116,13 +192,18 @@ class CareerPanel(QGroupBox):
         # !kd, rank ups and the web admin read the hub's totals and ladder.  This PC's totals are
         # still counted, so unticking falls back at once.
         self.global_link = None
+        # The server handle the Save player stats box reads with (main window wiring): the best
+        # streak comes from the kill feed in the order things happened (Dale 2026-12-15).
+        self.memory_source: Callable[[], object] = lambda: None
+        self.waiting_reason: Callable[[], str] = lambda: ""     # why there's no server (04 #17)
+        self._feed = KillFeedMemory(reader=_HandleReader(lambda: self.memory_source()))
         self._offsets: dict = {}          # name_lower -> {version, hub XP, XP here the hub has not counted yet}
         self._announced: dict = {}        # name_lower -> highest rank announced (global mode, this run)
         self._deferred: dict = {}         # name_lower -> rank reached in a round the hub will not count (yet)
         try:
             self.store = CareerStore(os.path.join(folder, DATABASE_FILE))
             self.tracker = CareerTracker(self.store, ranks=self.ranks, ranked_up=self._ranked_up,
-                                         xp_offset=self._xp_offset)
+                                         xp_offset=self._xp_offset, log=self._log)
         except Exception as exc:                 # a locked or broken file: the rest of WolfRAT still runs
             self._log(f"could not open {DATABASE_FILE}: {exc}")
         self._build()
@@ -131,22 +212,30 @@ class CareerPanel(QGroupBox):
         self._timer.start(FLUSH_MS)
 
     # ---- settings file ----------------------------------------------------------
+    _LABEL = "Your ranks and XP settings (wolfrat_career.json)"
+
     def _load(self) -> dict:
-        try:
-            with open(self._path) as f:
-                data = json.load(f)
-            return data if isinstance(data, dict) else {}
-        except (OSError, ValueError):
-            return {}
+        # safe_store (review-1215 17-core pattern 1): BOM-tolerant; a damaged
+        # file is kept as .damaged-<date> and the owner told, never read as
+        # "no settings" and saved over.
+        # One wrong value falls back to its own default (04-players: the
+        # owner's ranks are never swapped for the 50 defaults because of it).
+        data = safe_store.load_data(self._path, label=self._LABEL)
+        for key, default in DEFAULTS.items():
+            if key in data:
+                data[key] = safe_store.pick(data, key, default, type(default), label=self._LABEL)
+        if "ranks" in data and not isinstance(data["ranks"], list):
+            safe_store.pick(data, "ranks", [], list, label=self._LABEL)      # one log line
+            del data["ranks"]
+        elif "ranks" in data:
+            data["ranks"] = [row for row in data["ranks"]
+                             if isinstance(row, list) and len(row) == 2 and isinstance(row[0], str)]
+        return data
 
     def _save(self) -> None:
         data = dict(self._settings)
         data["ranks"] = [[rank.name, rank.xp] for rank in self._ranks]
-        try:
-            with open(self._path, "w") as f:
-                json.dump(data, f, indent=2)
-        except OSError:
-            pass
+        safe_store.save(self._path, data, label=self._LABEL)
 
     # ---- what the rest of WolfRAT asks ------------------------------------------
     @property
@@ -249,7 +338,27 @@ class CareerPanel(QGroupBox):
         if not self.tracking:
             return
         self._observed_at = time.monotonic()
+        slots = list(slots)
+        rebased = frozenset(rebased)
+        for slot in slots:
+            if slot.key in rebased:              # old score written back: not kills made now
+                try:
+                    self._feed.restored(slot.name, slot.kills, slot.deaths)
+                except Exception:
+                    pass
         self.tracker.observe(slots, rebased)
+        try:
+            events = self._feed.poll()
+        except Exception as exc:                 # the streak never stops the totals
+            events = None
+            self._log(f"kill feed for the best streak failed: {exc}")
+        if events:
+            self.tracker.feed(events)
+
+    def switched_off(self, command: str) -> bool:
+        """The owner has stats tracking on and this command's box unticked: the command is
+        off, and nothing else (the old !kd line) answers in its place (04-players #10)."""
+        return self.tracking and not self._settings.get(command.lstrip("!"), False)
 
     def tone_wanted(self) -> bool:
         """Rank-up lines should go out with the sound for the promoted player."""
@@ -319,7 +428,10 @@ class CareerPanel(QGroupBox):
             "Adds up every player's kills, deaths, headshots, knife kills, medic revives and heals,\n"
             "zone takeovers, best kill streak, time played and XP, round after round.\n"
             "XP is the game's own exp points, the number on the end-of-round board.\n"
-            "Needs the server running on this PC.")
+            "Needs the server running on this PC.\n"
+            "Not the same as 'Enable stats tracking' on the Sprees tab: that one keeps the\n"
+            "older kills / deaths numbers, used by !kd (and !stats) only when this box has\n"
+            "nothing to read, for example on a WolfRAT that is not on the server's PC.")
         layout.addWidget(self.track_box)
         self.stats_box = self._tick_box(
             "!stats command", "stats",
@@ -394,7 +506,12 @@ class CareerPanel(QGroupBox):
         players = self.store.count()
         table = f"{players} player{'' if players == 1 else 's'} in the table, {len(self._ranks)} ranks."
         if not self.linked():
-            return f"Waiting - needs the server running on this PC. {table}"
+            from wolfrat.keep_stats import waiting_text
+            try:
+                why = self.waiting_reason()
+            except Exception:
+                why = ""
+            return f"{waiting_text(why)} {table}"
         count = self.tracker.tracking
         return f"On - counting {count} player{'' if count == 1 else 's'}. {table}"
 

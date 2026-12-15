@@ -31,6 +31,8 @@ import os
 import threading
 from typing import Callable, Optional
 
+from wolfrat import safe_store
+
 FULL, MANUAL, UNDECIDED = "full", "manual", "undecided"
 _SAVED = (FULL, MANUAL)
 
@@ -70,29 +72,44 @@ class ManualMode:
             self._noted = set()
             self._listeners = []
 
-    def _read(self) -> dict:
-        if not self._path or not os.path.exists(self._path):
-            return {}
-        try:
-            with open(self._path, "r", encoding="utf-8") as handle:
-                data = json.load(handle)
-        except (OSError, ValueError):
-            return {}
-        servers = data.get("servers") if isinstance(data, dict) else None
+    _LABEL = "Manual mode answers (wolfrat_manual_mode.json)"
+
+    @staticmethod
+    def _clean(servers) -> dict:
+        """{server: answer}; 'Full' typed by hand counts as 'full'."""
         if not isinstance(servers, dict):
             return {}
-        return {str(k): v for k, v in servers.items() if v in _SAVED}
+        out = {}
+        for k, v in servers.items():
+            v = v.lower() if isinstance(v, str) else v
+            if v in _SAVED:
+                out[str(k)] = v
+        return out
+
+    def _read(self) -> dict:
+        # safe_store (review-1215 06-settings M7, 17-core pattern 1): a damaged
+        # file is kept aside and the owner told; a capital letter is accepted.
+        if not self._path:
+            return {}
+        data = safe_store.load_data(self._path, label=self._LABEL)
+        return self._clean(data.get("servers"))
 
     def _write(self) -> None:
         if not self._path:
             return
-        try:
-            tmp = self._path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as handle:
-                json.dump({"servers": self._choices}, handle, indent=2)
-            os.replace(tmp, self._path)
-        except OSError:
-            pass                      # the mode still holds for this session
+
+        def merge(base, disk, ours):
+            # Two WolfRATs on one folder: each keeps the other's answers.
+            return {"servers": safe_store.merge3((base or {}).get("servers") or {},
+                                                  self._clean((disk or {}).get("servers")),
+                                                  ours["servers"])}
+
+        def adopt(merged):
+            self._choices = self._clean(merged.get("servers"))
+
+        # A failed write: the mode still holds for this session (logged by safe_store).
+        safe_store.save(self._path, {"servers": dict(self._choices)}, label=self._LABEL,
+                        merge=merge, adopt=adopt)
 
     def on_change(self, listener: Callable[[], None]) -> None:
         self._listeners.append(listener)

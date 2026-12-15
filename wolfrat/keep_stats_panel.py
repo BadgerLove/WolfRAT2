@@ -17,6 +17,8 @@ from typing import Callable
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QCheckBox, QGroupBox, QLabel, QVBoxLayout
 
+from wolfrat import manual_mode
+from wolfrat import safe_store
 from wolfrat.keep_stats import StatsKeeper, status_text
 
 SETTINGS_FILE = "wolfrat_keep_stats.json"
@@ -30,6 +32,7 @@ class KeepStatsPanel(QGroupBox):
         super().__init__("Restore disconnected stats", parent)
         self._path = os.path.join(folder, SETTINGS_FILE)
         self.keeper = StatsKeeper(log=log, restored=restored)
+        self.keeper.quiet = manual_mode.quiet          # 04-players #12: nothing written in Manual mode
         settings = self._load()
         self.keeper.enabled = settings.get("enabled", True) is not False
         self.keeper.keep_on_team_change = settings.get("team_change", True) is not False
@@ -37,28 +40,25 @@ class KeepStatsPanel(QGroupBox):
         self._log = log
         self._memory = None
         self._reader = None                       # the same handle, writable or not
+        self.waiting_reason = ""                  # why there is no server handle (Weather tab's words)
         self._build()
         self._timer = QTimer(self)                # the Weather tab only polls every 5 s
         self._timer.timeout.connect(self._tick)
         self._timer.start(TICK_MS)
 
     # ---- settings file ----------------------------------------------------------
+    _LABEL = "Restore disconnected stats settings (wolfrat_keep_stats.json)"
+
     def _load(self) -> dict:
-        try:
-            with open(self._path) as f:
-                data = json.load(f)
-            return data if isinstance(data, dict) else {}
-        except (OSError, ValueError):
-            return {}
+        # safe_store (review-1215 17-core pattern 1): BOM-tolerant; a damaged
+        # file is kept as .damaged-<date> and the owner told, never read as
+        # "no settings" and saved over.
+        return safe_store.load_data(self._path, label=self._LABEL)
 
     def _save(self) -> None:
-        try:
-            with open(self._path, "w") as f:
-                json.dump({"enabled": self.keeper.enabled,
+        safe_store.save(self._path, {"enabled": self.keeper.enabled,
                            "team_change": self.keeper.keep_on_team_change,
-                           "hung_copy": self.keeper.hand_over_hung}, f, indent=2)
-        except OSError:
-            pass
+                           "hung_copy": self.keeper.hand_over_hung}, label=self._LABEL)
 
     # ---- UI -------------------------------------------------------------------------
     def _build(self) -> None:
@@ -113,7 +113,7 @@ class KeepStatsPanel(QGroupBox):
         self.refresh_status()
 
     def refresh_status(self) -> None:
-        self.status_lbl.setText(status_text(self.keeper))
+        self.status_lbl.setText(status_text(self.keeper, self.waiting_reason))
 
     # ---- the Weather tab's server handle --------------------------------------------
     def wants_write(self) -> bool:
@@ -123,13 +123,17 @@ class KeepStatsPanel(QGroupBox):
         """Hand every player's counters on once a second (the Stats, XP and ranks box)."""
         self.keeper.watch = watch
 
-    def no_server(self, _text: str) -> None:
+    def no_server(self, text: str) -> None:
         self._memory = None
         self._reader = None
+        # 04-players #17: the real reason (another PC, an exe WolfRAT doesn't know ...) is
+        # shown in this box and the stats box, not only on the Weather tab.
+        self.waiting_reason = str(text or "").strip()
 
     def server_tick(self, memory, writable: bool) -> None:
         self._memory = memory if writable else None
         self._reader = memory
+        self.waiting_reason = ""
 
     def _tick(self) -> None:
         try:

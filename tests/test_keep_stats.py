@@ -444,6 +444,9 @@ def test_status_text(server, keeper):
 def store(tmp_path):
     from wolfrat import app
     instance = app.StatsStore(SimpleNamespace(path=lambda name: tmp_path / name))
+    # A minute between list reads: the death-loop guard (career.max_deaths) refuses more
+    # deaths than the time between two reads can hold.
+    instance._clock = __import__("itertools").count(0, 60).__next__
     yield instance
     instance.close()
 

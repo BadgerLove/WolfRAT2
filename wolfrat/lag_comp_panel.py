@@ -28,6 +28,7 @@ from PyQt6.QtWidgets import (
 
 from wolfrat import lag_comp as lc
 from wolfrat import player_tune as pt
+from wolfrat import safe_store
 from wolfrat.weather_wildlife_page import scroll_column
 
 BANNER = (
@@ -1294,15 +1295,25 @@ class LagCompPanel(QWidget):
                 self.history_table.setItem(r, c, QTableWidgetItem(text))
 
     # ------------------------------------------------------------ settings
+    _LABEL = "Lag compensation settings (wolfrat_lag_comp.json)"
+    _NUMBERS = ("extra_ms", "max_ms", "min_ping_ms", "tune_mode", "knife_mode", "send_budget",
+                "defaults_level")
+    _FLAGS = ("on", "observe", "reapply", "auto_enabled_once")
+
     def _load(self) -> dict:
-        try:
-            if self._file.exists():
-                data = json.loads(self._file.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    return data
-        except Exception:
-            pass
-        return {}
+        # safe_store + one check per value (review-1215 01-server 3,
+        # 17-core pattern 1): a value of the wrong kind is dropped (its own
+        # default is used, one log line) instead of stopping WolfRAT opening.
+        data = safe_store.load_data(self._file, label=self._LABEL)
+        for keys, kind in ((self._NUMBERS, int), (self._FLAGS, bool)):
+            for key in keys:
+                if key in data:
+                    value = safe_store.pick(data, key, None, kind, label=self._LABEL)
+                    if value is None:
+                        del data[key]
+                    else:
+                        data[key] = value
+        return data
 
     def _show_event_log(self):
         text = "\n".join(self._events.lines[-80:]) if self._events.lines else "No events logged yet."
@@ -1326,7 +1337,5 @@ class LagCompPanel(QWidget):
                 "reapply": self._reapply,
                 "auto_enabled_once": self._auto_enabled_once,
                 "defaults_level": self._defaults_level}
-        try:
-            self._file.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        except Exception as exc:
-            self._log(f"Lag compensation: could not save settings ({exc}).")
+        if not safe_store.save(self._file, data, label=self._LABEL):
+            self._log("Lag compensation: could not save settings (the log says why).")

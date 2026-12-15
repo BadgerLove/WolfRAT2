@@ -35,6 +35,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Iterable, Mapping, Optional
 
+from wolfrat import safe_store
+
 SETTINGS_FILE = "wolfrat_alts.json"
 TOGETHER_SECONDS = 180.0      # on the server at the same time this long = two people
                               # (a rejoin while the old copy hangs overlaps for up to 2 minutes)
@@ -108,40 +110,63 @@ class AltBook:
         self.version = 0                    # goes up with every change: time to work the ratings out again
         self._load()
 
+    _LABEL = "Linked player names (wolfrat_alts.json)"
+
     def _load(self) -> None:
+        # safe_store (review-1215 04-players, 17-core pattern 1): a damaged
+        # file is kept aside and the owner told; one wrong value is skipped.
         if not self._path:
             return
-        try:
-            with open(self._path, encoding="utf-8") as f:
-                data = json.load(f)
-        except (OSError, ValueError):
-            return
-        if not isinstance(data, dict):
-            return
+        self._take(safe_store.load_data(self._path, label=self._LABEL))
+
+    def _take(self, data) -> None:
+        def items(name):
+            value = data.get(name)
+            return value if isinstance(value, list) else ()
         for name, into in (("apart", self._apart), ("together", self._together)):
-            for entry in data.get(name) or ():
+            for entry in items(name):
                 if isinstance(entry, (list, tuple)) and len(entry) == 2 and key(entry[0]) != key(entry[1]):
                     into.add(pair(entry[0], entry[1]))
         self._together -= self._apart
-        for entry in data.get("history") or ():
+        for entry in items("history"):
             if isinstance(entry, (list, tuple)) and len(entry) == 4:
                 try:
                     self._history.append([float(entry[0]), str(entry[1]), str(entry[2]), str(entry[3])])
                 except (TypeError, ValueError):
                     pass
-        self._known = {key(name) for name in data.get("known") or () if isinstance(name, str)}
+        self._known = {key(name) for name in items("known") if isinstance(name, str)}
+
+    @staticmethod
+    def _merge(base, disk, ours):
+        """Two WolfRATs on one folder: each keeps the other's links."""
+        if not isinstance(disk, dict):
+            return ours
+        base = base if isinstance(base, dict) else {}
+        out = {}
+        for name in ("apart", "together", "known"):
+            out[name] = sorted(safe_store.merge_lists(base.get(name) or [], disk.get(name) or [],
+                                                      ours[name], lambda e: json.dumps(e)),
+                               key=lambda e: json.dumps(e))
+        history = safe_store.merge_lists(base.get("history") or [], disk.get("history") or [],
+                                         ours["history"], lambda e: json.dumps(e))
+        out["history"] = sorted(history, key=lambda e: e[0] if isinstance(e, list) and e and
+                                isinstance(e[0], (int, float)) else 0)[-HISTORY_KEPT:]
+        return out
+
+    def _adopt(self, merged) -> None:
+        # Called from _save, which always runs with self._lock held.
+        self._apart, self._together, self._history = set(), set(), []
+        self._take(merged)
+        self.version += 1
 
     def _save(self) -> None:
         if not self._path:
             return
-        try:
-            with open(self._path, "w", encoding="utf-8") as f:
-                json.dump({"apart": sorted(map(list, self._apart)),
-                           "together": sorted(map(list, self._together)),
-                           "known": sorted(self._known),
-                           "history": self._history[-HISTORY_KEPT:]}, f, indent=2)
-        except OSError:
-            pass
+        safe_store.save(self._path, {"apart": sorted(map(list, self._apart)),
+                                     "together": sorted(map(list, self._together)),
+                                     "known": sorted(self._known),
+                                     "history": self._history[-HISTORY_KEPT:]},
+                        label=self._LABEL, merge=self._merge, adopt=self._adopt)
 
     def _change(self, add: Optional[set], drop: tuple, value: tuple, what: str) -> None:
         with self._lock:
