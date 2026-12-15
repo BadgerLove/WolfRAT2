@@ -12430,6 +12430,8 @@ class MainWindow(QMainWindow):
             _collector.database_path,
             log=_global_log,
             server_pid=_server_pid,
+            quiet=manual_mode.quiet,
+            open_round=lambda: getattr(getattr(_collector, "_tracker", None), "round", None),
         )
         _collector.global_link = self.global_stats_panel.link
         self.career_panel.global_link = self.global_stats_panel.link

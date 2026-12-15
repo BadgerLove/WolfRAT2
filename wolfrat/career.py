@@ -286,14 +286,16 @@ class CareerTracker:
     def __init__(self, store: CareerStore, clock: Callable[[], float] = time.monotonic,
                  ranks: Callable[[], Sequence[Rank]] = lambda: build_ranks(),
                  ranked_up: Callable[[str, Rank], None] = lambda _name, _rank: None,
-                 xp_offset: Callable[[str], int] = lambda _name: 0,
+                 xp_offset: Callable[..., int] = lambda _name, **_info: 0,
                  log: Callable[[str], None] = lambda _text: None) -> None:
         self.store = store
         self._clock = clock
         self._ranks = ranks
         self._ranked_up = ranked_up
         # With the global TAC stats on (global_stats.py): XP the player has beyond this PC's total,
-        # so a rank up is the GLOBAL XP crossing a rank through play on this server.
+        # so a rank up is the GLOBAL XP crossing a rank through play on this server.  It is told the XP
+        # about to be added and whether the slot's counters were just wiped (a new round), so it can keep
+        # this server's not-yet-counted XP across new hub tables (review 2026-12-15, 04-players 37).
         self._xp_offset = xp_offset
         self._log = log
         self._last: dict = {}            # slot key -> counters at the last look
@@ -381,7 +383,7 @@ class CareerTracker:
             return
         career = self.store.hold(slot.name)
         try:
-            offset = int(self._xp_offset(slot.name) or 0)
+            offset = int(self._xp_offset(slot.name, gained=gained["xp"], new_round=wiped) or 0)
         except Exception:
             offset = 0
         rank_before = rank_for(career.xp + offset, ranks)

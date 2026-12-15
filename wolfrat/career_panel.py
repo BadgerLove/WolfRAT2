@@ -26,6 +26,7 @@ SETTINGS_FILE = "wolfrat_career.json"
 DATABASE_FILE = "wolfrat_career.db"
 FLUSH_MS = 10000
 LINKED_SECONDS = 5.0
+SETTLE_SECONDS = 180.0     # global stats: a finished round the hub has not counted by then never will be
 DEFAULTS = {"track": True, "stats": True, "rank": True, "announce": True, "announce_from": 6,
             "tone": True}
 
@@ -196,8 +197,9 @@ class CareerPanel(QGroupBox):
         self.memory_source: Callable[[], object] = lambda: None
         self.waiting_reason: Callable[[], str] = lambda: ""     # why there's no server (04 #17)
         self._feed = KillFeedMemory(reader=_HandleReader(lambda: self.memory_source()))
-        self._offsets: dict = {}          # name_lower -> (table version, XP beyond this PC's total)
+        self._offsets: dict = {}          # name_lower -> {version, hub XP, XP here the hub has not counted yet}
         self._announced: dict = {}        # name_lower -> highest rank announced (global mode, this run)
+        self._deferred: dict = {}         # name_lower -> rank reached in a round the hub will not count (yet)
         try:
             self.store = CareerStore(os.path.join(folder, DATABASE_FILE))
             self.tracker = CareerTracker(self.store, ranks=self.ranks, ranked_up=self._ranked_up,
@@ -253,20 +255,76 @@ class CareerPanel(QGroupBox):
         except Exception:
             return None
 
-    def _xp_offset(self, name: str) -> int:
-        """Global XP beyond this PC's total, worked out once per hub table (0 with the box off)."""
+    def _xp_offset(self, name: str, gained: int = 0, new_round: bool = False) -> int:
+        """Global XP beyond this PC's total (0 with the box off), so that this PC's XP + the offset = the
+        hub's XP + what this server has earned that the hub has not counted yet.
+
+        Review 2026-12-15, 04-players 37: the offset used to be worked out again from each new hub
+        table, and a table that did not hold the open round yet threw away the XP earned in it, so
+        most rank-ups were never seen on a busy hub.  Now the XP earned here is kept as 'not counted
+        yet' (the open round, and finished rounds) and taken off only as the hub's number grows; a
+        finished round the hub has still not counted SETTLE_SECONDS after everything reached it is
+        one it will not count (fewer than 4 players, co-op), and is dropped."""
         view = self._global()
         if view is None:
             return 0
         key = name.strip().lower()
-        known = self._offsets.get(key)
-        if known is not None and known[0] == view.version:
-            return known[1]
-        global_xp = view.xp(name)
+        now = time.monotonic()
+        hub_xp = view.xp(name) or 0
         local = self.store.peek(name) if self.store is not None else None
-        offset = 0 if global_xp is None else global_xp - (local.xp if local is not None else 0)
-        self._offsets[key] = (view.version, offset)
-        return offset
+        local_xp = local.xp if local is not None else 0
+        st = self._offsets.get(key)
+        if st is None:
+            st = self._offsets[key] = {"version": view.version, "hub": hub_xp, "open": 0, "done": []}
+        else:
+            if new_round and st["open"]:
+                st["done"].append([st["open"], now])
+                st["open"] = 0
+            if view.version != st["version"]:
+                growth = hub_xp - st["hub"]
+                st["version"], st["hub"] = view.version, hub_xp
+                for chunk in st["done"]:                   # the hub counts the oldest rounds first
+                    if growth <= 0:
+                        break
+                    take = min(max(chunk[0], 0), growth)
+                    chunk[0] -= take
+                    growth -= take
+                if growth > 0 and st["open"] > 0:          # a leaver's upload carries the open round so far
+                    st["open"] -= min(st["open"], growth)
+            settled = self._hub_settled()
+            st["done"] = [c for c in st["done"] if c[0] > 0 and not (settled and now - c[1] > SETTLE_SECONDS)]
+        pending = st["open"] + sum(c[0] for c in st["done"])
+        st["open"] += int(gained or 0)
+        self._release_deferred(key, local.name if local is not None else name, hub_xp, hub_xp + pending)
+        return hub_xp + pending - local_xp
+
+    def _hub_settled(self) -> bool:
+        link = getattr(self, "global_link", None)
+        try:
+            return bool(link is not None and link.settled())
+        except Exception:
+            return False
+
+    def _round_counts(self) -> Optional[bool]:
+        """Will the hub count the round being played (4 real players, not co-op)?  None = not known."""
+        link = getattr(self, "global_link", None)
+        try:
+            return link.round_counts() if link is not None else None
+        except Exception:
+            return None
+
+    def _release_deferred(self, key: str, name: str, hub_xp: int, estimate: int) -> None:
+        """A rank reached in a round the hub would not count: announce it once the round counts (a 4th
+        player came) or the hub's own number holds it; forget it when the XP turned out not to count."""
+        held = self._deferred.get(key)
+        if held is None:
+            return
+        if estimate < held.xp:
+            del self._deferred[key]
+            return
+        if hub_xp >= held.xp or self._round_counts() is True:
+            del self._deferred[key]
+            self._ranked_up(name, held)
 
     def peek(self, name: str):
         """A player's totals for showing (web admin): the hub's with global stats on, else this PC's."""
@@ -342,6 +400,16 @@ class CareerPanel(QGroupBox):
             key = name.strip().lower()
             if rank.number <= self._announced.get(key, 0):
                 return
+            if self._round_counts() is False:
+                # the hub will not count this round as it stands (fewer than 4 players, co-op): the line
+                # waits until it does, so a rank is never announced that !rank then does not show
+                held = self._deferred.get(key)
+                if held is None or rank.number > held.number:
+                    self._deferred[key] = rank
+                    self._log(f"{name} reached rank {rank.number} {rank.name} here; announced once the hub "
+                              f"counts the round")
+                return
+            self._deferred.pop(key, None)
             self._announced[key] = rank.number
         self._log(f"{name} reached rank {rank.number} {rank.name}")
         if self._settings["announce"] and self._settings["rank"] and rank.number >= int(self._settings["announce_from"]):

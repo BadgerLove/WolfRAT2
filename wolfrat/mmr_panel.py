@@ -70,7 +70,7 @@ class MatchRecordsPanel(QGroupBox):
             "for each side they were on, and every kill. The player rating (MMR) will be\n"
             "worked out from these records, so the sooner they start the better.\n"
             "It only reads the server, and it needs WolfRAT on the server's PC.\n"
-            f"The records stay on this PC, in {DATABASE_FILE}. IP addresses are not stored in it.")
+            f"The records are kept on this PC, in {DATABASE_FILE} (IP addresses are not stored in it); with a Global TAC box ticked, rounds are also sent to the FMJ hub.")
         self.keep_box.toggled.connect(self._toggled)
         layout.addWidget(self.keep_box)
         self.team_box = QCheckBox("Count revives and zone captures in the rating (team play)")
