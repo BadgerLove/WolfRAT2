@@ -9,7 +9,10 @@ import urllib.request
 import uuid
 
 
-BSTATS_URL = "http://fmj-squad.com/bstats/ping"
+# https since 2026-12-15 (review 17-core fault 24): checked first that the https
+# route reaches the B-Stats server with this User-Agent. Always on, no switch
+# (Dale, 2026-12-15).
+BSTATS_URL = "https://fmj-squad.com/bstats/ping"
 HEARTBEAT_INTERVAL = 30 * 60
 TIMEOUT = 5
 # Must be set explicitly. Cloudflare 403s urllib's default "Python-urllib/3.x"
@@ -85,7 +88,7 @@ def _heartbeat_loop(stop_event):
         _ping("heartbeat")
 
 
-def _stop_locked():
+def _stop_locked(join_timeout=None):
     """Stop owned workers while the caller holds ``_lifecycle_lock``."""
     global _stop_event, _threads
 
@@ -93,11 +96,13 @@ def _stop_locked():
     if stop_event is not None:
         stop_event.set()
 
+    if join_timeout is None:
+        join_timeout = max(float(TIMEOUT) + 1.0, 0.0)
     current = threading.current_thread()
     survivors = []
     for thread in _threads:
         if thread is not current and thread.is_alive():
-            thread.join(timeout=max(float(TIMEOUT) + 1.0, 0.0))
+            thread.join(timeout=max(float(join_timeout), 0.0))
         if thread.is_alive():
             survivors.append(thread)
 
@@ -138,7 +143,11 @@ def bstats_start(tool, version, *, data_dir):
         heartbeat.start()
 
 
-def bstats_stop():
-    """Signal and join every telemetry worker; safe to call repeatedly."""
+def bstats_stop(join_timeout=None):
+    """Signal and join every telemetry worker; safe to call repeatedly.
+
+    ``join_timeout``: the longest wait per worker (default TIMEOUT + 1 s).
+    WolfRAT's close passes 0.5 s: the workers are daemon threads, so one
+    still inside a slow ping just ends with the process (17-core fault 23)."""
     with _lifecycle_lock:
-        _stop_locked()
+        _stop_locked(join_timeout)
