@@ -490,10 +490,11 @@ class MapWeaponsKeeper:
         rule = MapRule(match=match, label=label,
                        weapons={entry.name: entry.mode.value for entry in entries},
                        saved=time.strftime("%Y-%m-%d %H:%M"))
-        self.config.rules = [old for old in self.config.rules if map_key(old.match) != map_key(match)]
+        # exact file names (review-1215): 'AS_Villa' no longer replaces 'AS-Villa'
+        self.config.rules = [old for old in self.config.rules if file_key(old.match) != file_key(match)]
         self.config.rules.append(rule)
         self.save()
-        if map_key(match) and map_key(match) == map_key(self.current_map or ""):
+        if file_key(match) and file_key(match) == file_key(self.current_map or ""):
             self.applied_map = self.current_map   # it IS what the server has right now
             self._manual = False
         return rule
@@ -504,25 +505,25 @@ class MapWeaponsKeeper:
         The maps do not need to be playing. Returns the new rules."""
         made = []
         for map_name, label in maps:
-            key = map_key(map_name)
-            if not key or key == map_key(source.match):
+            key = file_key(map_name)
+            if not key or key == file_key(source.match):
                 continue
             rule = MapRule(match=map_name.strip(), label=label or "", weapons=dict(source.weapons),
                            saved=time.strftime("%Y-%m-%d %H:%M"))
-            self.config.rules = [old for old in self.config.rules if map_key(old.match) != key]
+            self.config.rules = [old for old in self.config.rules if file_key(old.match) != key]
             self.config.rules.append(rule)
             made.append(rule)
         if made:
             self.save()
-        current = map_key(self.current_map or "")
-        if self.config.enabled and current and any(map_key(rule.match) == current for rule in made):
+        current = file_key(self.current_map or "")
+        if self.config.enabled and current and any(file_key(rule.match) == current for rule in made):
             self._manual = False                     # the map being played just got new weapons
             self._applies_this_map = 0
             self._ask(self.current_map, "rule copied")
         return made
 
     def remove_rule(self, match: str) -> None:
-        self.config.rules = [rule for rule in self.config.rules if map_key(rule.match) != map_key(match)]
+        self.config.rules = [rule for rule in self.config.rules if file_key(rule.match) != file_key(match)]
         self.save()
 
     def save_default(self, entries: Sequence[WeaponEntry]) -> int:

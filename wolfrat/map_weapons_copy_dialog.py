@@ -35,10 +35,7 @@ class CopyRuleDialog(QDialog):
         row = QHBoxLayout()
         row.addWidget(QLabel("Copy the weapons of:"))
         self.source_combo = QComboBox()
-        for rule in keeper.config.rules:
-            self.source_combo.addItem(self._rule_name(rule) + f"   ({rule.summary()})", rule.match)
-        if source is not None:
-            self.source_combo.setCurrentIndex(max(self.source_combo.findData(source.match), 0))
+        self._fill_sources(source.match if source is not None else None)
         self.source_combo.currentIndexChanged.connect(self._fill)
         row.addWidget(self.source_combo, 1)
         col.addLayout(row)
@@ -85,6 +82,17 @@ class CopyRuleDialog(QDialog):
         self._fill()
 
     # ------------------------------------------------------------ helpers
+    def _fill_sources(self, keep=None) -> None:
+        """The 'Copy the weapons of' list; refilled after a copy (05 B12: a
+        rule just made could not be picked until the window was reopened)."""
+        self.source_combo.blockSignals(True)
+        self.source_combo.clear()
+        for rule in self.keeper.config.rules:
+            self.source_combo.addItem(self._rule_name(rule) + f"   ({rule.summary()})", rule.match)
+        if keep is not None:
+            self.source_combo.setCurrentIndex(max(self.source_combo.findData(keep), 0))
+        self.source_combo.blockSignals(False)
+
     def _rule_name(self, rule) -> str:
         return f"{rule.label}  ({rule.match})" if rule.label else rule.match
 
@@ -122,7 +130,7 @@ class CopyRuleDialog(QDialog):
             tick.setData(Qt.ItemDataRole.UserRole, (file_name, title))
             rule = map_weapons.rule_for(file_name, rules)
             is_source = source is not None and \
-                map_weapons.map_key(source.match) == map_weapons.map_key(file_name)
+                map_weapons.file_key(source.match) == map_weapons.file_key(file_name)
             # the map the weapons come from cannot be ticked
             tick.setFlags(Qt.ItemFlag.ItemIsEnabled if is_source
                           else Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
@@ -134,7 +142,7 @@ class CopyRuleDialog(QDialog):
                 now = "copying from this one"
             elif rule is None:
                 now = "no rule: " + map_weapons.NO_RULE_LABELS[self.keeper.config.no_rule].lower()
-            elif map_weapons.map_key(rule.match) == map_weapons.map_key(file_name):
+            elif map_weapons.file_key(rule.match) == map_weapons.file_key(file_name):
                 now = "own rule: " + rule.summary()
             else:
                 now = f"covered by '{rule.match}': {rule.summary()}"
@@ -145,9 +153,15 @@ class CopyRuleDialog(QDialog):
     def _filter(self, *_):
         needle = self.search.text().strip().lower()
         key = map_weapons.map_key(needle)
+        # 05 B12: with punctuation in it ('TD-'), match what was typed as it
+        # is: squashed, 'td' was found inside 'AS - Outdoors'.
+        as_typed = any(not ch.isalnum() and not ch.isspace() for ch in needle)
         for r in range(self.table.rowCount()):
             text = self.table.item(r, 1).text().lower()
-            hide = bool(needle) and needle not in text and key not in map_weapons.map_key(text)
+            if as_typed:
+                hide = needle not in text
+            else:
+                hide = bool(needle) and needle not in text and key not in map_weapons.map_key(text)
             self.table.setRowHidden(r, hide)
         self._count()
 
@@ -196,7 +210,7 @@ class CopyRuleDialog(QDialog):
         rules = self.keeper.config.rules
         replacing = [title for file_name, title in targets
                      if (rule := map_weapons.rule_for(file_name, rules)) is not None
-                     and map_weapons.map_key(rule.match) == map_weapons.map_key(file_name)]
+                     and map_weapons.file_key(rule.match) == map_weapons.file_key(file_name)]
         if replacing:
             shown = "\n".join(replacing[:10]) + ("\n..." if len(replacing) > 10 else "")
             answer = QMessageBox.question(
@@ -205,6 +219,8 @@ class CopyRuleDialog(QDialog):
             if answer != QMessageBox.StandardButton.Yes:
                 return
         self.made += self.keeper.copy_rule(source, targets)
-        self.hint.setText(f"Copied '{self._rule_name(source)}' to {len(targets)} map(s).")
         self._untick_all()
+        self._fill_sources(source.match)
         self._fill()
+        # 05 B12: said LAST (the untick used to overwrite it at once).
+        self.hint.setText(f"Copied '{self._rule_name(source)}' to {len(targets)} map(s).")
