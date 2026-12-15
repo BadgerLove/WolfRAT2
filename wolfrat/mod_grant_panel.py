@@ -17,6 +17,7 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QGroupBox, QHBoxLayout,
                              QLabel, QLineEdit, QPlainTextEdit, QPushButton, QVBoxLayout)
 
+from wolfrat import manual_mode, wire_text
 from wolfrat.colour_codes import show_colour_codes
 from wolfrat.mod_grant import (DEFAULT_LINE, DEFAULT_SAYINGS, MAX_SAYINGS, GrantConfig,
                                line_problem, pick_saying, render_line, saying_problem)
@@ -73,7 +74,7 @@ class SayingsDialog(QDialog):
     def _check(self):
         rows = self.edit.toPlainText().splitlines()
         problems = [f"Row {number}: {problem}" for number, row in enumerate(rows, 1)
-                    for problem in [saying_problem(row)] if problem]
+                    for problem in [saying_problem(row) or wire_text.problem(row)] if problem]
         count = len([row for row in rows if row.strip()])
         if problems:
             self.check_lbl.setText("\n".join(problems[:4])
@@ -186,7 +187,8 @@ class ModGrantPanel(QGroupBox):
         self._show_line_problem()
 
     def _show_line_problem(self):
-        problem = line_problem(self.line_edit.text()) if self.line_edit.text().strip() else None
+        text = self.line_edit.text()
+        problem = (line_problem(text) or wire_text.problem(text)) if text.strip() else None
         self.line_lbl.setText(problem or "")
         self.line_lbl.setVisible(bool(problem))
 
@@ -208,7 +210,8 @@ class ModGrantPanel(QGroupBox):
             self._refresh_status()
 
     def _try_now(self):
-        self.perform(SAMPLE_NAME, MODERATOR, force=True)
+        with manual_mode.by_hand():          # the admin's click: works in Manual mode too
+            self.perform(SAMPLE_NAME, MODERATOR, force=True)
 
     def refresh_status(self):
         """The ranks changed (a tick on the Ranks page, a rename): say who may

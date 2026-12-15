@@ -12,16 +12,24 @@ from wolfrat import manual_mode
 
 ASK = "ask"        # the panel's button while the question is unanswered
 
-STAYS_ON = ("the chat log, the player list, connection logs and stats, the map list, and every "
-            "button you press yourself (kick, ban, swap, chat, change map, settings, weapons, "
-            "starting a map vote).")
-GOES_QUIET = ("welcome and timed messages, killing sprees and first blood, lead and zone "
-              "announcements, replies to chat commands (!kd, !switch, !vote, !skip and the "
-              "moderator commands), the bad word filter, anti-spam, auto-balance, automatic map "
-              "votes, Map Weapons, moderator entrances, connection checks and the ban list's "
-              "automatic kicks.")
-SHORT_OFF = ("Messages, sprees, chat commands, automatic votes, auto-balance and automatic "
-             "kicks are off. Your ticks on the other tabs are kept.")
+# What really goes quiet and what keeps working (review 2026-12-15, 06 M4: the
+# old lists left out half of it).  Every automatic line or action over the
+# admin link is held, by its own check and by the backstop in the one send
+# helper (manual_mode.held).
+STAYS_ON = ("the chat log, the player list, the map list, kills, deaths and XP, and every "
+            "button you press yourself (kick, ban, swap, warn, chat, change map, settings, "
+            "weapons, Start Vote Now, Try it now) and every command typed on the phone page.")
+GOES_QUIET = ("public and private welcome lines, the where-from line, timed messages, killing "
+              "sprees, first blood, lead and zone announcements, rank-up lines and the rank-up "
+              "sound, replies to chat commands (!kd, !switch, !vote, !skip, !mycmd and the "
+              "moderator commands), a player !vote or !skip that is already running, the bad "
+              "word filter, anti-spam, auto-balance, automatic map votes (one already running "
+              "stops too), Map Weapons, moderator entrances, connection checks, the ban list's "
+              "automatic kicks, idle kick, the shorter end-of-map scoreboard and match records "
+              "for the player rating (a round being played is kept open, not cut in two).")
+MEMORY_ON = ("On the server's own PC these keep running in Manual mode on purpose: changing "
+             "weather, the sky, sharks, lag compensation and live patches. They are off unless "
+             "you ticked them; untick them on their tabs if you want them off.")
 
 
 class ManualModeDialog(QDialog):
@@ -55,9 +63,10 @@ class ManualModeDialog(QDialog):
         self.manual_btn.clicked.connect(lambda: self._pick(manual_mode.MANUAL))
         layout.addWidget(self.manual_btn)
         manual_note = QLabel(
-            "This WolfRAT does nothing unless you click it, so it never doubles up with the "
+            "This WolfRAT then acts only when you click, so it never doubles up with the "
             "other one.<br><br><b>Still works:</b> " + STAYS_ON
-            + "<br><br><b>Switched off:</b> " + GOES_QUIET)
+            + "<br><br><b>Switched off:</b> " + GOES_QUIET
+            + "<br><br>" + MEMORY_ON)
         manual_note.setTextFormat(Qt.TextFormat.RichText)
         manual_note.setWordWrap(True)
         manual_note.setStyleSheet("font-size: 9pt; color: #a89830; padding: 0 4px 6px 4px;")
@@ -111,7 +120,7 @@ class ManualModePanel(QWidget):
         row.addWidget(self.switch_btn)
         self.setToolTip("Manual mode is for a second WolfRAT on a server that another WolfRAT "
                         "already runs.\n\nManual mode switches off: " + GOES_QUIET
-                        + "\n\nStill works: " + STAYS_ON)
+                        + "\n\nStill works: " + STAYS_ON + "\n\n" + MEMORY_ON)
         self.refresh()
 
     def refresh(self) -> None:
