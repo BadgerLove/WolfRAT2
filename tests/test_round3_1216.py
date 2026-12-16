@@ -548,10 +548,120 @@ def test_the_link_gives_the_tidy_its_rule(tmp_path, hub):
     plan = link.trim_plan()
     assert plan.sent_rounds == {1, 2, 3} and plan.keep_days is None
     assert 1 in plan.sent_sessions
+    assert plan.never_sent_round == 3                                   # the 'sent' mark
     link.configure(use_mmr=False)
     assert link.trim_plan().keep_days == match_trim.KEEP_DAYS          # stats only: 90 days too
     link.configure(use_stats=False)
-    assert link.trim_plan() is None                                    # both off: the 90-day rule
+    off = link.trim_plan()
+    assert off.sent_rounds is None and off.keep_days == match_trim.KEEP_DAYS   # both off: 90 days
+    link.stop()
+
+
+# ---- 8b (round 3b): rounds that will never be sent go after 90 days on a global server -----------
+
+def test_3b_never_sent_rounds_older_than_90_days_go_but_not_above_the_mark(tmp_path):
+    now = time.time()
+    db = _records(str(tmp_path / "m.db"), now, [300, 200, 120, 95, 100, 30, 1])
+    plan = match_trim.global_plan(sent_rounds=set(), sent_sessions=set(), use_mmr=True,
+                                  never_sent_round=4, never_sent_session=4, never_sent_kill=0)
+    match_trim.trim(db, plan, now)
+    # 1-4: at or below the mark and older than 90 days: gone.  5 is 100 days old but ABOVE the
+    # mark (it will be sent): kept.  6, 7: young.
+    assert _ids(db, "rounds") == [5, 6, 7]
+    assert _ids(db, "sessions") == [5, 6, 7]
+
+
+def test_3b_the_queue_is_never_touched(tmp_path):
+    now = time.time()
+    db = _records(str(tmp_path / "m.db"), now, [300, 200, 150, 1])
+    plan = match_trim.global_plan(sent_rounds=set(), sent_sessions=set(), use_mmr=True,
+                                  never_sent_round=3, never_sent_session=3, never_sent_kill=0,
+                                  queued_rounds={2}, queued_sessions={1}, open_sessions={3})
+    match_trim.trim(db, plan, now)
+    assert _ids(db, "rounds") == [2, 4]
+    assert _ids(db, "sessions") == [1, 3, 4]
+    match_trim.trim(db, match_trim.local_plan(queued_rounds={2}), now)
+    assert _ids(db, "rounds") == [2, 4]                      # still queued: kept off the hub too
+
+
+def test_3b_both_boxes_off_never_touch_the_queue(tmp_path):
+    now = time.time()
+    db = _records(str(tmp_path / "m.db"), now, [300, 200, 1])
+    match_trim.trim(db, match_trim.local_plan(queued_rounds={1}, queued_sessions={2}), now)
+    assert _ids(db, "rounds") == [1, 3] and _ids(db, "sessions") == [2, 3]
+
+
+def test_3b_no_hello_yet_only_confirmed_rounds_go(tmp_path):
+    now = time.time()
+    db = _records(str(tmp_path / "m.db"), now, [300, 200, 1])
+    plan = match_trim.global_plan(sent_rounds={2}, sent_sessions=set(), use_mmr=True)
+    match_trim.trim(db, plan, now)
+    assert _ids(db, "rounds") == [1, 3]
+
+
+def test_3b_loose_kills_go_only_at_or_below_the_kill_mark(tmp_path):
+    now = time.time()
+    db = _records(str(tmp_path / "m.db"), now, [1])
+    for t in (now - 200 * DAY, now - 200 * DAY, now - 200 * DAY):
+        db.execute("INSERT INTO kills (round_id, t, how) VALUES (NULL, ?, 'kill')", (t,))
+    db.commit()
+    loose = [r[0] for r in db.execute("SELECT id FROM kills WHERE round_id IS NULL ORDER BY id")]
+    plan = match_trim.global_plan(set(), set(), use_mmr=True, never_sent_round=0, never_sent_session=0,
+                                  never_sent_kill=loose[1], queued_kills={loose[0]})
+    match_trim.trim(db, plan, now)
+    left = [r[0] for r in db.execute("SELECT id FROM kills WHERE round_id IS NULL ORDER BY id")]
+    assert left == [loose[0], loose[2]]          # queued kept; above the mark kept (and the newest)
+
+
+def test_3b_the_link_plan_covers_seeded_history_and_rounds_before_the_tick(tmp_path, hub):
+    """A seeded server: rounds up to seeded_through went in by import and are never sent by
+    WolfRAT; once older than 90 days they go.  Rounds after it are sent first."""
+    path = os.path.join(str(tmp_path), "wolfrat_matches.db")
+    db = _records(path, time.time(), [300, 250, 200, 150, 1])
+    db.close()
+    hub.hello["seeded_through"] = 2
+    hub.hello["seeded_sessions"] = 2
+    link = link_for(tmp_path, hub.url)
+    link._say_hello(link._client_now(), time.time())
+    link._ensure_mark()
+    plan = link.trim_plan()
+    assert plan.never_sent_round == 2                         # nothing scanned yet: 3, 4 will be sent
+    db = sqlite3.connect(path)
+    match_trim.trim(db, plan, time.time())
+    assert _ids(db, "rounds") == [3, 4, 5]
+    db.close()
+    run(link, 5)
+    assert _rounds(hub) == [3, 4, 5]
+    db = sqlite3.connect(path)
+    match_trim.trim(db, link.trim_plan(), time.time())
+    assert _ids(db, "rounds") == [5]                          # 3, 4: sent and confirmed; 5 newest
+    db.close()
+    link.stop()
+
+
+def test_3b_rounds_played_while_both_boxes_were_off_go_after_90_days(tmp_path, hub):
+    hub.hello["seeded_through"] = 0
+    path = os.path.join(str(tmp_path), "wolfrat_matches.db")
+    db = _records(path, time.time(), [1])
+    db.close()
+    link = link_for(tmp_path, hub.url)
+    run(link, 4)
+    assert _rounds(hub) == [1]
+    link.configure(use_mmr=False, use_stats=False)
+    run(link, 1)
+    now = time.time()
+    for rid, age in ((2, 200), (3, 150)):                     # played while off (dates moved back)
+        _add_round(path, rid, now - age * DAY)
+    link.configure(use_mmr=True, use_stats=True)
+    _add_round(path, 4, time.time() + 5)
+    run(link, 4)
+    assert _rounds(hub) == [1, 4]
+    plan = link.trim_plan()
+    assert plan.never_sent_round >= 4 - 1                     # the tick moved the mark past 2, 3
+    db = sqlite3.connect(path)
+    gone, _s, _k = match_trim.choose(db, plan, time.time())
+    assert 2 in gone and 3 in gone and 4 not in gone
+    db.close()
     link.stop()
 
 

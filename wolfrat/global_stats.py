@@ -304,6 +304,35 @@ class Outbox:
             return out
         return []
 
+    def queued_ids(self) -> tuple:
+        """(round ids, session ids, loose kill ids) waiting in the queue: the daily tidy never
+        removes these (round 3b)."""
+        rounds, sessions, kills = set(), set(), set()
+        with self._lock:
+            rows = self.db.execute("SELECT item_key, payload FROM outbox").fetchall()
+        for key, payload in rows:
+            key = str(key or "")
+            if key.startswith("round:"):
+                try:
+                    rounds.add(int(key.split(":")[1]))
+                except (IndexError, ValueError):
+                    pass
+                continue
+            if not (key.startswith("sessions:") or key.startswith("loose:")):
+                continue
+            try:
+                item = json.loads(payload)
+            except ValueError:
+                continue
+            into = sessions if key.startswith("sessions:") else kills
+            for r in (item.get("rows") or ()) if isinstance(item, dict) else ():
+                if isinstance(r, list) and r:
+                    try:
+                        into.add(int(r[0]))
+                    except (TypeError, ValueError):
+                        pass
+        return rounds, sessions, kills
+
     def sent_ids(self, kind: str) -> set:
         with self._lock:
             return {r[0] for r in self.db.execute("SELECT local_id FROM sent WHERE kind = ?", (kind,))}
@@ -1282,14 +1311,8 @@ class GlobalLink:
                  "the rounds played while both boxes were off stay on this PC" % (mark + 1))
 
     def trim_plan(self):
-        """For the daily tidy of the match records (match_trim.py; Dale 2026-12-16), or None when
-        this server is not on the hub (no box ticked, or no key): the 90-day rule applies then."""
-        from wolfrat import match_trim
-        s = self.settings
-        if not (s["use_mmr"] or s["use_stats"]) or not s["key"]:
-            return None
-        return match_trim.global_plan(self.outbox.sent_ids("round"), self.outbox.sent_ids("session"),
-                                      use_mmr=bool(s["use_mmr"]))
+        """For the daily tidy of the match records (match_trim.py; Dale 2026-12-16, round 3b)."""
+        return trim_plan_for(self.outbox, self.settings, (self.hello or {}).get("server_id"))
 
     def _db(self):
         if self._matches is None:
@@ -1735,6 +1758,44 @@ class GlobalLink:
         if self.notice:
             text = self.notice + " " + text
         return text
+
+
+def trim_plan_for(outbox: "Outbox", settings: dict, server_id):
+    """The daily tidy's rule for this server (match_trim.py), from the queue on disk.
+
+    On the hub (a box ticked and a key): confirmed rows go from before today; every other row
+    goes after 90 days only at or below the 'sent' / session / kill marks (the link never
+    sends anything at or below them again: ``_scan`` only reads above them, and a box ticked
+    again moves them past everything that started before the tick).  Rows in the queue, and
+    sessions sent while open, never go.  No hello yet this run (no server id): no marks, so
+    only confirmed rows go.  Off the hub: the 90-day rule, the queue never touched."""
+    from wolfrat import match_trim
+    queued_rounds, queued_sessions, queued_kills = outbox.queued_ids()
+    if not (settings.get("use_mmr") or settings.get("use_stats")) or not settings.get("key"):
+        return match_trim.local_plan(queued_rounds, queued_sessions, queued_kills)
+
+    def mark(name):
+        if server_id is None:
+            return None
+        value = outbox.get("%s:%s" % (name, server_id))
+        try:
+            return int(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    sent, sess, kill = mark("sent"), mark("sess"), mark("kill")
+    if mark("mark") is None:
+        sent = sess = kill = None                 # the first tick has not been settled yet
+    try:
+        open_ids = json.loads(outbox.get("open:%s" % server_id) or "[]") if server_id is not None else []
+    except ValueError:
+        open_ids = []
+        sess = None                               # can't tell which sessions go again: keep them
+    return match_trim.global_plan(outbox.sent_ids("round"), outbox.sent_ids("session"),
+                                  use_mmr=bool(settings.get("use_mmr")), never_sent_round=sent,
+                                  never_sent_session=sess, never_sent_kill=kill,
+                                  queued_rounds=queued_rounds, queued_sessions=queued_sessions,
+                                  queued_kills=queued_kills, open_sessions=open_ids)
 
 
 def _key_tag(key: str) -> str:
