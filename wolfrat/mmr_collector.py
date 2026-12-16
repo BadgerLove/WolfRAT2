@@ -41,7 +41,7 @@ import threading
 import time
 from typing import Callable, Optional
 
-from wolfrat import game_modes, jo_players, mmr_alts, mmr_core, mmr_rating, mmr_teamplay, server_process
+from wolfrat import game_modes, jo_players, match_trim, mmr_alts, mmr_core, mmr_rating, mmr_teamplay, server_process
 from wolfrat.mmr_rating import Ratings
 from wolfrat.memory_feed import chat_code_matches
 from wolfrat.mmr_core import COUNTERS, Frame, Player
@@ -62,6 +62,7 @@ COUNT_EVERY = 30.0                 # how often the "rounds kept" number in the s
 MIN_SALT = 16                      # bytes; a shorter existing key is logged, never replaced
 RATER_WAIT = 2.0                   # seconds closing waits for a rating run (it has its own connection)
 DAMAGED_RETRY = 1.0                # a damaged records file has been put aside: open the new one at once
+TRIM_LOOK_EVERY = 600.0            # how often the daily tidy looks whether it is due (match_trim.py)
 
 SLOT_HEAD = 0x1A4                  # up to and including the team byte
 ACTIVE, LOCAL, NETPLAYER, STATE, NAME, NAME_LEN = 4, 5, 28, 32, 40, 32
@@ -449,6 +450,7 @@ class MatchCollector:
         self._db = self._tracker = self._reader = self._lock = None
         self._rounds_kept: Optional[int] = None
         self._counted_at = 0.0
+        self._trim_next = 0.0         # the daily tidy's next look (match_trim.py, Dale 2026-12-16)
         self._rated_round = None      # tracker.closed at the last fit
         self.ratings: Optional[Ratings] = None     # the last fit, None until the records are open
         # Linked names (mmr_alts.py): the owner's word, and the grouping of the last fit.
@@ -979,6 +981,7 @@ class MatchCollector:
             else:
                 tracker.step(frame, now)
             self._leavers(frame)
+            self._daily_trim(now)
             if self._rating_is_stale():
                 self._rate()
             self._publish_live(frame, now)
@@ -989,6 +992,40 @@ class MatchCollector:
                 tracker.kill(row)
             if rows:
                 self._db.commit()
+
+    def _daily_trim(self, now: float) -> None:
+        """Once a day, between rounds: remove old rounds as match_trim.py says (Dale 2026-12-16).
+        Runs here, on the collector's own thread (the only writer), never mid-round.  When the
+        global link is not there (yet), nothing is removed: the rule depends on its boxes."""
+        if now < self._trim_next or self._db is None:
+            return
+        self._trim_next = now + TRIM_LOOK_EVERY
+        tracker = self._tracker
+        current = tracker.round if tracker is not None else None
+        if current is not None and current.get('spans'):
+            return                                   # a round being played: after it
+        ask = getattr(self.global_link, "trim_plan", None)
+        if ask is None:
+            return
+        try:
+            wall = self._clock()
+            if not match_trim.due(self._db, wall):
+                return
+            plan = ask()
+            if plan is None:
+                plan = match_trim.Plan()             # not on the hub: keep the last 90 days
+            elif not isinstance(plan, match_trim.Plan):
+                return
+            result = match_trim.trim(self._db, plan, wall,
+                                     open_round_id=current.get('id') if current else None,
+                                     path=self._db_path)
+        except Exception as exc:                     # never stops the collector; tried again later
+            self._log('match records: the daily tidy did not run (%s)' % type(exc).__name__)
+            return
+        self._log(match_trim.describe(result, plan))
+        if result.removed:
+            self._rounds_kept = None
+            self._rate()                             # this PC's rating from what is left
 
     def _describe(self, frame, now: float) -> None:
         if not self.enabled:

@@ -175,7 +175,12 @@ class Outbox:
       payload TEXT NOT NULL, created REAL, tries INTEGER DEFAULT 0, next_try REAL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT);
     CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, value BLOB);
+    CREATE TABLE IF NOT EXISTS sent (kind TEXT NOT NULL, local_id INTEGER NOT NULL, at REAL,
+      PRIMARY KEY (kind, local_id));
     """
+    # ``sent``: what the hub CONFIRMED it took (an accepted upload): a round's final upload
+    # ('round'), a finished session ('session').  The daily tidy of the match records
+    # (match_trim.py) removes only these, never anything still waiting or refused (Dale 2026-12-16).
 
     def __init__(self, path: str, clock: Callable[[], float] = time.time) -> None:
         self.path = path
@@ -259,10 +264,54 @@ class Outbox:
                                    (limit,)).fetchall()
 
     def done(self, ids_payloads) -> None:
-        """Take sent items out - only if they were not replaced while being sent."""
+        """Take sent items out - only if they were not replaced while being sent - and write down
+        what the hub now holds for good (``sent``)."""
         with self._lock:
+            now = self.clock()
             for item_id, payload in ids_payloads:
+                row = self.db.execute("SELECT final FROM outbox WHERE id = ? AND payload = ?",
+                                      (item_id, payload)).fetchone()
+                if row is None:
+                    continue                     # replaced meanwhile: the new one goes later
                 self.db.execute("DELETE FROM outbox WHERE id = ? AND payload = ?", (item_id, payload))
+                for kind, local_id in self._confirmed(payload, bool(row[0])):
+                    self.db.execute("INSERT OR REPLACE INTO sent VALUES (?, ?, ?)", (kind, local_id, now))
+            self.db.commit()
+
+    @staticmethod
+    def _confirmed(payload: str, final: bool):
+        """(kind, local id) pairs an accepted upload settles for good."""
+        try:
+            item = json.loads(payload)
+        except ValueError:
+            return []
+        if not isinstance(item, dict):
+            return []
+        if item.get("kind") == "round" and final and item.get("final"):
+            try:
+                return [("round", int(item["local_id"]))]
+            except (KeyError, TypeError, ValueError):
+                return []
+        if item.get("kind") == "sessions":
+            out = []
+            for r in item.get("rows") or ():
+                # a session still open when sent goes again when it ends: only a finished one counts
+                if isinstance(r, list) and len(r) >= 5 and r[4] is not None:
+                    try:
+                        out.append(("session", int(r[0])))
+                    except (TypeError, ValueError):
+                        pass
+            return out
+        return []
+
+    def sent_ids(self, kind: str) -> set:
+        with self._lock:
+            return {r[0] for r in self.db.execute("SELECT local_id FROM sent WHERE kind = ?", (kind,))}
+
+    def clear_sent(self) -> None:
+        """The match records file was replaced: its numbers are not the ones the hub confirmed."""
+        with self._lock:
+            self.db.execute("DELETE FROM sent")
             self.db.commit()
 
     def retry_later(self, ids, wait: float) -> None:
@@ -856,10 +905,21 @@ class GlobalLink:
             if key and not key_ok(key):
                 return False
         with self._lock:
+            was_on = bool(self.settings["use_mmr"] or self.settings["use_stats"])
             if use_mmr is not None:
                 self.settings["use_mmr"] = bool(use_mmr)
             if use_stats is not None:
                 self.settings["use_stats"] = bool(use_stats)
+            now_on = bool(self.settings["use_mmr"] or self.settings["use_stats"])
+            try:
+                if was_on and not now_on:
+                    self.outbox.put_state(off_since=self.clock(), retick_at=None)
+                elif now_on and not was_on:
+                    # The moment of the tick: rounds that started before it are never sent.
+                    self.outbox.put_state(retick_at=self.clock(),
+                                          off_since=self.outbox.get("off_since") or self.clock())
+            except Exception as exc:                   # the box still works; the thread notes it too
+                self.log("could not note the box change (%s)" % type(exc).__name__)
             if key is not None and key != self.settings["key"]:
                 self.settings["key"] = key
                 with self._view_lock:
@@ -1026,10 +1086,13 @@ class GlobalLink:
             return
         if not (s["use_mmr"] or s["use_stats"]):
             self.status = "Both boxes are off: this server uses its own numbers, and nothing is sent to the hub."
+            if self.outbox.get("off_since") is None:
+                self.outbox.put_state(off_since=self.clock())
             if self.mark() is not None:
-                # Dale to rule (review 04-players 39); until then the owner is told what will happen.
-                self.status += (" If a box is ticked again, the rounds played while both were off are sent "
-                                "to the hub then.")
+                # Dale 2026-12-16 (review 04-players 39): ticking a box again sends only rounds that
+                # START after the tick, never the ones played while both were off.
+                self.status += (" If a box is ticked again, only rounds that start after that are sent; "
+                                "the rounds played while both are off stay on this PC.")
             return
         if self.tac is False:
             self.status = NOT_TAC
@@ -1155,11 +1218,15 @@ class GlobalLink:
         imported round is sent."""
         hello = self.hello or {}
         sid = hello.get("server_id")
-        if sid is None or self.outbox.get("mark:%s" % sid) is not None:
+        if sid is None:
+            return
+        if self.outbox.get("mark:%s" % sid) is not None:
+            self._after_off(sid)
             return
         db = self._db()
         if db is None:
             return
+        self.outbox.put_state(off_since=None, retick_at=None)      # the first tick: the rule below
         seeded = hello.get("seeded_through")
         if seeded is not None:
             mark = int(seeded)
@@ -1175,6 +1242,54 @@ class GlobalLink:
         self.outbox.put_state(**{"mark:%s" % sid: mark, "sent:%s" % sid: mark, "sess:%s" % sid: sess,
                                  "kill:%s" % sid: kill, "open:%s" % sid: "[]"})
         self.log("sending to the hub from round %d on (server %s)" % (mark + 1, sid))
+
+    def _after_off(self, sid) -> None:
+        """A box ticked again after both were off (Dale 2026-12-16): move the marks past every round,
+        session and kill that STARTED before the tick, so only what starts after it is sent.  Never
+        moves a mark back.  Rounds queued before the boxes went off still go (they were played
+        while a box was on)."""
+        if self.outbox.get("off_since") is None:
+            return
+        db = self._db()
+        if db is None:
+            return                                   # tried again next turn, before anything is scanned
+        try:
+            tick = float(self.outbox.get("retick_at") or self.clock())
+        except (TypeError, ValueError):
+            tick = self.clock()
+
+        def mark_of(key):
+            try:
+                return int(self.outbox.get("%s:%s" % (key, sid)) or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        # An empty open round's number is given again to the next round when the collector deletes
+        # it (04-players 66): only rounds that ended or have players count as 'started before'.
+        top = int(db.execute("SELECT COALESCE(MAX(id), 0) FROM rounds WHERE started < ? AND (ended IS NOT NULL"
+                             " OR id IN (SELECT round_id FROM round_spans))", (tick,)).fetchone()[0])
+        sess = int(db.execute("SELECT COALESCE(MAX(id), 0) FROM sessions WHERE joined < ?", (tick,)).fetchone()[0])
+        kill = int(db.execute("SELECT COALESCE(MAX(id), 0) FROM kills WHERE t < ?", (tick,)).fetchone()[0])
+        mark = max(mark_of("mark"), top)
+        sent = max(mark_of("sent"), mark)
+        above = {r for r in json.loads(self.outbox.get("above:%s" % sid) or "[]") if r > sent}
+        self.outbox.put_state(**{"mark:%s" % sid: mark, "sent:%s" % sid: sent,
+                                 "sess:%s" % sid: max(mark_of("sess"), sess),
+                                 "kill:%s" % sid: max(mark_of("kill"), kill),
+                                 "above:%s" % sid: json.dumps(sorted(above)),
+                                 "off_since": None, "retick_at": None})
+        self.log("a box was ticked again: only rounds that start from now on are sent (from round %d on); "
+                 "the rounds played while both boxes were off stay on this PC" % (mark + 1))
+
+    def trim_plan(self):
+        """For the daily tidy of the match records (match_trim.py; Dale 2026-12-16), or None when
+        this server is not on the hub (no box ticked, or no key): the 90-day rule applies then."""
+        from wolfrat import match_trim
+        s = self.settings
+        if not (s["use_mmr"] or s["use_stats"]) or not s["key"]:
+            return None
+        return match_trim.global_plan(self.outbox.sent_ids("round"), self.outbox.sent_ids("session"),
+                                      use_mmr=bool(s["use_mmr"]))
 
     def _db(self):
         if self._matches is None:
@@ -1244,6 +1359,8 @@ class GlobalLink:
         top_kill = int(db.execute("SELECT COALESCE(MAX(id), 0) FROM kills").fetchone()[0])
         self.outbox.put_state(**{"mark:%s" % sid: top, "sent:%s" % sid: top, "above:%s" % sid: "[]",
                                  "sess:%s" % sid: top_sess, "kill:%s" % sid: top_kill, "open:%s" % sid: "[]"})
+        # The confirmations were for the old file's numbers: the daily tidy must not use them here.
+        self.outbox.clear_sent()
         self._records_note = ("The match records file holds fewer rounds than were already sent to the hub (it was "
                               "replaced or restored from an older copy), so WolfRAT sends from round %d of the new "
                               "file on. The hub may hold new rounds whose numbers it has seen before until the hub "

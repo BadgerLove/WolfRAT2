@@ -183,7 +183,9 @@ def test_no_lookup_with_both_boxes_off_and_the_box_says_what_a_retick_sends(tmp_
     assert hub.requests == []
     run(link, 1)
     text = link.describe_now()
-    assert "nothing is sent to the hub" in text and "rounds played while both were off are sent" in text
+    # Dale 2026-12-16 (round 3): a retick sends only rounds that start after it.
+    assert "nothing is sent to the hub" in text and "only rounds that start after that are sent" in text
+    assert "stay on this PC" in text
     link.stop()
 
 

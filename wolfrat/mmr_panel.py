@@ -71,7 +71,11 @@ class MatchRecordsPanel(QGroupBox):
             "for each side they were on, and every kill. The player rating (MMR) will be\n"
             "worked out from these records, so the sooner they start the better.\n"
             "It only reads the server, and it needs WolfRAT on the server's PC.\n"
-            f"The records are kept on this PC, in {DATABASE_FILE} (IP addresses are not stored in it); with a Global TAC box ticked, rounds are also sent to the FMJ hub.")
+            f"The records are kept on this PC, in {DATABASE_FILE} (IP addresses are not stored in it); with a Global TAC box ticked, rounds are also sent to the FMJ hub.\n"
+            "Once a day, between rounds, old rounds are tidied away so the file stays small: with a\n"
+            "Global TAC box ticked, only rounds the hub has confirmed, from before today (90 days\n"
+            "while 'Use global TAC MMR' is unticked); with both boxes off, rounds older than 90 days.\n"
+            "A round the hub has not confirmed is never removed. Stats, XP and ranks are not affected.")
         self.keep_box.toggled.connect(self._toggled)
         layout.addWidget(self.keep_box)
         self.team_box = QCheckBox("Count revives and zone captures in the rating (team play)")
