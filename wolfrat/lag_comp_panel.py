@@ -325,6 +325,9 @@ class LagCompPanel(QWidget):
             self._helper_problem = lc.prepare_helper(self._data_dir)[1]
             if self._helper_problem:
                 self._log("Lag compensation: " + self._helper_problem)
+        # A new install has no settings file yet (Dale 2026-12-16: lag comp
+        # starts OFF there; an existing owner keeps what his file says).
+        new_install = not self._file.exists()
         on_file = self._load()
         # Recommended settings (lc.SETTINGS_STEPS): an install below the current
         # level gets each later step once; what the admin chose is left alone.
@@ -335,21 +338,27 @@ class LagCompPanel(QWidget):
         self._push_level = bool(self._level_moved)
         self._auto_enabled_once = True
         migrated = bool(saved.get("auto_enabled_once", False))
-        if not migrated:
-            # On by default (a new install, or a file from before 2026-10):
-            # Dale's call, unchanged (review 2026-12-15, Server 5 is for him).
-            # Said once so the owner knows what WolfRAT will do by itself.
-            self._wish_on = True
+        if not migrated and new_install:
+            # A new install starts with lag compensation OFF (Dale 2026-12-16,
+            # 'Off at the start is fine'; it was on since 2.10.13).  Said once
+            # so the owner knows where to switch it on.
+            self._wish_on = False
             self._reapply = True
+            tune_mode = lc.DEFAULT_TUNE_MODE
+            extra_ms = lc.DEFAULT_EXTRA_MS
+            self._log("Lag compensation: off for a new install. Switch it on on the Lag "
+                      "compensation page (Server tab) if you want it.")
+        elif not migrated:
+            # A file from before 2026-10 (no 'auto_enabled_once' yet): the old
+            # Extra / auto-tune defaults move once as before, but On / Off and
+            # 'Put it back on' stay as the owner saved them (Dale 2026-12-16:
+            # existing owners keep their setting; no longer switched on here).
+            self._wish_on = bool(saved.get("on", True))
+            self._reapply = bool(saved.get("reapply", True))
             tune_mode = lc.DEFAULT_TUNE_MODE
             extra_ms = int(saved.get("extra_ms", lc.DEFAULT_EXTRA_MS))
             if extra_ms == 40:
                 extra_ms = lc.DEFAULT_EXTRA_MS
-            self._log("Lag compensation: switched on by default for this install, with "
-                      "'Put it back on after a server restart' ticked and the send budget at "
-                      + BUDGET_WORDS.get(lc.DEFAULT_SEND_BUDGET, f"{lc.DEFAULT_SEND_BUDGET} B")
-                      + ". It goes into the game server once WolfRAT finds it on this PC; "
-                      "change it on the Lag compensation page.")
         else:
             self._wish_on = bool(saved.get("on", True))
             self._reapply = bool(saved.get("reapply", True))

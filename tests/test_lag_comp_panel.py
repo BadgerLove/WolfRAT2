@@ -188,24 +188,34 @@ def test_autotune_status_and_live_log_on_panel(qtbot, tmp_path, monkeypatch):
     assert "Auto-tune min #5" in p.event_log_edit.toPlainText()
 
 
-def test_one_time_auto_enable_switches_everyone_on_once_then_respects_user_choice(
+def test_an_old_file_keeps_its_on_off_and_only_the_old_defaults_move_once(
         qtbot, tmp_path, monkeypatch):
+    """Dale 2026-12-16: an existing owner keeps what his file says (a file from before
+    2026-10 is no longer switched on); the old Extra / auto-tune defaults still move once."""
     import json
     cfg = tmp_path / "lc.json"
     # Existing install that had lag comp off and old +40 default, before migration:
     cfg.write_text(json.dumps({"on": False, "reapply": False, "extra_ms": 40, "tune_mode": 0}),
                    encoding="utf-8")
     p1 = _panel(qtbot, tmp_path, monkeypatch, lc.State(lc.STOCK))
-    assert p1.on_cb.isChecked() and p1.reapply_cb.isChecked()
+    assert not p1.on_cb.isChecked() and not p1.reapply_cb.isChecked()
     assert p1._settings.tune_mode == lc.TUNE_WATCH and p1._settings.extra_ms == 70
     saved1 = _saved(tmp_path)
-    assert saved1["on"] is True and saved1["auto_enabled_once"] is True
+    assert saved1["on"] is False and saved1["auto_enabled_once"] is True
 
-    # User now unticks On: next launch must respect their choice and keep it off!
-    p1.on_cb.setChecked(False)
-    assert _saved(tmp_path)["on"] is False
+    # The owner ticks On: the next launch keeps it on.
+    p1.on_cb.setChecked(True)
+    assert _saved(tmp_path)["on"] is True
     p2 = _panel(qtbot, tmp_path, monkeypatch, lc.State(lc.STOCK))
-    assert not p2.on_cb.isChecked()
+    assert p2.on_cb.isChecked()
+
+
+def test_an_old_file_that_had_it_on_keeps_it_on(qtbot, tmp_path, monkeypatch):
+    import json
+    (tmp_path / "lc.json").write_text(json.dumps({"on": True, "reapply": True, "extra_ms": 70}),
+                                      encoding="utf-8")
+    p = _panel(qtbot, tmp_path, monkeypatch, lc.State(lc.STOCK))
+    assert p.on_cb.isChecked() and _saved(tmp_path)["on"] is True
 
 
 def test_server_tick_records_history_and_events_even_when_tab_is_hidden(
@@ -803,7 +813,8 @@ def test_a_new_install_starts_on_the_recommended_settings(qtbot, tmp_path, monke
     s = p._settings
     assert (s.extra_ms, s.max_ms, s.min_ping_ms, s.tune_mode, s.send_budget) == (
         70, 450, 0, lc.TUNE_WATCH, lc.SEND_BUDGET_HIGH)
-    assert p.on_cb.isChecked() and p.reapply_cb.isChecked()
+    # Off on a new install since review-1215 round 3 (Dale 2026-12-16); 'put it back on' stays ticked.
+    assert not p.on_cb.isChecked() and p.reapply_cb.isChecked()
     assert _saved(tmp_path)["defaults_level"] == lc.SETTINGS_LEVEL
 
 
@@ -1895,23 +1906,27 @@ def test_normal_jo_says_it_leaves_the_games_value_alone():
     assert "leaves it alone" in text
 
 
-def test_a_new_install_is_told_lag_comp_is_on_by_default(qtbot, tmp_path, monkeypatch):
-    """Server 5 is Dale's call (behaviour unchanged); the owner is told once."""
+def test_a_new_install_starts_with_lag_comp_off_and_is_told_once(qtbot, tmp_path, monkeypatch):
+    """Dale 2026-12-16 ('Off at the start is fine'): a new install starts OFF; the owner is
+    told once where to switch it on.  An existing file is never changed (tests above)."""
     monkeypatch.setattr(lc, "loaded_name", lambda data_dir: "wolfrat_lagcomp_test.dll")
     monkeypatch.setattr(lc, "server_state", lambda pid, name=None: lc.State(lc.STOCK))
     logs = []
     p = panel_mod.LagCompPanel(tmp_path / "lc.json", tmp_path / "lc_history.json",
                                tmp_path, log=logs.append)
     qtbot.addWidget(p)
-    assert p.on_cb.isChecked() and p.reapply_cb.isChecked()           # unchanged
+    assert not p.on_cb.isChecked() and p.reapply_cb.isChecked()
     assert p._settings.send_budget == lc.SEND_BUDGET_HIGH              # unchanged
-    said = [line for line in logs if "switched on by default" in line]
-    assert len(said) == 1 and "High (1,150 B)" in said[0]
+    assert _saved(tmp_path)["on"] is False and _saved(tmp_path)["auto_enabled_once"] is True
+    said = [line for line in logs if "off for a new install" in line]
+    assert len(said) == 1
+    assert not any("switched on by default" in line for line in logs)
     logs.clear()
     q = panel_mod.LagCompPanel(tmp_path / "lc.json", tmp_path / "lc_history.json",
                                tmp_path, log=logs.append)
     qtbot.addWidget(q)
-    assert not any("switched on by default" in line for line in logs)  # once per install
+    assert not q.on_cb.isChecked()
+    assert not any("new install" in line for line in logs)             # once per install
 
 
 def test_the_page_says_closing_wolfrat_leaves_it_on_and_how_auto_tune_moves():
