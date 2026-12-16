@@ -240,8 +240,9 @@ def test_spree_ended_with_the_killer_from_memory(sprees):
     with_helper(sprees)
     streak(sprees, 6)
     sprees.helper.clear()
-    sprees._recent_killers["badger"] = ("Ham", app_module.time.monotonic())
-    sprees.check_sprees([p(3, "Badger", 6, 1), p(4, "Ham", 1, 6, team=2)])
+    # Who ended it comes from the server's memory (the kill feed's death event);
+    # the list path never knows the killer (the dead _recent_killers is gone, 10 #21).
+    sprees._announce_spree_end("Badger", 6, "Ham")
     (_anchor, text), = sprees.helper
     assert chat_markup.visible(text) == "Ham ended Badger's 6-kill spree"
     assert text.startswith("<cff3030>Ham<cc0c0c0> ended <c40c0ff>Badger<cc0c0c0>'s <cff3030>6-kill")
@@ -290,7 +291,8 @@ def test_zone_capture_in_colour(sprees):
     sprees.announce_zone_capture(zone_rules.CaptureEvent(2, 3, "Charlie", "Ham", True))
     (anchor, text), = sprees.helper
     assert anchor == "Ham"
-    assert chat_markup.visible(text) == "Ham takes Charlie for the Rebels - first zone!"
+    # Shorter default (10 #19): fits 59 with a 15-letter name on a stock server.
+    assert chat_markup.visible(text) == "Ham takes Charlie for Rebels: first zone!"
     assert "<cff3030>Ham" in text and "<cffff00>Charlie" in text
 
 
@@ -326,6 +328,13 @@ def test_spree_ended_settings_saved(sprees, qtbot, monkeypatch):
 
 
 def test_previews_draw_the_colours(sprees):
+    # 10 #19: connected to a stock server without the helper, the preview shows
+    # what players get there: the plain words.
+    html = sprees.spree_preview.text()
+    assert "Badger is on a KILLING SPREE!" in html and "#40c0ff" not in html
+    with_helper(sprees)
+    sprees._show_spree_preview()
+    sprees._show_spree_end_preview()
     html = sprees.spree_preview.text()
     assert "Badger" in html and "#40c0ff" in html and "#00ff00" in html
     assert "Spaghetti" in sprees.spree_end_preview.text()

@@ -224,6 +224,8 @@ def messages(qtbot, tmp_path, monkeypatch):
     qtbot.addWidget(tab)
     tab._welcome_enabled = True
     tab.sent = sent
+    tab.clock = [1000.0]
+    tab._join_clock = lambda: tab.clock[0]
     return tab
 
 
@@ -234,18 +236,24 @@ def test_manual_mode_welcomes_nobody_now_or_after_switching_back(messages):
     manual_mode.state.choose(FULL)
     messages.check_new_players([{"name": "Dale"}, {"name": "Ham"}])
     assert messages.welcome_log.count() == 0                  # they were already here
+    messages.clock[0] += 31                                   # past the 'already here' time
     messages.check_new_players([{"name": "Dale"}, {"name": "Ham"}, {"name": "Newbie"}])
     assert messages.welcome_log.count() == 1                  # a real new joiner in Full mode
 
 
-def test_players_seen_while_the_question_is_up_are_welcomed_if_the_answer_is_full(messages):
+def test_a_player_who_joins_while_the_question_is_up_is_welcomed_if_the_answer_is_full(messages):
+    # Review 2026-12-15, 09 #7: 'Full' no longer welcomes everyone already on
+    # the server at once (30 players = 30 lines); only who ARRIVED meanwhile.
     manual_mode.state.begin_connect("77.68.4.198", 4000)
     manual_mode.state.resolve(False)                           # the question is on screen
-    messages.check_new_players([{"name": "Dale"}])
-    assert messages.welcome_log.count() == 0 and "Dale" not in messages._seen_players
+    messages.check_new_players([{"name": "Dale"}])            # already playing
+    messages.clock[0] += 31
+    messages.check_new_players([{"name": "Dale"}, {"name": "Ann"}])   # Ann joins meanwhile
+    assert messages.welcome_log.count() == 0 and not messages._is_seen("Ann")
     manual_mode.state.choose(FULL)                            # 'this is the only WolfRAT'
-    messages.check_new_players([{"name": "Dale"}])
-    assert messages.welcome_log.count() == 1                  # as a remote-only admin has today
+    messages.check_new_players([{"name": "Dale"}, {"name": "Ann"}])
+    assert messages.welcome_log.count() == 1                  # Ann only
+    assert "Ann" in messages.welcome_log.item(0).text()
 
 
 def test_a_welcome_already_waiting_is_dropped_when_manual_mode_starts(messages):

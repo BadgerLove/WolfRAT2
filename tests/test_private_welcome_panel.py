@@ -33,7 +33,9 @@ def make(qtbot, tmp_path, server_dir="", settings=None):
     if settings is not None:
         pw.save(path, settings)
     logs, sent = [], []
-    panel = PrivateWelcomePanel(path, lambda: server_dir, log=logs.append, clock=Clock())
+    clock = Clock()
+    panel = PrivateWelcomePanel(path, lambda: server_dir, log=logs.append, clock=clock)
+    panel.test_clock = clock
     qtbot.addWidget(panel)
     panel.send_private = lambda name, text: sent.append((name, text)) or True
     panel.helper_ready = lambda: True
@@ -51,18 +53,20 @@ def test_a_player_who_joins_gets_every_line_after_the_delay(qtbot, tmp_path):
     settings = pw.Settings(True, ["Welcome {player}!", "", "<cffff00>Commands:<co> !mycmd"], 5)
     panel, _path, logs, sent = make(qtbot, tmp_path, settings=settings)
     panel.players_updated(players("Host", "Dale"))          # already playing: learned only
+    panel.test_clock.now += pw.JOIN_WARMUP_SECONDS + 1      # the 'already here' time is over
     panel.players_updated(players("Host", "Dale", "Mudd"))
     assert sent == []                                       # not before the delay
     qtbot.waitUntil(lambda: len(sent) == 2, timeout=8000)
     assert sent == [("Mudd", "Welcome Mudd!"), ("Mudd", "<cffff00>Commands:<co> !mycmd")]
-    assert any("Private welcome sent to Mudd (2 line(s))" in line for line in logs)
-    assert "Sent to 1 player" in panel.state_lbl.text()
+    assert any("Private welcome queued for Mudd (2 line(s))" in line for line in logs)
+    assert "Queued for 1 player" in panel.state_lbl.text()
 
 
 def test_nobody_gets_it_when_it_is_off_or_they_left_first(qtbot, tmp_path):
     settings = pw.Settings(False, ["Hi {player}", "", ""], 5)
     panel, _path, _logs, sent = make(qtbot, tmp_path, settings=settings)
     panel.players_updated(players())
+    panel.test_clock.now += pw.JOIN_WARMUP_SECONDS + 1
     panel.players_updated(players("Ann"))
     qtbot.wait(5600)
     assert sent == []
@@ -80,9 +84,41 @@ def test_helper_not_ready_sends_nothing_publicly_and_says_why(qtbot, tmp_path):
     panel.helper_ready = lambda: False
     panel._edited()
     assert "can't send private lines right now" in panel.state_lbl.text()
+    panel.why_not_sent = lambda: "the private-line helper is not loaded in the server yet"
     panel.players_updated(players())
+    panel.test_clock.now += pw.JOIN_WARMUP_SECONDS + 1
     panel.players_updated(players("Ann"))
     qtbot.waitUntil(lambda: any("not sent to Ann" in line for line in logs), timeout=8000)
+    said = [line for line in logs if "not sent to Ann" in line][-1]
+    # The real reason, not 'needs to run on the same PC' for every cause (09 #5 / #14).
+    assert "helper is not loaded" in said and "same PC" not in said
+
+
+def test_the_first_30_seconds_after_a_start_are_already_here(qtbot, tmp_path):
+    # 09 #12: WolfRAT started while players were loading back after a map
+    # change; the first list held 3 of 20.  Nobody is whispered to.
+    settings = pw.Settings(True, ["Hi {player}", "", ""], 5)
+    panel, _path, _logs, sent = make(qtbot, tmp_path, settings=settings)
+    everyone = [f"P{i}" for i in range(20)]
+    panel.players_updated(players(*everyone[:3]))
+    panel.test_clock.now += 10
+    panel.players_updated(players(*everyone))
+    panel.test_clock.now += pw.JOIN_WARMUP_SECONDS
+    panel.players_updated(players(*everyone, "Newbie"))
+    qtbot.waitUntil(lambda: len(sent) == 1, timeout=8000)
+    assert sent == [("Newbie", "Hi Newbie")]
+
+
+def test_another_server_starts_again_and_drops_what_was_waiting(qtbot, tmp_path):
+    settings = pw.Settings(True, ["Hi {player}", "", ""], 5)
+    panel, _path, _logs, sent = make(qtbot, tmp_path, settings=settings)
+    panel.players_updated(players())
+    panel.test_clock.now += pw.JOIN_WARMUP_SECONDS + 1
+    panel.players_updated(players("Ann"))                  # queued for 5 s
+    panel.server_changed()
+    panel.players_updated(players("Ann", "Bob", "Cid"))    # the new server: already here
+    qtbot.wait(5600)
+    assert sent == []
 
 
 def test_try_it_sends_to_the_picked_player_now(qtbot, tmp_path):
