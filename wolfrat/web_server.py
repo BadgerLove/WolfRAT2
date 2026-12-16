@@ -116,8 +116,14 @@ PAIR_CODE_SECONDS = 5 * 60
 CLIENT_MAX_SIZE = 64 * 1024      # no route needs a bigger body
 MAX_WS_CLIENTS = 32
 MAX_WS_PER_DEVICE = 4            # one phone can't take every connection (15-web-admin 9)
-MAX_WS_WAITING = 8               # connections still to send their key
+MAX_WS_WAITING = 16              # connections still to send their key, all addresses
+MAX_WS_WAITING_PER_ADDRESS = 2   # ... from one address (verify round 2, new fault 1)
 WS_AUTH_SECONDS = 10.0           # ... and how long they get to send it
+WS_AUTH_LOCKED_SECONDS = 1.0     # ... from an address that is locked out
+# When a cap is reached the OLDEST waiting socket is closed, never the new one: a
+# phone sends its key within milliseconds of opening, so a stranger holding slots
+# open with no key can't keep phones out (verify 2026-12-16, new fault 1). A socket
+# that ends without a key counts as a failed try toward the lock-out.
 WS_HEARTBEAT = 30.0
 WS_SEND_TIMEOUT = 5.0
 # Requests still in flight when the server stops are cut off after this
@@ -489,6 +495,8 @@ class WolfWebServer:
         # connection from this PC that does not say who it is for is not 'this network'.
         self.behind_proxy = False
         self._ws_waiting = 0             # connections that have not sent their key yet
+        self._ws_pending = {}            # ws -> (address, opened) while it has not
+        self._ws_silent = 0              # counter: each keyless socket is its own 'guess'
         # Phones that may use the page: {device id: record}. Records hold the
         # SHA-256 of the key, never the key.
         self._devices = {}
@@ -3024,11 +3032,11 @@ class WolfWebServer:
         except Exception as e:
             return web.json_response({'error': str(e)}, status=502)
 
-    async def _ws_first_key(self, request, ws):
+    async def _ws_first_key(self, request, ws, wait=WS_AUTH_SECONDS):
         """The key, from the connection's first message {"type": "auth", "key": ...}
         (15-web-admin 1: never from the address). (device, None) or (None, why)."""
         try:
-            msg = await ws.receive(timeout=WS_AUTH_SECONDS)
+            msg = await ws.receive(timeout=wait)
         except asyncio.TimeoutError:
             return None, 'no key'
         if msg.type != web.WSMsgType.TEXT:
@@ -3064,20 +3072,42 @@ class WolfWebServer:
             return web.Response(status=400, text='Send the key as the first message')
         if len(self._ws_clients) >= MAX_WS_CLIENTS:
             return web.Response(status=503, text='Too many open connections')
-        with self._ws_lock:
-            if self._ws_waiting >= MAX_WS_WAITING:
-                return web.Response(status=503, text='Too many open connections')
-            self._ws_waiting += 1
-        ip = self._client_address(request) or ''
+        ip = self._client_address(request) or 'unknown'
         ws = web.WebSocketResponse(heartbeat=WS_HEARTBEAT)
+        await ws.prepare(request)
+        evict = []
+        with self._ws_lock:
+            mine = sorted((opened, id(w), w) for w, (addr, opened) in self._ws_pending.items()
+                          if addr == ip)
+            evict += [w for _o, _i, w in mine[:max(0, len(mine) - MAX_WS_WAITING_PER_ADDRESS + 1)]]
+            rest = sorted((opened, id(w), w) for w, (_a, opened) in self._ws_pending.items()
+                          if w not in evict)
+            evict += [w for _o, _i, w in rest[:max(0, len(rest) + len(evict) - MAX_WS_WAITING + 1)]]
+            for old in evict:
+                self._ws_pending.pop(old, None)
+            self._ws_pending[ws] = (ip, time.monotonic())
+            self._ws_waiting = len(self._ws_pending)
+        for old in evict:
+            # the oldest keyless socket goes, never the new one (verify r2, new fault 1)
+            self._spawn(old.close(code=WS_CLOSE_SIGNED_OUT, message=b'no key'))
+        wait = WS_AUTH_LOCKED_SECONDS if self._lockout_remaining(ip) else WS_AUTH_SECONDS
         try:
-            await ws.prepare(request)
-            device, why = await self._ws_first_key(request, ws)
+            device, why = await self._ws_first_key(request, ws, wait)
         finally:
             with self._ws_lock:
-                self._ws_waiting -= 1
+                self._ws_pending.pop(ws, None)
+                self._ws_waiting = len(self._ws_pending)
         if device is None:
-            await ws.close(code=WS_CLOSE_SIGNED_OUT, message=why.encode())
+            if why == 'no key':
+                # a socket that never sent a key is a failed try (each one its own)
+                with self._ws_lock:
+                    self._ws_silent += 1
+                    n = self._ws_silent
+                if not self._lockout_remaining(ip):
+                    self._log_failure(ip, f"WEB: a live connection from {ip} sent no key")
+                    self._record_failed_login(ip, f'ws-nokey{chr(0)}{n}')
+            if not ws.closed:
+                await ws.close(code=WS_CLOSE_SIGNED_OUT, message=why.encode())
             return ws
         device_id = device['id']
         for old in self._make_room_for(device_id):

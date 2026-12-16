@@ -23,6 +23,26 @@ from tests.web_ws import ws_open  # noqa: E402
 from wolfrat.web_server import WolfWebServer  # noqa: E402
 
 
+# ------------------------------------------------- verify round 2, new fault 1
+async def test_keyless_sockets_cannot_keep_phones_out(rig, monkeypatch):  # noqa: F811
+    """A stranger holding 'waiting for the key' sockets open: the oldest of his go,
+    never the phone's; each socket with no key counts toward the lock-out."""
+    import asyncio
+    monkeypatch.setattr(ws_mod, "WS_AUTH_SECONDS", 0.3)
+    service, client = rig
+    key = (await sign_in(client))["key"]
+    silent = [await client.ws_connect("/ws") for _ in range(ws_mod.MAX_WS_WAITING + 4)]
+    assert len(service._ws_pending) <= ws_mod.MAX_WS_WAITING_PER_ADDRESS
+    phone = await ws_open(client, "/ws", key)               # gets in at once
+    assert (await phone.receive_json())["type"] == "state"
+    await asyncio.sleep(0.6)                                  # the rest time out keyless
+    assert service._lockout_remaining("127.0.0.1") > 0      # 5+ keyless sockets: locked
+    again = await ws_open(client, "/ws", key)                # the right key still gets in
+    assert (await again.receive_json())["type"] == "state"
+    for ws in silent + [phone, again]:
+        await ws.close()
+
+
 # ------------------------------------------------------------------ fault 2
 def _free_port():
     with socket.socket() as s:
