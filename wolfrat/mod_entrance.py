@@ -27,7 +27,7 @@ from __future__ import annotations
 import random
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Optional
-from wolfrat import chat_markup
+from wolfrat import chat_markup, wire_text
 from wolfrat.admin_commands import MAX_CHAT_LEN, MAX_CHAT_TOKENS, chat_limit, extended_chat
 
 CHAT_MAX_LEN = MAX_CHAT_LEN   # 59: JO cuts every line there
@@ -116,7 +116,10 @@ def render_line(template: str, player: str, limit: Optional[int] = None) -> str:
 def line_problem(template: str, longest_name: int = 16, limit: Optional[int] = None) -> Optional[str]:
     """Plain-words warning for the settings page, or None if the line is fine."""
     limit = chat_limit() if limit is None else limit
-    template = template.strip()
+    # Measured as it will be sent: curly quotes, long dashes and the like are
+    # made plain first (wire_text; "..." is three characters).  The panel
+    # shows wire_text.problem() for those separately.
+    template = wire_text.fold(template.strip())
     if not template:
         return "Empty line."
     if "{player}" not in template:

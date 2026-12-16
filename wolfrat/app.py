@@ -6,6 +6,7 @@ Replaces the original WolfRAT v0.95 (2005, MFC70)
 import sys
 import os
 import json
+import html as _html
 import time
 import random
 import dataclasses
@@ -34,6 +35,8 @@ from wolfrat import coop_guard
 from wolfrat import score_lead
 from wolfrat import announce_lines
 from wolfrat import chat_markup
+from wolfrat import chat_out
+from wolfrat import wire_text
 from wolfrat.chat_preview import ChatPreview
 from wolfrat.colour_codes import show_colour_codes
 from wolfrat import whisper
@@ -621,9 +624,25 @@ def submit_admin(
     on_failure=None,
     *,
     policy=CompletionPolicy.VERIFIED,
+    automatic=False,
+    exempt=False,
 ):
-    """Use one queued completion bridge for every mutating desktop caller."""
+    """Use one queued completion bridge for every mutating desktop caller.
 
+    ``automatic``: WolfRAT acting by itself (a kick, a move, a map change).
+    In Manual mode such an action is held here, logged once, and
+    ``on_failure`` hears "held" (review 2026-12-15 pattern 6: a backstop
+    behind each feature's own check).  Clicks, the phone and anything inside
+    ``manual_mode.by_hand()`` are never held; ``exempt``: the memory features
+    on the vault's Manual Mode 'Not covered' list (Dale 2026-12-15)."""
+
+    if automatic and manual_mode.held(context, exempt=exempt):
+        if on_failure is not None:
+            try:
+                on_failure("held: Manual mode")
+            except Exception as error:      # the hold must never break the caller
+                wire_log(f"[MANUAL MODE] {context}: on_failure raised {error}")
+        return None
     bridge = _admin_dispatcher(owner)
     return bridge.submit(
         operation,
@@ -634,9 +653,125 @@ def submit_admin(
     )
 
 
-def submit_team_workflow(owner, operation, on_success, context):
-    """Submit one facade-owned multi-player workflow."""
+def _text_warning_label():
+    """A hidden orange line under a chat-text box (see _show_text_warning)."""
+    label = QLabel("")
+    label.setTextFormat(Qt.TextFormat.PlainText)
+    label.setWordWrap(True)
+    label.setStyleSheet("color: #ff9040; font-size: 8pt;")
+    label.setVisible(False)
+    return label
 
+
+def _show_text_warning(label, text):
+    """Say under the box, as the owner types and before it is saved, which
+    characters the game has no letter for and what is sent instead
+    (wire_text.problem; review 2026-12-15 pattern 10)."""
+    problem = wire_text.problem(text) if str(text or "").strip() else ""
+    label.setText(problem)
+    label.setVisible(bool(problem))
+
+
+_CONNECTION_TROUBLE = ("not connected", "connection", "timed out", "timeout",
+                       "session", "closed", "disconnect", "not sent: connection")
+
+
+def connection_trouble(reason) -> bool:
+    """True when a failed send failed for the link (map change, dropped
+    connection), not because the line itself was refused: worth sending again."""
+    text = str(reason or "").lower()
+    if text.startswith("held"):
+        return False
+    return any(word in text for word in _CONNECTION_TROUBLE)
+
+
+def say_public(
+    owner,
+    text,
+    *,
+    tone=chat_out.INFO,
+    context="WolfRAT chat line",
+    about=None,
+    by_hand=False,
+    exempt=False,
+    on_sent=None,
+    on_failed=None,
+    policy=CompletionPolicy.VERIFIED,
+    server=None,
+):
+    """Every WolfRAT line to all players goes out here (review 2026-12-15).
+
+    * Colour (pattern 3): a line with no colour code of its own gets its
+      ``tone``'s colour; ``tone=chat_out.KEEP`` sends it exactly as written
+      (owner-typed text, lines Dale approved as they are).
+    * The way out: the chat helper when it is loaded and the line fits one
+      helper line (colour + 118 on any server), else admin CHAT SEND (colour
+      on a long-chat server, plain words within 59 on a stock one; the
+      splitter keeps 59 / 118 characters and 23 words a line).
+    * Manual mode (pattern 6): an automatic line is held while quiet, unless
+      ``by_hand`` / inside ``manual_mode.by_hand()`` / ``exempt``.
+    * Text the game has no byte for is folded (pattern 10), and a refused or
+      failed line reaches ``on_failed(reason)`` - never ``on_sent``.
+
+    ``on_sent(line)`` gets the line as sent.  ``about``: the player the line
+    is about (the helper sends through him first).  Returns True when the
+    line was sent or queued, False when it was held or refused at once.
+    """
+
+    def failed(reason):
+        if on_failed is not None:
+            try:
+                on_failed(str(reason))
+            except Exception as error:
+                wire_log(f"[CHAT] {context}: on_failed raised {error}")
+
+    if manual_mode.held(context, by_hand=by_hand, exempt=exempt):
+        failed("held: Manual mode")
+        return False
+    keep = tone is chat_out.KEEP
+    line = chat_out.coloured(text, tone)
+    if not chat_markup.visible(line).strip():
+        reason = "nothing to say (the line is empty)"
+        wire_log(f"[CHAT] {context}: not sent, {reason}")
+        failed(reason)
+        return False
+    if not keep:
+        sent = chat_out.route.to_everyone(line, about)
+        if sent is not None:
+            wire_log(f"[CHAT] {context} (helper, everyone): {sent}")
+            if on_sent is not None:
+                on_sent(sent)
+            return True
+    message = chat_out.for_admin(line, extended_chat(), keep=keep)
+    target = server if server is not None else owner.server
+    from wolfrat.protocol import split_chat
+    try:
+        split_chat(message)                 # refused here = refused now, with the reason
+    except ValueError as error:
+        wire_log(f"[CHAT] {context}: not sent, {error}")
+        try:
+            target._log(f"{context} not sent: {error}")
+        except Exception:
+            pass
+        failed(error)
+        return False
+    submit_admin(
+        owner,
+        lambda message=message: target.send_chat(message),
+        (lambda _result: on_sent(message)) if on_sent is not None else None,
+        context,
+        failed,
+        policy=policy,
+    )
+    return True
+
+
+def submit_team_workflow(owner, operation, on_success, context, *, automatic=False):
+    """Submit one facade-owned multi-player workflow.  ``automatic``: as
+    submit_admin (held in Manual mode unless done by hand)."""
+
+    if automatic and manual_mode.held(context):
+        return None
     return _admin_dispatcher(owner).submit_workflow(
         operation,
         context=context,
@@ -1957,10 +2092,8 @@ class PlayersTab(QWidget):
             )
 
     def _announce_admin_action(self, message, context):
-        self._admin_futures.submit(
-            lambda: self.server.send_chat(message),
-            context=context,
-        )
+        # The admin clicked it: said in Manual mode too, in the admin tone.
+        say_public(self, message, tone=chat_out.ADMIN, context=context, by_hand=True)
 
     def _refuse_team_moves_on_coop(self, title):
         """True (and says why) when co-op protection stops team moves."""
@@ -2004,13 +2137,8 @@ class PlayersTab(QWidget):
             return
         players = self.server.players
         if len(players) < 2:
-            submit_admin(
-                self,
-                lambda: self.server.send_chat(
-                    "Need at least 2 players to mix!"
-                ),
-                context="Send team mix requirement",
-            )
+            say_public(self, "Need at least 2 players to mix!", tone=chat_out.ADMIN,
+                       context="Send team mix requirement", by_hand=True)
             return
 
         reply = QMessageBox.question(
@@ -3147,6 +3275,7 @@ class MissionsTab(QWidget):
             removed,
             f"Remove the finished map {left['name']}",
             on_failure=failed,
+            automatic=True,
         )
 
     def _pin_first_map_next(self):
@@ -5003,14 +5132,11 @@ class SettingsTab(QWidget):
         enabled = bool(state)
         if self.mods_tab:
             if not enabled and self.mods_tab._vote_active:
-                submit_admin(
-                    self,
-                    lambda: self.server.send_chat(
-                        "Vote cancelled: voting disabled"
-                    ),
-                    lambda _result: self._vote_disable_succeeded(),
-                    "Cancel active map vote",
-                    lambda _message: self._vote_disable_failed(),
+                say_public(
+                    self, "Vote cancelled: voting disabled", tone=chat_out.VOTE,
+                    context="Cancel active map vote", by_hand=True,
+                    on_sent=lambda _line: self._vote_disable_succeeded(),
+                    on_failed=lambda _message: self._vote_disable_failed(),
                 )
                 return
             self.mods_tab._vote_enabled = enabled
@@ -5060,14 +5186,11 @@ class SettingsTab(QWidget):
         enabled = bool(state)
         if self.mods_tab:
             if not enabled and self.mods_tab._skip_active:
-                submit_admin(
-                    self,
-                    lambda: self.server.send_chat(
-                        "Skip vote cancelled: voting disabled"
-                    ),
-                    lambda _result: self._skip_disable_succeeded(),
-                    "Cancel active skip vote",
-                    lambda _message: self._skip_disable_failed(),
+                say_public(
+                    self, "Skip vote cancelled: voting disabled", tone=chat_out.VOTE,
+                    context="Cancel active skip vote", by_hand=True,
+                    on_sent=lambda _line: self._skip_disable_succeeded(),
+                    on_failed=lambda _message: self._skip_disable_failed(),
                 )
                 return
             self.mods_tab._skip_enabled = enabled
@@ -5375,11 +5498,13 @@ class ChatBotTab(QWidget):
     def _send_chat(self):
         msg = self.chat_input.text().strip()
         if msg:
-            submit_admin(
-                self,
-                lambda: self.server.send_chat(msg),
-                lambda _result: self._admin_chat_sent(msg),
-                "Send admin chat",
+            # Typed by the admin: sent as written (its own colour codes or none).
+            say_public(
+                self, msg, tone=chat_out.KEEP, context="Send admin chat", by_hand=True,
+                on_sent=lambda _line: self._admin_chat_sent(msg),
+                on_failed=lambda reason: self.chat_display.append(
+                    f"<span style='color: #ff6040'>[ADMIN] Not sent: "
+                    f"{_html.escape(str(reason))}</span>"),
             )
 
     def _admin_chat_sent(self, message):
@@ -5479,6 +5604,7 @@ class ChatBotTab(QWidget):
                                     lambda _message, player_name=name: self._swap_pending.discard(
                                         player_name.lower()
                                     ),
+                                    automatic=True,
                                 )
                             found = True
                             break
@@ -5515,6 +5641,7 @@ class ChatBotTab(QWidget):
                                     f"{player_name}</span>"
                                 ),
                                 f"Warn {display_name} for bad language",
+                                automatic=True,
                             )
                         elif action == 'Kick':
                             submit_admin(
@@ -5526,6 +5653,7 @@ class ChatBotTab(QWidget):
                                     f"{player_name} was kicked for bad language"
                                 ),
                                 f"Kick {display_name} for bad language",
+                                automatic=True,
                             )
                         elif action == 'Ban':
                             submit_admin(
@@ -5537,6 +5665,7 @@ class ChatBotTab(QWidget):
                                     f"{player_name} was banned for bad language"
                                 ),
                                 f"Ban {display_name} for bad language",
+                                automatic=True,
                             )
 
             # Anti-Spam Check
@@ -5584,6 +5713,7 @@ class ChatBotTab(QWidget):
                                 lambda _message, key=player_key: self._spam_kick_pending.discard(
                                     key
                                 ),
+                                automatic=True,
                             )
 
         # Scroll to bottom
@@ -5619,11 +5749,8 @@ class ChatBotTab(QWidget):
     def _send_automod_announcement(self, message):
         if manual_mode.skip("Auto-moderation announcement"):
             return
-        submit_admin(
-            self,
-            lambda: self.server.send_chat(message),
-            context="Send auto-moderation announcement",
-        )
+        say_public(self, message, tone=chat_out.WARN,
+                   context="Send auto-moderation announcement")
 
     def _spam_kick_succeeded(self, player_key, display_name, timestamp):
         self._spam_kick_pending.discard(player_key)
@@ -5829,6 +5956,11 @@ class MessagesTab(QWidget):
         self._recurring_timer = QTimer(self)
         self._recurring_timer.timeout.connect(self._send_next_recurring)
         self._seen_players = set()
+        # Welcomes on their way (not seen until sent), names whose welcome the
+        # server refused this run, names whose where-from line was queued.
+        self._welcome_pending = set()
+        self._welcome_refused = set()
+        self._country_queued = set()
         self._welcome_enabled = True
         self._welcome_message = "Welcome to the server, {player}! Enjoy your stay."
         self._kd_enabled = True
@@ -5952,6 +6084,12 @@ class MessagesTab(QWidget):
         del_btn.clicked.connect(self._remove_recurring)
         add_layout.addWidget(del_btn)
         recur_layout.addLayout(add_layout)
+        # Characters the game has no letter for (curly quotes from Word, long
+        # dashes): said before Add what will be sent instead (review 2026-12-15).
+        self.recur_text_warn = _text_warning_label()
+        recur_layout.addWidget(self.recur_text_warn)
+        self.recur_input.textChanged.connect(
+            lambda text: _show_text_warning(self.recur_text_warn, text))
 
         # Timer controls
         timer_layout = QHBoxLayout()
@@ -5988,6 +6126,11 @@ class MessagesTab(QWidget):
         self.welcome_input = QLineEdit(self._welcome_message)
         self.welcome_input.textChanged.connect(self._update_welcome_msg)
         welcome_layout.addWidget(self.welcome_input)
+        self.welcome_text_warn = _text_warning_label()
+        welcome_layout.addWidget(self.welcome_text_warn)
+        self.welcome_input.textChanged.connect(
+            lambda text: _show_text_warning(self.welcome_text_warn, text))
+        _show_text_warning(self.welcome_text_warn, self._welcome_message)
         # The two lines Dale types follow the Chat tab's long-chat tick box.
         self._follow_chat_limit(chat_limit())
         on_chat_limit_changed(self._follow_chat_limit)
@@ -6019,6 +6162,12 @@ class MessagesTab(QWidget):
         self.country_vpn_input.setPlaceholderText(join_country.DEFAULT_VPN_TEMPLATE)
         self.country_vpn_input.textChanged.connect(self._country_edited)
         welcome_layout.addWidget(self.country_vpn_input)
+        self.country_text_warn = _text_warning_label()
+        welcome_layout.addWidget(self.country_text_warn)
+        for box in (self.country_input, self.country_vpn_input):
+            box.textChanged.connect(lambda _text: _show_text_warning(
+                self.country_text_warn,
+                f"{self.country_input.text()} {self.country_vpn_input.text()}"))
         self.country_last = QLabel("Last: nobody new yet.")
         self.country_last.setWordWrap(True)
         self.country_last.setStyleSheet("color: #e8c840;")
@@ -6102,11 +6251,10 @@ class MessagesTab(QWidget):
         if manual_mode.skip("Timed messages"):
             return
         msg = self._recurring_messages[self._recurring_index % len(self._recurring_messages)]
-        submit_admin(
-            self,
-            lambda: self.server.announce(msg),
-            lambda _result: self._recurring_sent(msg),
-            "Send recurring message",
+        say_public(
+            self, msg, tone=chat_out.INFO, context="Send recurring message",
+            on_sent=lambda _line: self._recurring_sent(msg),
+            on_failed=lambda reason: self._recurring_failed(msg, reason),
         )
 
     def _recurring_sent(self, message):
@@ -6114,6 +6262,18 @@ class MessagesTab(QWidget):
             f"[{time.strftime('%H:%M:%S')}] RECURRING: {message}"
         )
         self._recurring_index += 1
+
+    def _recurring_failed(self, message, reason):
+        """One line the server (or the check before it) refused must not stop
+        the rotation for good (review 2026-12-15, 09 #1): move on to the next
+        line.  Only a lost connection tries the same line again next time."""
+        reason = str(reason)
+        retry = connection_trouble(reason)
+        self.log_text.append(
+            f"[{time.strftime('%H:%M:%S')}] RECURRING not sent: {message} - {reason}"
+            + (" (tried again next time)" if retry else ""))
+        if not retry:
+            self._recurring_index += 1
 
     def _game_server_dir(self) -> str:
         weather_tab = getattr(self.server, '_weather_tab', None)
@@ -6170,14 +6330,21 @@ class MessagesTab(QWidget):
             self._country_timer.stop()
 
     def _send_country(self, text):
+        """False when the line was held or refused at once (the where-from
+        'Last:' line then says 'not sent', never 'said')."""
         if manual_mode.skip("Where-from line"):
-            return
-        submit_admin(
-            self,
-            lambda: self.server.announce(text),
-            lambda _result: None,
-            "Send where-from line",
+            return False
+        return say_public(
+            self, text, tone=chat_out.WELCOME, context="Send where-from line",
+            on_failed=lambda reason: self._country_failed(text, reason),
         )
+
+    def _country_failed(self, text, reason):
+        self.country.last = f'not sent "{text}" - {reason}'
+        self.log_text.append(
+            f"[{time.strftime('%H:%M:%S')}] Where from not sent: {text} - {reason}")
+        if hasattr(self, 'country_last'):
+            self.country_last.setText(f"Last: {self.country.last}")
 
     def check_new_players(self, players):
         """Called when player list updates. Detects first-time joiners."""
@@ -6190,14 +6357,19 @@ class MessagesTab(QWidget):
             return
         for p in players:
             name = p.get('name', '').strip()
-            if name and name not in self._seen_players:
-                self._seen_players.add(name)
+            if (name and name not in self._seen_players
+                    and name not in self._welcome_pending
+                    and name not in self._welcome_refused):
                 if manual_mode.skip("Welcome messages"):
+                    self._seen_players.add(name)
                     # Seen, so a later switch to Full does not welcome
                     # everyone who is already playing.
                     self._save_config()
                     continue
-                if self._country_enabled:
+                if self._country_enabled and name not in self._country_queued:
+                    # Once a run: a welcome tried again after a lost link does
+                    # not repeat the where-from line.
+                    self._country_queued.add(name)
                     if self.bans_tab is not None and self.bans_tab.returning_player(name):
                         self.log_text.append(
                             f"[{time.strftime('%H:%M:%S')}] Where from: {name} - skipped, "
@@ -6209,12 +6381,16 @@ class MessagesTab(QWidget):
                         if not self._country_timer.isActive():
                             self._country_timer.start(2000)
                 if not self._welcome_enabled:
+                    self._seen_players.add(name)
                     self._save_config()
                     continue
+                # Seen (and saved) only once the welcome went out (review
+                # 2026-12-15, 09 #2 / #5): a refused line no longer marks him
+                # as welcomed for good.
+                self._welcome_pending.add(name)
                 msg = self._welcome_message.replace('{player}', name)
                 self.welcome_log.addItem(f"[{time.strftime('%H:%M:%S')}] {name} (sending in 40s)")
                 self.log_text.append(f"[{time.strftime('%H:%M:%S')}] WELCOME QUEUED: {name}")
-                self._save_config()
                 timer = QTimer(self)
                 timer.setSingleShot(True)
                 timer.timeout.connect(
@@ -6226,15 +6402,35 @@ class MessagesTab(QWidget):
     def _send_welcome(self, msg, name):
         """Actually send the welcome message after the delay."""
         if manual_mode.skip("Welcome messages"):
+            # Held, not refused: the other WolfRAT welcomes him.
+            self._welcome_pending.discard(name)
+            self._seen_players.add(name)
+            self._save_config()
             return
-        submit_admin(
-            self,
-            lambda: self.server.announce(msg),
-            lambda _result: self._welcome_sent(name),
-            f"Send welcome to {name}",
+        say_public(
+            self, msg, tone=chat_out.WELCOME, context=f"Send welcome to {name}",
+            about=name,
+            on_sent=lambda _line: self._welcome_sent(name),
+            on_failed=lambda reason: self._welcome_failed(name, reason),
         )
 
+    def _welcome_failed(self, name, reason):
+        """Not welcomed: never marked as seen.  A lost connection (map change)
+        tries again on a later player list; a refused text is not tried again
+        until WolfRAT restarts (so a bad text cannot repeat every 5 s)."""
+        reason = str(reason)
+        self._welcome_pending.discard(name)
+        if not connection_trouble(reason):
+            self._welcome_refused.add(name)
+        self.welcome_log.addItem(
+            f"[{time.strftime('%H:%M:%S')}] {name} (not sent: {reason})")
+        self.log_text.append(
+            f"[{time.strftime('%H:%M:%S')}] WELCOME NOT SENT: {name} - {reason}")
+
     def _welcome_sent(self, name):
+        self._welcome_pending.discard(name)
+        self._seen_players.add(name)
+        self._save_config()
         self.welcome_log.addItem(
             f"[{time.strftime('%H:%M:%S')}] {name} (sent)"
         )
@@ -7357,6 +7553,8 @@ class SpreeTab(QWidget):
         lines = [line for line in lines if line and line.strip()]
         if not lines:
             return
+        if manual_mode.held(context):           # the send-layer backstop (pattern 6)
+            return
         if self._helper_ready():
             text = announce_lines.choose(lines, announce_lines.HELPER_LIMIT, True, self._lead_rng)
             anchors = ([first] if first else []) + [n for n in self._players_now if n != first]
@@ -7370,12 +7568,13 @@ class SpreeTab(QWidget):
                     wire_log(f"[SPREE] {tag} (helper, everyone): {text}")
                     return
         text = announce_lines.choose(lines, chat_limit(), extended_chat(), self._lead_rng)
-        submit_admin(
-            self,
-            lambda message=text: self.server.send_chat(message),
-            lambda _result, message=text: self.log_text.append(
+        # Already coloured and cut to fit by choose(): sent as it is.
+        say_public(
+            self, text, tone=chat_out.KEEP, context=context, about=first,
+            on_sent=lambda message: self.log_text.append(
                 f"[{time.strftime('%H:%M:%S')}] {tag}: {chat_markup.visible(message)}"),
-            context,
+            on_failed=lambda reason: self.log_text.append(
+                f"[{time.strftime('%H:%M:%S')}] {tag} not sent: {reason}"),
         )
 
     # ---- spree ended -------------------------------------------------------------------
@@ -7484,21 +7683,24 @@ class SpreeTab(QWidget):
             return
         fb_msg = self._first_blood_line(name)
         self._first_blood_pending = True
-        submit_admin(
-            self,
-            lambda message=fb_msg: self.server.send_chat(message),
-            lambda _result, message=fb_msg, who=name: self._first_blood_sent(
-                message, who
-            ),
-            "Announce first blood",
-            lambda _message: self._first_blood_failed(),
+        # Through the one send helper (review 2026-12-15): the chat helper when
+        # it is loaded (colour on a stock server too, 10 #4), else admin chat.
+        say_public(
+            self, fb_msg, tone=chat_out.PUNISH, context="Announce first blood",
+            about=name,
+            on_sent=lambda message, who=name: self._first_blood_sent(message, who),
+            on_failed=lambda reason, who=name: self._first_blood_failed(reason, who),
         )
 
     def _first_blood_line(self, name):
-        colour, plain = random.choice(self._first_blood_templates)
-        line = (colour if extended_chat() else plain).replace('{player}', name)
-        if len(line) > chat_limit():
-            line = f"FIRST BLOOD: {name}"
+        """The coloured line (say_public sends the plain words on a stock server
+        without the helper).  A ``<`` / ``>`` in the name can't start a colour
+        code."""
+        colour, _plain = random.choice(self._first_blood_templates)
+        line = colour.replace('{player}', chat_markup.safe_name(name))
+        sent_as = chat_out.for_admin(line, extended_chat())
+        if len(sent_as) > chat_limit():
+            line = f"<c{chat_out.TONES[chat_out.PUNISH]}>FIRST BLOOD: {chat_markup.safe_name(name)}"
         return line
 
     def _remember_first_blood(self, name):
@@ -7515,8 +7717,13 @@ class SpreeTab(QWidget):
             f"[{time.strftime('%H:%M:%S')}] FIRST BLOOD: {message}"
         )
 
-    def _first_blood_failed(self):
+    def _first_blood_failed(self, reason="", name=""):
+        # Not said: first blood stays due and waits for the next kill, as
+        # designed (test_a_failed_send_from_memory_waits_for_the_next_kill).  An
+        # accented name no longer fails here (wire_text), which was 10 #1.
         self._first_blood_pending = False
+        self.log_text.append(
+            f"[{time.strftime('%H:%M:%S')}] FIRST BLOOD not sent ({name}): {reason}")
 
 
 
@@ -7802,11 +8009,10 @@ class ModsTab(QWidget):
         return self._send_mod_chat(public_text, context)
 
     def _send_mod_chat(self, message, context="Send moderator chat"):
-        return submit_admin(
-            self,
-            lambda: self.server.send_chat(message),
-            context=context,
-        )
+        """Every reply, refusal and moderator line from this tab: coloured,
+        and held in Manual mode unless it is the admin's own doing (the
+        phone, "Try it now": manual_mode.by_hand())."""
+        return say_public(self, message, tone=chat_out.REPLY, context=context)
 
     # Chat commands any player may use (answered before the mod check).
     PLAYER_COMMANDS = frozenset({
@@ -7874,7 +8080,8 @@ class ModsTab(QWidget):
                     'error': f'Add a player name: {cmd} <name>'}
         wire_log(f"[MODS] Web Admin typed: {text[:200]}")
         refusals = []
-        self._check_mod_command(text, typed_on_phone=True, refusals=refusals)
+        with manual_mode.by_hand():
+            self._check_mod_command(text, typed_on_phone=True, refusals=refusals)
         if refusals:
             wire_log(f"[MODS] Web Admin {cmd} not run: {refusals}")
             return {'ok': False, 'command': cmd, 'error': ' '.join(refusals)}
@@ -7893,16 +8100,24 @@ class ModsTab(QWidget):
         event=None,
     ):
         """``event`` = (kind, name, who) for a kick / ban / warn: told to
-        ``on_admin_event`` once the server took it."""
+        ``on_admin_event`` once the server took it.
+
+        Automatic (a player's chat command): held in Manual mode.  Typed on
+        the phone (inside manual_mode.by_hand()): never held, and its
+        announcement afterwards is the admin's doing too."""
+        hand = manual_mode.acting_by_hand()
+
         def accepted(result):
             if log_message:
                 self.mod_log.addItem(log_message)
             if on_success is not None:
                 on_success(result)
             if announcement:
-                self._send_mod_chat(
-                    announcement, f"{context} announcement"
-                )
+                if hand:
+                    with manual_mode.by_hand():
+                        self._send_mod_chat(announcement, f"{context} announcement")
+                else:
+                    self._send_mod_chat(announcement, f"{context} announcement")
             hook = self.on_admin_event
             if event is not None and hook is not None:
                 try:
@@ -7917,6 +8132,7 @@ class ModsTab(QWidget):
             context,
             on_failure,
             policy=policy,
+            automatic=True,
         )
 
     def _start_skip_transition(self, announcement, log_message):
@@ -9003,15 +9219,21 @@ class ModsTab(QWidget):
                         "Vote is already running.", "Send vote status"
                     )
                 else:
-                    submit_admin(
+                    hand = manual_mode.acting_by_hand()     # typed on the phone
+
+                    def start_forced(_line, map_tab=map_tab, now=now, sender=sender):
+                        if hand:
+                            with manual_mode.by_hand():
+                                self._start_forced_map_vote(map_tab, now, sender)
+                        else:
+                            self._start_forced_map_vote(map_tab, now, sender)
+
+                    say_public(
                         self,
-                        lambda: self.server.send_chat(
-                            f"Mod {display_name} forced an early end-of-match map vote."
-                        ),
-                        lambda _result: self._start_forced_map_vote(
-                            map_tab, now, sender
-                        ),
-                        "Announce forced map vote",
+                        f"Mod {display_name} forced an early end-of-match map vote.",
+                        tone=chat_out.VOTE,
+                        context="Announce forced map vote",
+                        on_sent=start_forced,
                     )
             else:
                 refuse(
@@ -9179,6 +9401,7 @@ class ModsTab(QWidget):
                     results, f"[{now}] {sender} mixed teams"
                 ),
                 "Moderator team mix",
+                automatic=True,
             )
 
         elif cmd == '!balanceteams':
@@ -9195,6 +9418,7 @@ class ModsTab(QWidget):
                     results, f"[{now}] {sender} balanced teams"
                 ),
                 "Moderator team balance",
+                automatic=True,
             )
 
         elif cmd in ('!autobalance', '!mmrbalance'):
@@ -9509,6 +9733,27 @@ class ModsTab(QWidget):
             wire_log(f"[SKIP] Expired ({votes}/{self._skip_total})")
             self._skip_active = False
 
+    def stop_votes_for_manual_mode(self):
+        """Manual mode has just started (06 M1): a player vote or skip vote
+        still running ends here, quietly.  This copy no longer reads !yes, so
+        its 20 s / 40 s lines and its 'not enough votes' would double up with,
+        or contradict, the other WolfRAT.  The milestone timers find the vote
+        gone and say nothing."""
+        stopped = []
+        if self._vote_active and not self._vote_transition_pending:
+            self._vote_timer.stop()
+            self._vote_active = False
+            stopped.append("player map vote")
+        if self._skip_active and not self._skip_transition_pending:
+            self._skip_timer.stop()
+            self._skip_active = False
+            stopped.append("skip vote")
+        for what in stopped:
+            self.mod_log.addItem(
+                f"[{time.strftime('%H:%M:%S')}] Manual mode: the running {what} was stopped")
+            wire_log(f"[VOTE] {what} stopped: Manual mode")
+        return bool(stopped)
+
 
 class MapVotingTab(QWidget):
     """End-of-match map voting management."""
@@ -9536,6 +9781,7 @@ class MapVotingTab(QWidget):
         # fault 2) and 'a: !1' was a voter called 'a' (fault 1).
 
         self._vote_active = False
+        self._vote_by_hand = False      # Start Vote Now / the phone: runs on in Manual mode
         self._vote_stage = 'idle'
         self._votes = {}  # pid -> map_index (1,2,3)
         self._map_choices = [] # [(MissionEntry, filename), ...]
@@ -9624,11 +9870,29 @@ class MapVotingTab(QWidget):
         self._tick_timer.start(5000)
 
     def _send_vote_chat(self, message, context="Send map vote chat"):
-        return submit_admin(
-            self,
-            lambda: self.server.send_chat(message),
-            context=context,
-        )
+        """Every vote line, in the vote colour.  A vote the admin started by
+        hand (Start Vote Now, the phone) runs to the end in Manual mode too
+        (vault Manual Mode.md); an automatic one is held."""
+        return say_public(self, message, tone=chat_out.VOTE, context=context,
+                          by_hand=getattr(self, "_vote_by_hand", False))
+
+    def _start_vote_by_hand(self):
+        with manual_mode.by_hand():
+            self._start_vote()
+
+    def stop_for_manual_mode(self):
+        """Manual mode has just started: an AUTOMATIC vote still running ends
+        here, quietly (13 #12).  One the admin started by hand runs on."""
+        if not self._vote_active or getattr(self, "_vote_by_hand", False):
+            return False
+        self._vote_active = False
+        self._vote_stage = 'idle'
+        self._votes = {}
+        self._map_choices = []
+        self.status_lbl.setText("Status: Manual mode - the running vote was stopped.")
+        self.log("Manual mode: the automatic map vote that was running was stopped.")
+        wire_log("[VOTE] automatic vote stopped: Manual mode")
+        return True
 
     def _build_ui(self):
         # Settings + log on the left, the optional early-vote rules on the
@@ -9728,7 +9992,7 @@ class MapVotingTab(QWidget):
         config_layout.addWidget(self.min_players_spin, 4, 1)
 
         self.start_btn = SatisfyingButton("Start Vote Now")
-        self.start_btn.clicked.connect(self._start_vote)
+        self.start_btn.clicked.connect(self._start_vote_by_hand)
         config_layout.addWidget(self.start_btn, 5, 0, 1, 4)
         config_layout.setColumnStretch(4, 1)
 
@@ -10415,6 +10679,7 @@ class MapVotingTab(QWidget):
             return
 
         self._vote_active = True
+        self._vote_by_hand = manual_mode.acting_by_hand()
         self._vote_stage = 'voting'
         self._vote_start_time = time.time()
         self._votes = {}
@@ -10557,6 +10822,7 @@ class MapVotingTab(QWidget):
                         wire_log(f"[VOTE] FAILED: {_message}"),
                         self._vote_winner_failed(display)
                     ),
+                    automatic=not getattr(self, "_vote_by_hand", False),
                 )
             else:
                 wire_log("[VOTE] FAILED: missions_tab not found")
@@ -12281,10 +12547,11 @@ class MainWindow(QMainWindow):
         self.web_admin_tab = WebAdminTab(self.web_server, self.runtime)
         self.weather_tab = WeatherTab(
             self.runtime,
-            send_chat=lambda message: submit_admin(
-                self.mods_tab,
-                lambda: self.server.send_chat(message),
-                context="Weather announcement",
+            # Weather and sky are left out of Manual mode on purpose (Dale
+            # 2026-12-15): exempt from the backstop.  Coloured like any line.
+            send_chat=lambda message: say_public(
+                self.mods_tab, message, tone=chat_out.INFO,
+                context="Weather announcement", exempt=True,
             ),
             button_cls=SatisfyingButton,
             context=lambda: {
@@ -12374,6 +12641,7 @@ class MainWindow(QMainWindow):
         # does what its admin clicks.
         self._manual_mode_dialog_open = False
         manual_mode.state.reset()
+        chat_out.route.reset()        # wired to this window's chat helper below
         try:
             manual_mode.state.configure(
                 self.runtime.path("wolfrat_manual_mode.json"),
@@ -12395,19 +12663,21 @@ class MainWindow(QMainWindow):
 
         def _punt_banned(player, why):
             target_entry = player_entry_from_legacy(player)
+            # Ban list / connection check / idle kicks are automatic: held in
+            # Manual mode.  The Bans tab's Ban button punts inside by_hand().
             submit_admin(
                 self.mods_tab,
                 lambda: self.server.punt_player(target_entry, why),
                 context=why,
                 policy=CompletionPolicy.ACCEPTED,
+                automatic=True,
             )
 
         self.bans_tab = BansTab(
             os.path.dirname(str(self.runtime.path("wolfrat_bans.json"))),
             punt=_punt_banned,
-            announce=lambda text: submit_admin(
-                self.mods_tab,
-                lambda: self.server.send_chat(text),
+            announce=lambda text: say_public(
+                self.mods_tab, text, tone=chat_out.WARN,
                 context="Ban announcement",
                 policy=CompletionPolicy.ACCEPTED,
             ),
@@ -12456,6 +12726,7 @@ class MainWindow(QMainWindow):
                 self.players_tab,
                 lambda: self.server.swap_and_kill(player_target, player_target.name),
                 context=f"Auto-balance {player_target.name}",
+                automatic=True,
             )
 
         def _balance_place(player, to_team):
@@ -12475,6 +12746,7 @@ class MainWindow(QMainWindow):
                     "(the server's player list agrees)"),
                 on_failure=lambda message: _balance_log(
                     f"Join: the swap of {player_target.name} was not confirmed - {message}"),
+                automatic=True,
             )
 
         def _balance_log(text):
@@ -12483,9 +12755,8 @@ class MainWindow(QMainWindow):
 
         self.auto_balance_panel = AutoBalancePanel(
             os.path.dirname(str(self.runtime.path("wolfrat_balance.json"))),
-            say=lambda text: submit_admin(
-                self.players_tab,
-                lambda: self.server.send_chat(text),
+            say=lambda text: say_public(
+                self.players_tab, text, tone=chat_out.BALANCE,
                 context="Auto-balance announcement",
                 policy=CompletionPolicy.ACCEPTED,
             ),
@@ -12519,8 +12790,8 @@ class MainWindow(QMainWindow):
             return bool(keeper is not None and keeper.keep_on_team_change)
 
         def _balance_helper_line(name, text, everyone):
-            helper = getattr(self, "rank_tone", None)
-            return bool(helper is not None and helper.queue_line(name, text, tone=-1, everyone=everyone))
+            return self._helper_line(name, text, chat_out.BALANCE, everyone=everyone,
+                                     context="Auto-balance line")
 
         self.auto_balance_panel.score_kept_source = _balance_score_kept
         # Coloured lines through the chat helper: to the moved player only, and to everybody.
@@ -12597,22 +12868,33 @@ class MainWindow(QMainWindow):
         ), widget=False)
         self.weather_tab.add_server_ticker(self.rank_tone)
         # !mycmd: the answer goes to the one player through the helper, no sound.
-        self.mods_tab.private_line = lambda name, text: self.rank_tone.queue_line(
-            name, text, tone=-1, everyone=False)
+        self.mods_tab.private_line = lambda name, text: self._helper_line(
+            name, text, chat_out.REPLY, context="Private reply")
         # The private welcome too: the same helper, no sound, to the one player.
         self.messages_tab.private_welcome.send_private = (
-            lambda name, text: self.rank_tone.queue_line(
-                name, text, tone=-1, everyone=False))
+            lambda name, text: self._helper_line(
+                name, text, chat_out.WELCOME, context="Private welcome"))
         self.messages_tab.private_welcome.helper_ready = self.rank_tone.ready
         # Any tab can send one player a private line the same way (through the server).
-        self.server._private_line = lambda name, text: self.rank_tone.queue_line(
-            name, text, tone=-1, everyone=False)
+        # Sent exactly as written and never held: the phone's private line (typed by
+        # the admin) and other tabs' own private lines, which choose their own
+        # colours and Manual mode checks, use this one.
+        self.server._private_line = lambda name, text: self._helper_line(
+            name, text, chat_out.KEEP, context="Private line", exempt=True)
         self.server._private_line_ready = self.rank_tone.ready
         # Killing sprees, spree ended and lead lines: to everyone through the same
         # helper, in colour, 118 characters on any server (Dale 2026-11-29).
         self.spree_tab.broadcast_line = lambda name, text: self.rank_tone.queue_line(
             name, text, tone=-1, everyone=True)
         self.spree_tab.broadcast_ready = self.rank_tone.ready
+        # Every other public line (app.say_public) goes the same way when it fits
+        # one helper line (review 2026-12-15 pattern 3).
+        chat_out.route.ready = self.rank_tone.ready
+        chat_out.route.line = lambda name, text, everyone: self.rank_tone.queue_line(
+            name, text, tone=-1, everyone=everyone)
+        chat_out.route.players = lambda: [
+            str(p.get('name', '')) for p in (self.server.players or ())
+            if str(p.get('id', '')) != '0']
         self.mods_tab.player_commands = lambda: mycmd.player_commands(
             vote=self.mods_tab._vote_enabled,
             skip=self.mods_tab._skip_enabled,
@@ -12825,6 +13107,21 @@ class MainWindow(QMainWindow):
         if self.runtime.auto_connect_enabled or self.runtime.telemetry_enabled:
             schedule_once(self, 2000, self._auto_check_updates)
 
+    def _helper_line(self, name, text, tone, *, everyone=False, context="Private line",
+                     exempt=False):
+        """One line through the chat helper (rank_tone): in its tone's colour
+        when it has none of its own (``chat_out.KEEP`` = as written), folded to
+        what the game can show, and held in Manual mode like any automatic
+        line unless ``exempt`` (review 2026-12-15 patterns 3, 6, 10).  False =
+        not sent (the caller says so or falls back)."""
+        if manual_mode.held(context, exempt=exempt):
+            return False
+        helper = getattr(self, "rank_tone", None)
+        if helper is None:
+            return False
+        line = wire_text.fold(chat_out.coloured(text, tone))
+        return bool(helper.queue_line(name, line, tone=-1, everyone=everyone))
+
     # ---- Manual mode ----------------------------------------------------
     def _manual_mode_before_connect(self, host, port):
         # Tests and the smoke run cannot answer a question: they stay Full.
@@ -12960,6 +13257,17 @@ class MainWindow(QMainWindow):
                     refresh()
                 except Exception as exc:          # a status line never takes the window down
                     wire_log(f"[MANUAL] {owner} status: {exc}")
+        if manual_mode.quiet():
+            # Votes already running when Manual mode starts end here (06 M1,
+            # 13 #12); one the admin started by hand on the Map Voting tab runs on.
+            for tab, method in (("mods_tab", "stop_votes_for_manual_mode"),
+                                ("map_voting_tab", "stop_for_manual_mode")):
+                stop = getattr(getattr(self, tab, None), method, None)
+                if stop is not None:
+                    try:
+                        stop()
+                    except Exception as error:     # never breaks the switch
+                        wire_log(f"[MANUAL MODE] {method} failed: {error}")
         label = getattr(self, "status_manual_label", None)
         if label is not None:
             mode = manual_mode.state.mode

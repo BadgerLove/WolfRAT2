@@ -686,7 +686,8 @@ def test_the_mods_tab_tells_the_page_once_the_server_took_it(qtbot, tmp_path, mo
     tab._send_mod_chat = lambda message, context="": None
     server_takes_it = {"ok": True}
 
-    def submit_admin(owner, operation, accepted, context, on_failure=None, policy=None):
+    def submit_admin(owner, operation, accepted, context, on_failure=None, policy=None,
+                     automatic=False, exempt=False):
         if server_takes_it["ok"]:
             accepted(None)
         elif on_failure is not None:

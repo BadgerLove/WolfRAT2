@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QGroupBox,
 from wolfrat import chat_markup
 from wolfrat import safe_store
 from wolfrat import manual_mode
+from wolfrat import wire_text
 from wolfrat.chat_preview import ChatPreview
 from wolfrat.colour_codes import show_colour_codes
 from wolfrat.mod_entrance import (DEFAULT_LINES, EntranceConfig, ModEntrance,
@@ -111,7 +112,7 @@ class LinesDialog(QDialog):
             if not row.strip():
                 continue
             count += 1
-            problem = line_problem(row)
+            problem = line_problem(row) or wire_text.problem(row)
             if problem:
                 item = QListWidgetItem(f"Row {number}: {problem}")
                 item.setData(Qt.ItemDataRole.UserRole, number - 1)
@@ -254,7 +255,8 @@ class ModEntrancePanel(QGroupBox):
     def _try_now(self):
         lines = self.engine.config.lines or list(DEFAULT_LINES)
         name = SAMPLE_NAME
-        self._perform("Try it now", render_line(lines[0], name), self.lightning_cb.isChecked())
+        with manual_mode.by_hand():          # the admin's click: works in Manual mode too
+            self._perform("Try it now", render_line(lines[0], name), self.lightning_cb.isChecked())
 
     def _refresh_status(self, last: str = ""):
         cfg = self.engine.config

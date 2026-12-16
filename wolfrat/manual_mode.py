@@ -26,6 +26,7 @@ next to the other WolfRAT settings.  Nothing is sent anywhere.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import threading
@@ -237,3 +238,42 @@ def quiet() -> bool:
 
 def skip(feature: str) -> bool:
     return state.skip(feature)
+
+
+# ---- the send-layer backstop (review 2026-12-15, 17-core pattern 6) ---------------
+# Each feature still asks quiet() / skip() itself.  On top of that, the one
+# send helper (app.say_public) and submit_admin(automatic=True) refuse an
+# automatic line or action while quiet, so a feature whose own check is
+# missing is held and logged instead of doubling up with the other WolfRAT.
+# What the admin does by hand (a button, the phone, "Try it now", Start Vote)
+# runs inside by_hand() and is never held.
+#
+# NOT held, on purpose (Dale 2026-12-15, vault Systems/Manual Mode.md "Not
+# covered"): the memory features listed there (weather, sky, lag
+# compensation, live patches and the rest of that list).  Their
+# callers pass exempt=True.
+
+_hand = threading.local()
+
+
+@contextlib.contextmanager
+def by_hand():
+    """Everything sent inside this block is the admin's own doing."""
+    _hand.depth = getattr(_hand, "depth", 0) + 1
+    try:
+        yield
+    finally:
+        _hand.depth -= 1
+
+
+def acting_by_hand() -> bool:
+    return getattr(_hand, "depth", 0) > 0
+
+
+def held(feature: str, *, by_hand: bool = False, exempt: bool = False) -> bool:
+    """The backstop: True (and one log line per feature per connection) when an
+    automatic line / action must not go out now.  ``by_hand``: the admin asked
+    for it; ``exempt``: one of the five features Manual mode leaves alone."""
+    if by_hand or exempt or acting_by_hand():
+        return False
+    return state.skip(feature or "Automatic action")

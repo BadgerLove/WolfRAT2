@@ -795,7 +795,8 @@ class MatchCollector:
 
     def step(self, now: float, state: dict) -> None:
         """One turn of the loop: the full look when it is due, then the deaths."""
-        wanted = self.enabled and not self._quiet()
+        held = self.enabled and self._quiet()
+        wanted = self.enabled and not held
         reader, tracker = self._reader, self._tracker
         if now >= state['next_full']:
             state['next_full'] = now + FULL_EVERY
@@ -806,7 +807,15 @@ class MatchCollector:
                 if reader.mem is not None:
                     reader.detach("Match records are off.")
             state['game'] = frame.game if frame else 0
-            tracker.step(frame, now)
+            if held:
+                # Manual mode (06 M3): nothing is read, but the server has not
+                # stopped.  The open round is held as it stands (not closed
+                # as 'server_stopped' after 30 s, not sent to the hub as a
+                # finished round); back in Full it carries on, or the next
+                # map closes it the normal way.
+                tracker.no_server_since = None
+            else:
+                tracker.step(frame, now)
             self._leavers(frame)
             if self._rating_is_stale():
                 self._rate()
