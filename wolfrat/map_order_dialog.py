@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from typing import Iterable, Sequence
 
 from PyQt6.QtCore import QEvent, QItemSelectionModel, Qt
+
+from . import map_names
 from PyQt6.QtGui import QColor, QGuiApplication
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -266,13 +268,14 @@ class MapOrderDialog(QDialog):
         self.delete_button = self._side_button(
             "Delete",
             "Take the picked maps off this list (Delete key works too). "
-            "Undo Changes brings them back.",
+            "Undo Changes brings them back while this window is open.",
             self.delete_selected,
         )
         self.undo_button = self._side_button(
             "Undo Changes",
-            "Put the list back the way the server has it now: the old order "
-            "and any deleted maps.",
+            "Put this window's list back the way it was when you opened it: "
+            "the old order and any deleted maps. (Once you press OK, the old "
+            "order is kept as the saved list '_before last change'.)",
             self.undo_changes,
         )
         side.addWidget(self.shuffle_button)
@@ -307,7 +310,8 @@ class MapOrderDialog(QDialog):
             )
         self.apply_hint = QLabel(
             "OK puts this list on the server: it clears the map list and "
-            "adds these maps back in this order (a few seconds). " + save_text
+            "adds these maps back in this order (about half a second a map: "
+            "a 200-map list takes over a minute). " + save_text
         )
         self.apply_hint.setWordWrap(True)
         self.apply_hint.setStyleSheet("color: #a89a50; font-size: 8pt;")
@@ -397,6 +401,9 @@ class MapOrderDialog(QDialog):
             text += "   x2"
         if entry.is_current:
             text += "   ▶ running"
+        if map_names.too_long(entry.filename):
+            text += (f"   ⚠ file name over {map_names.MAX_FILE_NAME} characters: "
+                     "left out (it would crash the server)")
         return text
 
     def _set_entries(self, entries, selected_rows=(), keep_scroll=False):

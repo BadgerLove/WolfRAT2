@@ -195,10 +195,17 @@ def test_a_player_name_of_several_words_stays_whole(rig, where):
 
 
 def test_a_vote_for_a_map_of_several_words(rig):
-    rig.game("Griefer", "!vote cross roads")
-    assert rig.server.chat == ["Map vote: Crossroads. Type !yes. 60 seconds."]
-    assert rig.tab._vote_map_file == "crossroads.bms"
+    rig.game("Griefer", "!vote rapid strike")
+    assert rig.server.chat == ["Map vote: Rapid Strike. Type !yes. 60 seconds."]
+    assert rig.tab._vote_map_file == "rapidstrike.bms"
     rig.tab._vote_timer.stop()
+
+
+def test_a_vote_for_a_map_outside_the_rotation_is_refused(rig):
+    """review-1215 (Dale 2026-12-15): only maps in the rotation can be voted."""
+    rig.game("Griefer", "!vote cross roads")
+    assert rig.server.chat == ["Only maps in the rotation can be voted. Type !list"]
+    assert not rig.tab._vote_active
 
 
 # ---- "!weather sky ..." is not a command -------------------------------------------------

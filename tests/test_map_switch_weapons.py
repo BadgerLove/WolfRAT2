@@ -63,7 +63,8 @@ def test_steps_before_cycle_for_a_rule_map_and_a_no_rule_map(tmp_path):
     assert {(e.name, m) for m, e in steps[1:]} == {("WPN_357", A), ("WPN_RemmingtonSG", R),
                                                     ("WPN_M24", R)}
     assert k.steps_before_cycle("AS-KutuTowerAssault.BMS", server.entries()) == [(A, None)]
-    assert any("set before the switch" in line for line in k.lines)
+    # review-1215 07 A11: said before anything is sent, so 'sending ... before'
+    assert any("before the switch" in line and "sending" in line for line in k.lines)
 
 
 def test_nothing_before_the_cycle_when_off_or_left_alone(tmp_path):

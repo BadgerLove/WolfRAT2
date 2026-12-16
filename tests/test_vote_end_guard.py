@@ -44,7 +44,7 @@ def test_the_chat_line_fits_a_stock_server():
     assert len(guard.CHAT_LINE) <= 59
 
 
-@pytest.mark.parametrize("text", ["!vote crossroads", "!skip"])
+@pytest.mark.parametrize("text", ["!vote rapid strike", "!skip"])
 def test_refused_in_the_last_minutes_in_game(rig, text):
     at(rig, 2)
     rig.game("Griefer", text)
@@ -53,7 +53,7 @@ def test_refused_in_the_last_minutes_in_game(rig, text):
     assert not rig.tab._vote_active and not rig.tab._skip_active
 
 
-@pytest.mark.parametrize("text", ["!vote crossroads", "!skip"])
+@pytest.mark.parametrize("text", ["!vote rapid strike", "!skip"])
 def test_refused_on_the_scoreboard(rig, text):
     at(rig, 15, over=True)
     rig.game("Griefer", text)
@@ -61,7 +61,7 @@ def test_refused_on_the_scoreboard(rig, text):
     assert not rig.tab._vote_active and not rig.tab._skip_active
 
 
-@pytest.mark.parametrize("text", ["!vote crossroads", "!skip"])
+@pytest.mark.parametrize("text", ["!vote rapid strike", "!skip"])
 def test_the_phone_hears_the_longer_reason(rig, text):
     at(rig, 1)
     answer = rig.phone(text)
@@ -71,7 +71,7 @@ def test_the_phone_hears_the_longer_reason(rig, text):
 
 def test_a_vote_starts_with_time_to_spare(rig):
     at(rig, 3)
-    rig.game("Griefer", "!vote crossroads")
+    rig.game("Griefer", "!vote rapid strike")
     assert rig.tab._vote_active
     assert guard.CHAT_LINE not in rig.server.chat
 
@@ -85,13 +85,13 @@ def test_a_skip_vote_starts_with_time_to_spare(rig):
 
 def test_co_op_map_with_no_clock_is_allowed(rig):
     at(rig, None, over=None)
-    rig.game("Griefer", "!vote crossroads")
+    rig.game("Griefer", "!vote rapid strike")
     assert rig.tab._vote_active
 
 
 def test_yes_on_a_running_vote_still_counts_near_the_end(rig):
     at(rig, 10)
-    rig.game("Griefer", "!vote crossroads")
+    rig.game("Griefer", "!vote rapid strike")
     assert rig.tab._vote_active
     voters = len(rig.tab._vote_voters)
     at(rig, 1)
@@ -105,5 +105,5 @@ def test_a_broken_clock_reader_never_blocks(rig):
         raise RuntimeError("no server")
     rig.tab.minutes_left = boom
     rig.tab.round_over_now = boom
-    rig.game("Griefer", "!vote crossroads")
+    rig.game("Griefer", "!vote rapid strike")
     assert rig.tab._vote_active

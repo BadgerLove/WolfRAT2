@@ -44,6 +44,8 @@ from wolfrat import join_country
 from wolfrat import map_weapons
 from wolfrat import lag_comp
 from wolfrat import rank_tone
+from wolfrat import map_names   # review-1215: the one 31-character map name check
+from wolfrat import vote_pause  # review-1215: players' !vote / !skip 15-minute pause
 from wolfrat import mycmd
 from wolfrat import mmr_reply
 from wolfrat import single_instance
@@ -73,6 +75,10 @@ from wolfrat.admin_commands import (
 
 # The server side of the Chat tab's "long chat" tick box.
 MYCOMP_COOLDOWN = 30  # seconds between one player's !mycomp lines
+# review-1215 08 3.4: !list and !ping could flood public chat.
+PLAYER_REPLY_COOLDOWN = 10   # seconds between one player's !ping answers
+LIST_COOLDOWN = 60           # seconds between one player's !list answers
+LIST_PUBLIC_GAP = 20         # seconds between public !list answers, any player
 # Sender name of commands typed on the phone page (ModsTab.run_web_command).
 # Reserved: chat from a player with this name is ignored.
 WEB_ADMIN = 'web_admin'
@@ -1668,6 +1674,14 @@ class ConsoleTab(QWidget):
         if not self.server.is_connected:
             self.log("⚠ Not connected to server")
             return
+        words = cmd.split()
+        if (len(words) >= 3 and words[0].upper() == "MISSION" and words[1].upper() == "ADD"
+                and map_names.too_long(words[2])):
+            # 03-console 1 / 05 A1: warned BEFORE anything is sent (the command
+            # builder refuses it as well, as on every other route).
+            self.log(f"⚠ Not sent: {map_names.why(words[2])}")
+            QMessageBox.warning(self, "Console", f"Not sent.\n\n{map_names.why(words[2])}")
+            return
         same, at = self._last_sent
         if cmd == same and time.monotonic() - at < 1.0:
             return                      # a repeat of the same text within a second
@@ -2192,8 +2206,11 @@ class MissionsTab(QWidget):
     Layout:
       LEFT:   All Available Missions (QTableWidget: Mission Name | Filename)
       RIGHT:  Mission Cycle          (QTableWidget: Mission Name | r | Filename)
+              Preset row: Load / Save / Rename / Delete a saved list, Clear
       FAR RIGHT: Edit Order / Shuffle, Import Old WolfRAT List, TAC Match priority
-      BOTTOM: Status bar (Connected | Game Mode | command | status | players | time)
+
+    Every route that can put a map on the server refuses a file name over
+    31 characters (map_names.py: that length crashes the server).
 
     The map list on screen is kept current by ServerManager's 5 s poll
     (_poll_tick reads MISSION LIST); there is no refresh timer of its own.
@@ -2212,6 +2229,10 @@ class MissionsTab(QWidget):
     # was emptied (see _empty_cycle); taken off after the next map change.
     _leftover = None
     _leftover_busy = False
+    # review-1215 05 A4: the cycle as it was just before a Replace, Edit
+    # Order or Clear, kept as a saved list so one Load puts it back.
+    BACKUP_LIST = "_before last change"
+    _connected_view = True
 
     # Whole minutes left on the map, or None when unknown, stale or untimed
     # (a co-op map has no clock: the server says 0/30 all game, Dale
@@ -2242,6 +2263,7 @@ class MissionsTab(QWidget):
         # is putting maps on the server; None when idle. See _run_feed.
         self._feed = None
         self._load_presets()
+        self._load_leftover()
         self._build_ui()
 
     def _send_mission_add(self, filename, count=1):
@@ -2261,6 +2283,65 @@ class MissionsTab(QWidget):
         return str(self.runtime.path("wolfrat_rotations.json"))
 
     _PRESETS_LABEL = "Your saved map lists (wolfrat_rotations.json)"
+    _TAB_LABEL = "Missions tab settings (wolfrat_missions_tab.json)"
+
+    # ---- The tab's own small settings file (review-1215) ----
+    # 05 A10: the TAC tick box; 05 A7: the note of the playing map's old row
+    # kept at the top after a Replace (it used to live in memory only, so a
+    # restart left that row in the rotation for good).
+
+    def _tab_settings_path(self):
+        return str(self.runtime.path("wolfrat_missions_tab.json"))
+
+    def _load_leftover(self):
+        # safe_store: BOM-tolerant, a damaged file kept aside + the owner told.
+        self._tab_settings = dict(safe_store.load_data(
+            self._tab_settings_path(), label=self._TAB_LABEL) or {})
+        self._tab_settings["prefer_tac"] = safe_store.pick(
+            self._tab_settings, "prefer_tac", True, bool, label=self._TAB_LABEL)
+        note = self._tab_settings.get("kept_row")
+        try:
+            if isinstance(note, dict) and note.get("after"):
+                rows = int(note["rows"])
+                after = tuple(str(n).casefold() for n in note["after"])
+                if rows > 0 and after and str(note["file"]).casefold() == after[0]:
+                    self._leftover = {
+                        "file": str(note["file"]).casefold(),
+                        "name": str(note.get("name") or note["file"]),
+                        "rows": rows, "after": after, "tries": 0,
+                    }
+        except Exception:
+            self._leftover = None
+
+    def _save_tab_settings(self):
+        try:
+            path = self._tab_settings_path()
+        except Exception:   # a tab built without __init__ (tests)
+            return False
+        return safe_store.save(path, self._tab_settings, label=self._TAB_LABEL)
+
+    def _store_leftover(self):
+        """Write the kept-row note (or its absence) to disk. A stale note is
+        safe: _take_off_leftover only acts on a list that still starts the
+        way the note says."""
+        if not isinstance(self.__dict__.get("_tab_settings"), dict):
+            self._tab_settings = {}   # a tab built without __init__ (tests)
+        left = self._leftover
+        note = None
+        if left is not None and left.get("after") and left.get("rows", 0) > 0:
+            note = {"file": left["file"], "name": left["name"],
+                    "rows": int(left["rows"]), "after": list(left["after"])}
+        if self._tab_settings.get("kept_row") != note:
+            self._tab_settings["kept_row"] = note
+            self._save_tab_settings()
+
+    def _prefer_tac_changed(self, state):
+        value = bool(state)
+        if self._missions_store is not None:
+            self._missions_store.prefer_tac = value
+        self._tab_settings["prefer_tac"] = value
+        self._save_tab_settings()
+
 
     def _load_presets(self):
         # safe_store: BOM-tolerant, a damaged file kept aside + the owner told,
@@ -2316,11 +2397,13 @@ class MissionsTab(QWidget):
         self.search_input.textChanged.connect(self._filter_maps)
         search_row.addWidget(self.search_input, 1)
 
+        # 05 A12: the modes are the ones the server's map titles carry
+        # ("TD - Downtown" -> TD), matched exactly; rebuilt with the list.
         self.mode_filter = QComboBox()
         self.mode_filter.addItem("All Modes")
-        self.mode_filter.addItems(["AS", "TD", "TK", "DM", "FB", "CP", "CTF",
-                                    "TDY", "TDH", "TKH", "TDR", "TKR",
-                                    "TDX", "TKX", "TDP", "TKP", "TDB"])
+        self.mode_filter.setToolTip(
+            "Show only maps of one game mode, as the server's map title "
+            "names it (the part before ' - ').")
         self.mode_filter.currentTextChanged.connect(self._filter_maps)
         search_row.addWidget(self.mode_filter)
         left_layout.addLayout(search_row)
@@ -2341,6 +2424,7 @@ class MissionsTab(QWidget):
         # Bottom buttons
         avail_btns = QHBoxLayout()
         refresh_avail_btn = SatisfyingButton("Refresh")
+        refresh_avail_btn.setToolTip("Read the server's list of map files again.")
         refresh_avail_btn.clicked.connect(lambda: when_connected(
             self.server, self.server.refresh_available_maps, refresh_avail_btn, "Refresh"))
         avail_btns.addWidget(refresh_avail_btn)
@@ -2365,6 +2449,9 @@ class MissionsTab(QWidget):
         avail_btns.addWidget(add_btn2)
 
         add_all_btn = SatisfyingButton("Add All")
+        add_all_btn.setToolTip(
+            "Add every map shown in this list (after the search and mode "
+            "filter) to the end of the rotation. Asks first.")
         add_all_btn.clicked.connect(lambda: self._add_all_visible("1x"))
         avail_btns.addWidget(add_all_btn)
         left_layout.addLayout(avail_btns)
@@ -2380,10 +2467,21 @@ class MissionsTab(QWidget):
         right_header = QLabel("Mission Cycle")
         right_header.setStyleSheet("font-weight: bold; font-size: 11pt; color: #e8c840;")
         right_layout.addWidget(right_header)
+        # 05 A15: said while the link is down (the lists are the last read).
+        self.link_label = QLabel(
+            "Not connected: both lists are as last read and may be out of date.")
+        self.link_label.setStyleSheet("color: #ff8060; font-weight: bold;")
+        self.link_label.setVisible(False)
+        right_layout.addWidget(self.link_label)
 
         # Rotation table: Mission Name | r | Filename
         self.rotation_table = QTableWidget(0, 3)
         self.rotation_table.setHorizontalHeaderLabels(["Mission Name", "r", "Filename"])
+        r_header = self.rotation_table.horizontalHeaderItem(1)
+        if r_header is not None:   # 05 A16: say what 'r' means
+            r_header.setToolTip(
+                "Rounds: 1 = played once (x1), 2 = played twice, swapping "
+                "sides (x2). Right-click a row to change it.")
         self.rotation_table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.rotation_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.rotation_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
@@ -2399,6 +2497,7 @@ class MissionsTab(QWidget):
         # Rotation buttons
         rot_btns = QHBoxLayout()
         refresh_rot_btn = SatisfyingButton("Refresh")
+        refresh_rot_btn.setToolTip("Read the server's Mission Cycle (rotation) again.")
         refresh_rot_btn.clicked.connect(lambda: when_connected(
             self.server, self.server.refresh_missions, refresh_rot_btn, "Refresh"))
         rot_btns.addWidget(refresh_rot_btn)
@@ -2434,7 +2533,21 @@ class MissionsTab(QWidget):
         save_preset_btn = QPushButton("Save")
         save_preset_btn.clicked.connect(self._save_preset)
         preset_row.addWidget(save_preset_btn)
+        # 05 A16: a saved list could not be renamed or deleted at all.
+        rename_preset_btn = QPushButton("Rename")
+        rename_preset_btn.setToolTip("Rename the saved list picked next to Preset.")
+        rename_preset_btn.clicked.connect(self._rename_preset)
+        preset_row.addWidget(rename_preset_btn)
+        delete_preset_btn = QPushButton("Delete")
+        delete_preset_btn.setToolTip(
+            "Delete the saved list picked next to Preset (asks first). "
+            "The server's rotation is not touched.")
+        delete_preset_btn.clicked.connect(self._delete_preset)
+        preset_row.addWidget(delete_preset_btn)
         clear_btn = QPushButton("Clear")
+        clear_btn.setToolTip(
+            "Empty the SERVER's Mission Cycle (asks first). Saved lists are "
+            "not touched; the old cycle is kept as '_before last change'.")
         clear_btn.clicked.connect(self._clear_rotation)
         preset_row.addWidget(clear_btn)
         right_layout.addLayout(preset_row)
@@ -2474,13 +2587,18 @@ class MissionsTab(QWidget):
 
         action_layout.addSpacing(15)
 
-        self.tac_fuzzy_cb = QCheckBox("TAC Match priority")
-        self.tac_fuzzy_cb.setChecked(True)
-        self.tac_fuzzy_cb.setToolTip("Prioritise TAC maps before default")
+        # 05 A10: kept across restarts; says what it does.
+        prefer_tac = bool(self._tab_settings.get("prefer_tac", True))
+        self.tac_fuzzy_cb = QCheckBox("!map prefers\nTAC versions")
+        self.tac_fuzzy_cb.setChecked(prefer_tac)
+        self.tac_fuzzy_cb.setToolTip(
+            "When a chat !map (or !vote) name fits both a plain map and its "
+            "TAC version equally well, pick the TAC one. Changes nothing on "
+            "this tab, and nothing on a server without TAC maps.")
         self.tac_fuzzy_cb.setStyleSheet("font-size: 8pt;")
-        self.tac_fuzzy_cb.stateChanged.connect(lambda s: setattr(self._missions_store, 'prefer_tac', bool(s)))
+        self.tac_fuzzy_cb.stateChanged.connect(self._prefer_tac_changed)
         if self._missions_store:
-            self._missions_store.prefer_tac = True
+            self._missions_store.prefer_tac = prefer_tac
         action_layout.addWidget(self.tac_fuzzy_cb)
 
         action_layout.addStretch()
@@ -2535,6 +2653,9 @@ class MissionsTab(QWidget):
                 Qt.ItemDataRole.UserRole, mission.queue_index
             )
         self.rotation_table.setItem(row, 2, file_item)
+        if map_names.too_long(filename):
+            # A row from game.cfg can be too long: say so (it crashes the server).
+            self._mark_too_long(name_item, file_item, filename)
 
         if is_current:
             # Running / queued-next map: green + marker + bold, so it never
@@ -2579,7 +2700,6 @@ class MissionsTab(QWidget):
                 self._rotation_entries = list(entries)
                 return
             self._last_mission_fingerprint = fingerprint
-            self._last_missions_raw = list(missions)
 
             # Suppress repaints to prevent flicker
             self.setUpdatesEnabled(False)
@@ -2626,8 +2746,9 @@ class MissionsTab(QWidget):
                 ):
                     restored = row_idx
 
-                # Push current map name to main status bar
-                if is_current:
+                # Push the map being PLAYED to the main status bar (05 A5:
+                # the queued next map used to overwrite it).
+                if mission.is_current:
                     if hasattr(self, '_main_window') and self._main_window:
                         self._main_window.status_map_label.setText(f" Map: {display_name} ")
 
@@ -2637,7 +2758,8 @@ class MissionsTab(QWidget):
             elif prev_entry is None and self.rotation_table.rowCount() > 0:
                 pass  # Don't auto-select if nothing was selected before
         except Exception as e:
-            print(f"[WolfRAT] update_missions error: {e}")
+            # 05 A16: the built exe has no console; say it in the log.
+            self.server._log(f"[MISSIONS] Could not show the map list: {e}")
         finally:
             self.setUpdatesEnabled(True)
 
@@ -2696,37 +2818,65 @@ class MissionsTab(QWidget):
             QMessageBox.warning(self, "Rescan Maps", str(outcome))
 
     def update_available_maps(self, data: str):
-        """Update the available maps table from mission available response."""
+        """The server's MISSION AVAILABLE text arrived. With the map cache
+        linked, the cache parses it and refreshes this table (05 A16: there
+        used to be a second, weaker parser here that cut 'Foo (night)' to
+        'Foo', and the table was built twice). Without one (tests), the same
+        parser is used here."""
+        store = self._missions_store
+        if store is not None and getattr(store, "_missions_tab", None) is self:
+            return
         try:
             self.setUpdatesEnabled(False)
-            self._all_maps = []
-            self.available_table.setRowCount(0)
-
-            for line in data.split('\n'):
-                line = line.strip()
-                if not line:
-                    continue
-                # Format: "0. MAPNAME.bms (Description)"
-                if '. ' in line[:6]:
-                    parts = line.split('. ', 1)
-                    if len(parts) >= 2:
-                        rest = parts[1].strip()
-                        if ' (' in rest:
-                            filename = rest.split(' (')[0].strip()
-                            desc = rest.split(' (')[1].rstrip(')').strip()
-                        else:
-                            filename = rest
-                            desc = ""
-                        self._all_maps.append({'file': filename, 'desc': desc})
-
+            self._all_maps = [
+                {'file': m['file'], 'desc': m['name'] if m['name'] != MissionsStore._strip_ext(m['file']) else ''}
+                for m in MissionsStore.parse_available(data)
+            ]
             self._populate_available_table()
         except Exception as e:
-            print(f"[WolfRAT] update_available_maps error: {e}")
+            self.server._log(f"[MISSIONS] Could not show the server's maps: {e}")
         finally:
             self.setUpdatesEnabled(True)
 
+    @staticmethod
+    def _map_mode(entry):
+        """The game mode a map's title names ('TD - Downtown' -> 'TD'), or
+        ''. The vault's Map Rotation page: file prefixes are unreliable."""
+        desc = str(entry.get('desc', '') or '')
+        if ' - ' in desc:
+            mode = desc.split(' - ', 1)[0].strip()
+            if 0 < len(mode) <= 8 and ' ' not in mode:
+                return mode.upper()
+        return ''
+
+    def _refresh_mode_filter(self):
+        """Rebuild the mode drop-down from the modes on the server's list."""
+        modes = sorted({self._map_mode(m) for m in self._all_maps} - {''})
+        current = self.mode_filter.currentText()
+        wanted = ["All Modes"] + modes
+        if [self.mode_filter.itemText(i) for i in range(self.mode_filter.count())] == wanted:
+            return
+        self.mode_filter.blockSignals(True)
+        try:
+            self.mode_filter.clear()
+            self.mode_filter.addItems(wanted)
+            self.mode_filter.setCurrentText(current if current in wanted else "All Modes")
+        finally:
+            self.mode_filter.blockSignals(False)
+
+    def _mark_too_long(self, name_item, file_item, filename):
+        """Red text + a tip on a map whose file name would crash the server."""
+        tip = map_names.why(filename)
+        for item in (name_item, file_item):
+            if item is not None:
+                item.setForeground(QColor("#ff6060"))
+                item.setToolTip(tip)
+        if name_item is not None and "(name too long)" not in name_item.text():
+            name_item.setText(f"{name_item.text()}  (name too long)")
+
     def _populate_available_table(self):
         """Fill the available maps table respecting current filter."""
+        self._refresh_mode_filter()
         search = self.search_input.text().strip().lower()
         mode = self.mode_filter.currentText()
         self.available_table.setRowCount(0)
@@ -2741,13 +2891,17 @@ class MissionsTab(QWidget):
                 combined = f"{name} {filename} {desc}".lower()
                 if search not in combined:
                     continue
-            if mode != 'All Modes' and not filename.upper().startswith(mode.upper()):
+            if mode != 'All Modes' and self._map_mode(m) != mode:
                 continue
 
             row = self.available_table.rowCount()
             self.available_table.insertRow(row)
-            self.available_table.setItem(row, 0, QTableWidgetItem(name))
-            self.available_table.setItem(row, 1, QTableWidgetItem(filename))
+            name_item = QTableWidgetItem(name)
+            file_item = QTableWidgetItem(filename)
+            self.available_table.setItem(row, 0, name_item)
+            self.available_table.setItem(row, 1, file_item)
+            if map_names.too_long(filename):
+                self._mark_too_long(name_item, file_item, filename)
 
     def _filter_maps(self):
         self._populate_available_table()
@@ -2761,18 +2915,46 @@ class MissionsTab(QWidget):
                 self._all_maps.append({'file': m.get('file', ''), 'desc': m.get('name', '')})
             self._populate_available_table()
         except Exception as e:
-            print(f"[WolfRAT] load_available_from_store error: {e}")
+            self.server._log(f"[MISSIONS] Could not show the saved map list: {e}")
         finally:
             self.setUpdatesEnabled(True)
+
+    def set_connected(self, connected):
+        """05 A15: grey both lists and say so while the link is down."""
+        connected = bool(connected)
+        self._connected_view = connected
+        self.link_label.setVisible(not connected)
+        for table in (self.available_table, self.rotation_table):
+            table.setEnabled(connected)
+
+    def _refuse_long_names(self, names, title):
+        """True (after one box + a log line) when any of ``names`` is too
+        long for the server: those must never be sent (map_names.py)."""
+        long = map_names.long_names(names)
+        if not long:
+            return False
+        text = map_names.why_list(long)
+        self.server._log(f"[MISSIONS] Not added: {text}")
+        QMessageBox.warning(self, title, text)
+        return True
+
+    def _in_rotation(self, filename):
+        key = str(filename).casefold()
+        return any(str(f).casefold() == key for f in self._rotation_maps)
 
     def _add_to_rotation(self, count="1x"):
         """Add selected available maps to rotation."""
         selected = self.available_table.selectionModel().selectedRows()
         rows = sorted(set(idx.row() for idx in selected))
+        files = []
         for row in rows:
             file_item = self.available_table.item(row, 1)
             if file_item:
-                self._add_map_to_rotation(file_item.text(), count)
+                files.append(file_item.text())
+        self._refuse_long_names(files, "Add to Rotation")
+        for filename in files:
+            if not map_names.too_long(filename):
+                self._add_map_to_rotation(filename, count)
 
     def _double_click_add(self, index):
         """Double-click on available map -> add to rotation (1x)."""
@@ -2801,8 +2983,20 @@ class MissionsTab(QWidget):
 
     def _add_map_to_rotation(self, filename, count="1x"):
         """Add a map to rotation and send to server."""
-        if filename in self._rotation_maps:
+        if self._refuse_long_names([filename], "Add to Rotation"):
             return
+        if self._in_rotation(filename):
+            # 05 A14: used to do nothing and say nothing.
+            self.server._log(
+                f"{filename} is already in the rotation (right-click its row "
+                "in the Mission Cycle to change x1 / x2).")
+            return
+        if not self.server.is_connected:
+            # 05 A15: say 'not connected', not 'not in the snapshot'.
+            self.server._log(tell_not_connected(self, "Add to Rotation"))
+            return
+        if self._feed_busy("Add to Rotation"):
+            return   # an add in the middle of a load would land among its maps
         play_count = 1 if count == "1x" else 2
         submit_admin(
             self,
@@ -2814,11 +3008,54 @@ class MissionsTab(QWidget):
         )
 
     def _add_all_visible(self, count="1x"):
-        """Add all visible (filtered) available maps to rotation."""
+        """Add all visible (filtered) available maps to rotation: asks first
+        with the count, leaves out names that would crash the server and
+        maps already in the cycle, and goes through the feed (lock, time
+        check, summary at the end). 05 A6."""
+        if self._feed_busy("Add All"):
+            return
+        files, seen = [], set()
         for row in range(self.available_table.rowCount()):
             file_item = self.available_table.item(row, 1)
-            if file_item:
-                self._add_map_to_rotation(file_item.text(), count)
+            if file_item and file_item.text().casefold() not in seen:
+                seen.add(file_item.text().casefold())
+                files.append(file_item.text())
+        long = map_names.long_names(files)
+        already = [f for f in files if self._in_rotation(f)]
+        adding = [f for f in files if not map_names.too_long(f) and not self._in_rotation(f)]
+        notes = []
+        if already:
+            notes.append(f"{len(already)} already in the rotation (left as they are).")
+        if long:
+            notes.append(map_names.why_list(long))
+        if not adding:
+            QMessageBox.information(
+                self, "Add All",
+                "Nothing to add." + ("\n\n" + "\n\n".join(notes) if notes else ""))
+            return
+        if not self.server.is_connected:
+            self.server._log(tell_not_connected(self, "Add All"))
+            return
+        if not self._feed_time_ok(len(adding), "Add All"):
+            return
+        reply = QMessageBox.question(
+            self, "Add All",
+            f"Add {len(adding)} map{'s' if len(adding) != 1 else ''} to the end "
+            "of the rotation?" + ("\n\n" + "\n\n".join(notes) if notes else ""),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        if long:
+            self.server._log(f"[MISSIONS] Add All left out: {map_names.why_list(long)}")
+        play_count = 1 if count == "1x" else 2
+        entries = [{"file": f, "count": play_count} for f in adding]
+        self._run_feed(
+            entries, f"adding {len(entries)} maps", replace=False,
+            on_complete=lambda: self.server._log(
+                f"Add All: {len(entries)} maps added to the rotation."),
+        )
 
     def _rotation_context_menu(self, pos):
         """Right-click context menu for Mission Cycle table."""
@@ -2922,11 +3159,6 @@ class MissionsTab(QWidget):
             )
             return None
 
-    def _get_server_index(self, filename):
-        """Legacy unique-filename lookup; never guess a duplicate occurrence."""
-        mission = self._find_unique_mission_entry(filename)
-        return mission.queue_index if mission is not None else -1
-
     def _switch_to_mission(self, mission):
         """Run one identity-bearing queue occurrence now."""
         name = mission.filename
@@ -2955,22 +3187,31 @@ class MissionsTab(QWidget):
     def _queue_mission(self, mission):
         """Queue one identity-bearing occurrence as the next mission."""
         name = mission.filename
+
+        def queued(_result):
+            self.server._log(
+                f"Next mission set to: {name} "
+                f"(server index {mission.queue_index})"
+            )
+            # 13 #8: the end-of-match vote leaves the owner's pick alone.
+            map_tab = getattr(self.server, '_map_voting_tab', None)
+            if map_tab is not None and hasattr(map_tab, 'note_hand_queued'):
+                map_tab.note_hand_queued(name, "The owner")
+
         submit_admin(
             self,
             lambda: self.server.set_next_mission(
                 mission, add_if_missing=False
             ),
-            lambda _result: self.server._log(
-                f"Next mission set to: {name} "
-                f"(server index {mission.queue_index})"
-            ),
+            queued,
             f"Queue mission {name} as next",
         )
 
     def _run_selected_map(self):
         """Run This Map button - switch to the selected map now."""
         row = self.rotation_table.currentRow()
-        if row >= 0:
+        # 05 A13: only a highlighted row (as Remove already tested).
+        if row >= 0 and self.rotation_table.selectionModel().hasSelection():
             self._switch_to_map(row)
 
     def _set_next_mission(self, row):
@@ -2984,14 +3225,6 @@ class MissionsTab(QWidget):
                 when_connected(self.server, self.server.refresh_missions, self, "Queue Next")
                 return
             self._queue_mission(mission)
-
-    def _set_play_count(self, row, count):
-        """Set how many times a map plays (1x or 2x). Updates 'r' column."""
-        if row >= self.rotation_table.rowCount():
-            return
-        r_item = self.rotation_table.item(row, 1)
-        if r_item:
-            r_item.setText(str(count))
 
     def _set_side_switch(self, mission, switch_sides):
         """Change one queued map between x1 and x2 in place."""
@@ -3052,16 +3285,6 @@ class MissionsTab(QWidget):
         if row >= 0 and self.rotation_table.selectionModel().hasSelection():
             self._remove_from_rotation_at(row)
 
-    def _find_rotation_row(self, filename):
-        """Legacy unique-filename row lookup; duplicates are ambiguous."""
-        matches = [
-            index
-            for index, mission in enumerate(self._rotation_entries)
-            if mission is not None
-            and mission.filename.casefold() == filename.casefold()
-        ]
-        return matches[0] if len(matches) == 1 else -1
-
     def _switch_to_map_by_name(self, filename):
         """Run a legacy filename only when it names one queue occurrence."""
         mission = self._find_unique_mission_entry(filename)
@@ -3085,9 +3308,10 @@ class MissionsTab(QWidget):
             return
         reply = QMessageBox.question(
             self, "Clear Rotation",
-            "Remove all maps from the rotation?\n\n"
+            "Remove all maps from the server's rotation?\n\n"
             "The map being played stays in the list until the next map "
-            "starts.",
+            "starts. The list as it is now is kept as the saved list "
+            f"'{self.BACKUP_LIST}' (Load it to put it back).",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
         )
         if reply == QMessageBox.StandardButton.Yes:
@@ -3224,6 +3448,7 @@ class MissionsTab(QWidget):
                     self.server.mission_entries, key=lambda m: m.queue_index
                 )
             )
+        self._store_leftover()
 
     def _take_off_leftover(self, entries):
         """Each time the server's list arrives: once the server has moved on
@@ -3240,6 +3465,7 @@ class MissionsTab(QWidget):
             # Somebody changed the list (or it is another server's list):
             # leave it alone, the row can be removed by hand.
             self._leftover = None
+            self._store_leftover()
             return
         first = entries[0]
         if first.is_current or first.is_next:
@@ -3261,12 +3487,14 @@ class MissionsTab(QWidget):
             left["after"] = after[1:]
             if left["rows"] <= 0:
                 self._leftover = None
+            self._store_leftover()
 
         def failed(_message):
             self._leftover_busy = False
             left["tries"] += 1
             if left["tries"] >= 3 and self._leftover is left:
                 self._leftover = None
+                self._store_leftover()
 
         self._leftover_busy = True
         submit_admin(
@@ -3319,10 +3547,54 @@ class MissionsTab(QWidget):
         feed = self._feed
         if feed is None:
             return None
+        if feed.get("waiting"):
+            return (
+                f"WolfRAT is about to put maps on the server ({feed['label']}: "
+                "waiting for an answer on the PC)."
+            )
         return (
             f"WolfRAT is still putting maps on the server ({feed['label']}: "
             f"{feed['done']} of {feed['total']} done)."
         )
+
+    def _reserve_feed(self, label):
+        """05 A3: take the feed lock the moment Load is pressed, before the
+        round trip and the boxes, so a second Load, the phone's load or an
+        Edit Order can't start in between. Released by _release_feed (when
+        nothing was loaded) or taken over by _run_feed(token=...)."""
+        token = {"label": label, "done": 0, "total": 0, "waiting": True}
+        self._feed = token
+        self._feed_changed()
+        return token
+
+    def _release_feed(self, token):
+        if token is not None and self._feed is token:
+            self._feed = None
+            self._feed_changed()
+
+    def _backup_cycle(self):
+        """05 A4: keep the cycle as it is now as the saved list
+        '_before last change' (old row of the playing map left out), so a
+        Replace / Edit Order / Clear that goes wrong, or that the owner
+        regrets, is one Load away from undone."""
+        entries = sorted(self.server.mission_entries, key=lambda m: m.queue_index)
+        entries = entries[self._kept_rows(entries):]
+        if not entries:
+            return
+        self._presets[self.BACKUP_LIST] = [
+            {"file": m.filename, "count": 2 if m.double_time else 1} for m in entries
+        ]
+        saved = self._save_presets()
+        if self.preset_combo.findText(self.BACKUP_LIST) < 0:
+            self.preset_combo.addItem(self.BACKUP_LIST)
+        if saved is False:
+            self.server._log(
+                f"[MISSIONS] Could not save the old cycle as '{self.BACKUP_LIST}' "
+                "(the lists file could not be written); it is kept until WolfRAT closes.")
+        else:
+            self.server._log(
+                f"The cycle as it was ({len(entries)} maps) is kept as the saved "
+                f"list '{self.BACKUP_LIST}': Load it to put it back.")
 
     def _feed_busy(self, title):
         """True, after telling the admin, while a feed is still running."""
@@ -3386,7 +3658,7 @@ class MissionsTab(QWidget):
         return False
 
     def _run_feed(self, entries, label, *, replace, on_complete=None,
-                  report=None, on_stopped=None):
+                  report=None, on_stopped=None, token=None):
         """Put ``entries`` on the server in order (Load Preset, Edit Order);
         the old list comes off first when ``replace`` (see _empty_cycle: no
         MISSION CLEAR while a map plays). Holds the feed lock (``_feed``)
@@ -3398,8 +3670,31 @@ class MissionsTab(QWidget):
         when the feed ends early (the phone page's loads: nobody is at the
         PC to press OK)."""
         entries = list(entries)
-        self._feed = {"label": label, "done": 0, "total": len(entries)}
+        if self._feed is not None and self._feed is not token:
+            # 05 A3: the lock is tested where the load really starts (a box
+            # or the order editor was open while another load began).
+            busy = self._feed_busy_text()
+            self.server._log(f"{label}: not started. {busy}")
+            if report is None and on_stopped is None:
+                QMessageBox.information(
+                    self, "Map list busy",
+                    f"{busy}\n\nNothing was changed. Wait until it has "
+                    "finished, then try again.")
+            return False
+        if getattr(self, "_rescan_running", False):
+            # 05 (suspected list): a Rescan renumbers the server's map list
+            # under a load; Rescan already waits for a load, now the other way.
+            busy = "Rescan Maps is still running (a few seconds)."
+            self.server._log(f"{label}: not started. {busy}")
+            if report is None and on_stopped is None:
+                QMessageBox.information(self, "Map list busy",
+                                        f"{busy}\n\nNothing was changed. Try again in a moment.")
+            return False
+        state = {"label": label, "done": 0, "total": len(entries)}
+        self._feed = state
         self._feed_report = report
+        if replace:
+            self._backup_cycle()
         # No playing map marked in a list that has maps: the server has lost
         # its place (see _empty_cycle), and the feed ends by putting it right.
         on_server = self.server.mission_entries
@@ -3409,8 +3704,9 @@ class MissionsTab(QWidget):
         self._feed_changed()
 
         def finished():
-            self._feed = None
-            self._feed_report = None
+            if self._feed is state:
+                self._feed = None
+                self._feed_report = None
             self._leftover_settle()
             if pin_first:
                 self._pin_first_map_next()
@@ -3419,7 +3715,8 @@ class MissionsTab(QWidget):
             self._feed_changed()
 
         def stopped(message=None):
-            self._feed = None
+            if self._feed is state:
+                self._feed = None
             if message is not None:
                 # The emptying failed: nothing more comes. (A lost connection
                 # stops with no message and reports the maps right after.)
@@ -3427,6 +3724,17 @@ class MissionsTab(QWidget):
             self._leftover_settle()
             if on_stopped is not None:
                 on_stopped(message)
+            elif message is not None and replace:
+                # 05 A4: a Replace / Edit Order / Clear cut off while the old
+                # rows came off used to leave a part list with no box.
+                left = len(self.server.mission_entries)
+                QMessageBox.warning(
+                    self, "Map list",
+                    f"Putting the new list on the server stopped part way "
+                    f"({message}).\n\nThe server's Mission Cycle now holds "
+                    f"{left} map{'s' if left != 1 else ''}. Your old cycle is kept "
+                    f"as the saved list '{self.BACKUP_LIST}': pick it next to "
+                    "Preset and press Load (Replace) to put it back.")
             self._feed_changed()
 
         def start(_result=None):
@@ -3444,8 +3752,8 @@ class MissionsTab(QWidget):
                 left["rows"] -= 1
                 if left["rows"] <= 0:
                     self._leftover = None
-                if self._feed is not None:
-                    self._feed["total"] = len(feed)
+                self._store_leftover()
+                state["total"] = len(feed)
             try:
                 self._add_missions_in_sequence(
                     feed, on_complete=finished, on_stopped=stopped
@@ -3456,8 +3764,9 @@ class MissionsTab(QWidget):
 
         if not replace:
             start()
-            return
+            return True
         self._empty_cycle(label, start, stopped)
+        return True
 
     # ---- Edit Order / Shuffle (SgtMudd, 2026-11-21) ----
     # Retail has no reorder verb (novaworld-net-re.md 5.70.8), so a new order
@@ -3585,14 +3894,14 @@ class MissionsTab(QWidget):
                 if reply != QMessageBox.StandardButton.Yes:
                     return False
         self._presets[name] = [entry.as_preset() for entry in order]
-        self._save_presets()
+        saved = self._save_presets()
         if self.preset_combo.findText(name) < 0:
             self.preset_combo.addItem(name)
         self.preset_combo.setCurrentText(name)
         self._cycle_preset = name
         removed = len(before) - len(order)
         extra = f", {removed} map{'s' if removed != 1 else ''} deleted" if removed > 0 else ""
-        self.server._log(f"Saved the new list as '{name}' ({len(order)} maps{extra}).")
+        self._said_saved(saved, f"Saved the new list as '{name}' ({len(order)} maps{extra}).")
         return True
 
     def _open_order_editor(self):
@@ -3617,6 +3926,9 @@ class MissionsTab(QWidget):
         order = self._run_order_dialog(before)
         if order is None:
             return
+        # 05 A3: a phone load may have started while the editor was open.
+        if self._feed_busy("Edit Order"):
+            return
         save = bool(getattr(order, "save", False))
         if list(order) == before:
             if save:  # the server has it already; only the saved list changes
@@ -3625,6 +3937,22 @@ class MissionsTab(QWidget):
             return
         if not order:
             return  # the editor never empties the list; Clear does that
+        long = map_names.long_names(entry.filename for entry in order)
+        if long:
+            # 05 A1: a game.cfg row too long for the server is not added back.
+            reply = QMessageBox.question(
+                self, "Edit Order",
+                map_names.why_list(long) + "\n\nPut the rest on the server "
+                "in your order, without them?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+            kept = [entry for entry in order if not map_names.too_long(entry.filename)]
+            if not kept:
+                return
+            order = kept   # ``save`` was read above
         if not self._feed_time_ok(
             len(order), "Edit Order", removing=len(before)
         ):
@@ -3663,16 +3991,17 @@ class MissionsTab(QWidget):
     def _set_next_map(self):
         """Set Next Mission button - queue selected map without cycling."""
         row = self.rotation_table.currentRow()
-        if 0 <= row < len(self._rotation_maps):
+        if (0 <= row < len(self._rotation_maps)
+                and self.rotation_table.selectionModel().hasSelection()):
             self._set_next_mission(row)
 
     def _confirm_overwrite(self, name, old_count, new_count):
-        """Ask before a save changes how many maps a saved list holds."""
+        """Ask before a save changes which maps a saved list holds."""
         reply = QMessageBox.question(
             self, "Save Rotation",
-            f"'{name}' already holds {old_count} maps. The Mission Cycle "
-            f"has {new_count} now.\n\nReplace the saved list with these "
-            f"{new_count} maps?",
+            f"'{name}' already holds {old_count} maps, not the same ones as "
+            f"the Mission Cycle ({new_count} maps now).\n\nReplace the saved "
+            f"list with these {new_count} maps?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -3706,20 +4035,107 @@ class MissionsTab(QWidget):
                         count = int(r_item.text()) if r_item else 1
                         maps.append({"file": filename, "count": count})
                 old = self._presets.get(name)
+                # 05 A9: the same-maps test Edit Order's save uses (a list
+                # of the same length with other maps used to pass unasked).
                 if (
                     isinstance(old, list)
-                    and len(old) != len(maps)
+                    and not self._same_maps(
+                        self._preset_as_entries(old),
+                        self._preset_as_entries(maps))
                     and not self._confirm_overwrite(name, len(old), len(maps))
                 ):
                     self.server._log(f"Kept the saved '{name}' ({len(old)} maps).")
                     return
                 self._presets[name] = maps
-                self._save_presets()
+                saved = self._save_presets()
                 if self.preset_combo.findText(name) < 0:
                     self.preset_combo.addItem(name)
                 self.preset_combo.setCurrentText(name)
+                self._said_saved(saved, f"Saved the list '{name}' ({len(maps)} maps).")
         except Exception as e:
             self.server._log(f"Save preset error: {e}")
+
+    def _said_saved(self, saved, line):
+        """Log ``line`` only when the lists file was really written: a save
+        that fails says so instead (core-files: _save_presets returns False
+        and has logged why)."""
+        if saved is False:
+            text = ("WolfRAT could not write its saved map lists file "
+                    "(wolfrat_rotations.json), so this change is NOT saved "
+                    "and will be gone after a restart. The log says why.")
+            self.server._log(f"[MISSIONS] {text}")
+            QMessageBox.warning(self, "Saved map lists", text)
+            return False
+        self.server._log(line)
+        return True
+
+    def _picked_saved_list(self, title):
+        name = self.preset_combo.currentText()
+        if name == "(none)" or name not in self._presets:
+            QMessageBox.information(self, title, "Pick a saved list next to Preset first.")
+            return None
+        return name
+
+    def _rename_preset(self):
+        """Rename the saved list picked next to Preset (05 A16)."""
+        if self._feed_busy("Rename List"):
+            return
+        old = self._picked_saved_list("Rename List")
+        if old is None:
+            return
+        from PyQt6.QtWidgets import QInputDialog
+        new, ok = QInputDialog.getText(
+            self, "Rename List", f"New name for '{old}':", text=old)
+        new = (new or "").strip()
+        if not ok or not new or new == old:
+            return
+        if new == "(none)":
+            QMessageBox.information(self, "Rename List", "Pick another name.")
+            return
+        if new in self._presets:
+            QMessageBox.information(
+                self, "Rename List",
+                f"There is already a saved list called '{new}'. Delete it "
+                "first, or pick another name.")
+            return
+        # Keep the drop-down's order: the renamed list takes the old place.
+        self._presets = {(new if key == old else key): value
+                         for key, value in self._presets.items()}
+        if getattr(self, "_cycle_preset", None) == old:
+            self._cycle_preset = new
+        saved = self._save_presets()
+        index = self.preset_combo.findText(old)
+        if index >= 0:
+            self.preset_combo.setItemText(index, new)
+        self.preset_combo.setCurrentText(new)
+        self._said_saved(saved, f"Renamed the saved list '{old}' to '{new}'.")
+
+    def _delete_preset(self):
+        """Delete the saved list picked next to Preset (05 A16)."""
+        if self._feed_busy("Delete List"):
+            return
+        name = self._picked_saved_list("Delete List")
+        if name is None:
+            return
+        count = len(self._presets.get(name) or [])
+        reply = QMessageBox.question(
+            self, "Delete List",
+            f"Delete the saved list '{name}' ({count} maps)?\n\nThe server's "
+            "rotation is not touched.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self._presets.pop(name, None)
+        if getattr(self, "_cycle_preset", None) == name:
+            self._cycle_preset = None
+        saved = self._save_presets()
+        index = self.preset_combo.findText(name)
+        if index >= 0:
+            self.preset_combo.removeItem(index)
+        self.preset_combo.setCurrentText("(none)")
+        self._said_saved(saved, f"Deleted the saved list '{name}'.")
 
     # ---- Import from the old WolfRAT (Dale, 2026-11-21) ----
     # Most admins still keep their rotations in the original WolfRAT. Its
@@ -3846,22 +4262,52 @@ class MissionsTab(QWidget):
             )
             return
 
+        # 05 A3: the lock is taken now, before the round trip and the boxes
+        # (a double click on Load used to start two loads).
+        token = self._reserve_feed(f"loading '{name}'")
+
+        def go(result):
+            started = False
+            try:
+                started = self._check_preset_maps(name, result, token=token)
+            finally:
+                if not started:
+                    self._release_feed(token)
+
         # A map taken out of the JO folder is gone from the server's list
         # after a restart but stays in the preset, and the server refuses it.
         # Read the list now so those maps are found before anything is added.
-        submit_admin(
-            self,
-            lambda: self.server.refresh_available_maps(),
-            lambda result: self._check_preset_maps(name, result),
-            "Read the server's map list before loading a preset",
-            on_failure=lambda _message: self._check_preset_maps(name, None),
-            policy=CompletionPolicy.ACCEPTED,
-        )
+        try:
+            submit_admin(
+                self,
+                lambda: self.server.refresh_available_maps(),
+                go,
+                "Read the server's map list before loading a preset",
+                on_failure=lambda _message: go(None),
+                policy=CompletionPolicy.ACCEPTED,
+            )
+        except Exception:
+            self._release_feed(token)
+            raise
 
-    def _check_preset_maps(self, name, result):
+    def _check_preset_maps(self, name, result, token=None):
+        """True when the load started (it then holds the feed lock)."""
         if name not in self._presets:
-            return
+            return False
         preset = self._presets[name]
+        # 05 A1: names that would crash the server never go on it; they
+        # stay in the saved list (the owner renames the files).
+        long = map_names.long_names(self._preset_entry_file(e) for e in preset)
+        if long:
+            self.server._log(f"[MISSIONS] Load '{name}' leaves out: {map_names.why_list(long)}")
+            QMessageBox.warning(
+                self, "Load Preset",
+                map_names.why_list(long) + "\n\nThey stay in the saved list; "
+                "the other maps are loaded.")
+            preset = [e for e in preset
+                      if not map_names.too_long(self._preset_entry_file(e))]
+            if not preset:
+                return False
         available = getattr(result, "value", None)
         if not isinstance(available, tuple) or not available:
             available = self.server.available_mission_entries
@@ -3874,7 +4320,7 @@ class MissionsTab(QWidget):
                 "cannot check the preset.\n\nWait a few seconds and press "
                 "Load again.",
             )
-            return
+            return False
 
         on_server = {mission.filename.casefold() for mission in available}
         missing = []
@@ -3887,21 +4333,24 @@ class MissionsTab(QWidget):
             # The old "Add to current rotation? ... Click Clear at the bottom
             # right to remove it" box sent SgtMudd to Clear mid-load. Replace
             # or add is asked in _start_preset_load instead.
-            self._start_preset_load(name, preset)
-            return
+            return self._start_preset_load(name, preset, token=token)
 
         choice = self._ask_about_missing_maps(name, missing)
         if choice is None:
-            return
+            return False
         gone = {filename.casefold() for filename in missing}
         keep = [
             entry for entry in preset
             if self._preset_entry_file(entry).casefold() not in gone
         ]
         if choice == "remove":
-            self._presets[name] = keep
-            self._save_presets()
-            self.server._log(
+            self._presets[name] = [
+                entry for entry in self._presets[name]
+                if self._preset_entry_file(entry).casefold() not in gone
+            ]
+            saved = self._save_presets()
+            self._said_saved(
+                saved,
                 f"Removed from preset '{name}' (no longer on the server): "
                 + ", ".join(missing)
             )
@@ -3916,8 +4365,8 @@ class MissionsTab(QWidget):
                 f"None of the maps in '{name}' are on the server, so there "
                 f"is nothing to load.",
             )
-            return
-        self._start_preset_load(name, keep)
+            return False
+        return self._start_preset_load(name, keep, token=token)
 
     def _ask_about_missing_maps(self, name, missing):
         """'skip', 'remove' or None (Cancel) for maps the server no longer has."""
@@ -3995,20 +4444,21 @@ class MissionsTab(QWidget):
             return "add"
         return None
 
-    def _start_preset_load(self, name, preset):
+    def _start_preset_load(self, name, preset, token=None):
+        """True when the load started."""
         if not self._feed_time_ok(len(preset), "Load Preset"):
-            return
+            return False
         replace = False
         if self.server.mission_entries:
             choice = self._ask_replace_or_add(name, len(preset))
             if choice is None:
-                return
+                return False
             replace = choice == "replace"
         if replace and not self._feed_time_ok(
             len(preset), "Load Preset",
             removing=len(self.server.mission_entries),
         ):
-            return  # taking the old list off first needs time as well
+            return False  # taking the old list off first needs time as well
         how = "replacing the cycle, " if replace else ""
         self.server._log(
             f"Loading preset '{name}' - {how}adding {len(preset)} maps..."
@@ -4021,8 +4471,9 @@ class MissionsTab(QWidget):
                 self._cycle_preset = name  # Edit Order's OK and Save target
             self.server._log(f"Preset '{name}' loaded.{tail}")
 
-        self._run_feed(
+        return self._run_feed(
             preset, f"loading '{name}'", replace=replace, on_complete=loaded,
+            token=token,
         )
 
     # ---- Saved lists from the phone page (Dale, 2026-11-26) ----
@@ -4083,17 +4534,28 @@ class MissionsTab(QWidget):
                 409,
             )
         on_server = {mission.filename.casefold() for mission in available}
-        keep, missing = [], []
+        keep, missing, long = [], [], []
         try:
             for entry in preset:
                 filename = str(self._preset_entry_file(entry))
-                if filename.casefold() in on_server:
+                if map_names.too_long(filename):
+                    # 05 A1: would crash the server; stays in the saved list.
+                    if filename not in long:
+                        long.append(filename)
+                elif filename.casefold() in on_server:
                     keep.append(entry)
                 elif filename not in missing:
                     missing.append(filename)
         except Exception:
             return False, f"The saved list '{name}' cannot be read", 409
+        if long:
+            self.server._log(
+                f"[MISSIONS] Phone load of '{name}' leaves out: {map_names.why_list(long)}")
         if not keep:
+            if long and not missing:
+                return (False, f"Every map in '{name}' has a file name over "
+                        f"{map_names.MAX_FILE_NAME} characters (it would crash "
+                        "the server)", 409)
             return False, f"None of the maps in '{name}' are on the server", 409
         current = len(self.server.mission_entries)
         replace = bool(replace) and current > 0   # nothing to clear when empty
@@ -4110,6 +4572,7 @@ class MissionsTab(QWidget):
             "mode": "replace" if replace else "add",
             "total": len(keep),
             "missing": list(missing),
+            "too_long": list(long),
             "failed": [],
             "lost": False,
             "state": "running",
@@ -4143,10 +4606,15 @@ class MissionsTab(QWidget):
             last["state"] = "stopped"
             last["error"] = str(message or "")
 
-        self._run_feed(
+        if not self._run_feed(
             keep, f"loading '{name}'", replace=replace, on_complete=loaded,
             report=report, on_stopped=stopped,
-        )
+        ):
+            last["state"] = "stopped"
+            busy = self._feed_busy_text() or (
+                "Rescan Maps is still running." if getattr(self, "_rescan_running", False)
+                else "The map list is busy.")
+            return False, f"{busy} Wait until it has finished, then try again.", 409
         text = (
             f"Clearing the rotation and adding '{name}'" if replace
             else f"Adding '{name}' to the end of the rotation"
@@ -4154,6 +4622,9 @@ class MissionsTab(QWidget):
         text += f": {len(keep)} map{'s' if len(keep) != 1 else ''}"
         if missing:
             text += f" ({len(missing)} left out, not on the server)"
+        if long:
+            text += (f" ({len(long)} left out: file name over "
+                     f"{map_names.MAX_FILE_NAME} characters)")
         return True, text, None
 
     def _add_missions_in_sequence(
@@ -5151,13 +5622,10 @@ class SettingsTab(QWidget):
         self._save_vote_settings()
 
     def _vote_disable_failed(self):
-        if self.vote_enabled_cb.isChecked():
-            return
-        self._loading = True
-        try:
-            self.vote_enabled_cb.setChecked(self.mods_tab._vote_enabled)
-        finally:
-            self._loading = False
+        # 08 3.7: the owner's untick wins even when the 'vote cancelled' line
+        # can't be sent (not connected); the box used to tick itself back on.
+        self.server._log("Map votes switched off; the 'vote cancelled' line could not be sent.")
+        self._vote_disable_succeeded()
 
     def _on_vote_threshold_changed(self, val):
         if self._loading:
@@ -5205,13 +5673,9 @@ class SettingsTab(QWidget):
         self._save_skip_settings()
 
     def _skip_disable_failed(self):
-        if self.skip_enabled_cb.isChecked():
-            return
-        self._loading = True
-        try:
-            self.skip_enabled_cb.setChecked(self.mods_tab._skip_enabled)
-        finally:
-            self._loading = False
+        # 08 3.7: as for map votes, the untick wins.
+        self.server._log("Skip votes switched off; the 'vote cancelled' line could not be sent.")
+        self._skip_disable_succeeded()
 
     def _on_skip_threshold_changed(self, val):
         if self._loading:
@@ -5235,13 +5699,11 @@ class ChatBotTab(QWidget):
             parent=self, error_sink=self.server._log
         )
         self.bad_words = {}  # {word: action} e.g. {"nigger": "Kick", "cunt": "Warn"}
-        self.auto_swap_enabled = True
-        self.swap_trigger = "!switch"
         self._seen_chat_ids = set()  # msg ids we've already processed
         self._swap_cooldowns = {}  # player_name -> timestamp of last swap
         self._swap_pending = set()
-        self._chat_initialized = False  # skip first chat batch (old messages from before we connected)
         self._player_chat_times = {} # player_name -> list of timestamps
+        self._last_chat_read = 0.0   # 08 3.13: when the previous chat batch arrived
         self._spam_kick_cooldowns = {}  # player_name -> timestamp of last kick
         self._spam_kick_pending = set()
         self._chat_config = self._load_chat_config()
@@ -5256,6 +5718,59 @@ class ChatBotTab(QWidget):
         self.server.swap_guard = self.coop_guard
         self._coop_refused = {}  # player_name -> timestamp of the last co-op refusal
         self._build_ui()
+
+    # 08 3.9: read live from the box and field (they were fixed copies made
+    # at start, so !mycmd kept advertising !switch after it was changed).
+    @property
+    def auto_swap_enabled(self):
+        box = getattr(self, 'auto_swap_cb', None)
+        if box is not None:
+            return box.isChecked()
+        return bool(self._chat_config.get('auto_swap_enabled', True))
+
+    @property
+    def swap_trigger(self):
+        field = getattr(self, 'trigger_input', None)
+        text = field.text() if field is not None else self._chat_config.get('swap_trigger', '!switch')
+        return str(text or '').strip().lower() or '!switch'
+
+    def live_switch_word(self):
+        """The team-switch word players type now, or None when it is off."""
+        return self.swap_trigger if self.auto_swap_enabled else None
+
+    # Words a player must never be able to use as the switch word: a mod or
+    # player command (08 3.8: with '!swap' set, a mod typing '!swap Griefer'
+    # was swapped and killed himself).
+    @staticmethod
+    def _trigger_clash(word):
+        word = str(word or '').strip().lower()
+        if not word or word == '!switch':
+            return False
+        return word in ModsTab._mod_commands() or word in ModsTab.PLAYER_COMMANDS
+
+    def _trigger_edited(self):
+        word = self.trigger_input.text().strip().lower()
+        if self._trigger_clash(word):
+            QMessageBox.warning(
+                self, "Team switch word",
+                f"'{word}' is already a chat command, so it can't be the team "
+                "switch word (a mod typing it would be swapped too). Put back "
+                "to !switch.")
+            self.trigger_input.setText('!switch')
+        self._save_chat_config()
+
+    def _bad_words_in(self, said):
+        """[(word, action)] of the listed words in ``said`` (the words after
+        the speaker's name), each matched as a whole word (08 3.2: 'ass' hit
+        'pass', 'assault' and a player called Bass)."""
+        import re
+        low = str(said or '').lower()
+        hits = []
+        for word, action in self.bad_words.items():
+            word = str(word).strip().lower()
+            if word and re.search(rf"(?<![\w]){re.escape(word)}(?![\w])", low):
+                hits.append((word, action))
+        return hits
 
     def reset_chat(self):
         """Reset the per-player counters on reconnect.  Which chat lines are new
@@ -5355,6 +5870,8 @@ class ChatBotTab(QWidget):
         chat_layout = QVBoxLayout()
         self.chat_display = QTextEdit()
         self.chat_display.setReadOnly(True)
+        # 08 3.14: keep the last few thousand lines (it grew for ever).
+        self.chat_display.document().setMaximumBlockCount(3000)
         chat_layout.addWidget(self.chat_display)
 
         # Send chat
@@ -5416,8 +5933,13 @@ class ChatBotTab(QWidget):
 
         swap_layout.addWidget(QLabel("Trigger word:"), 1, 0)
         self.trigger_input = QLineEdit(self._chat_config.get('swap_trigger', '!switch'))
-        self.trigger_input.setPlaceholderText("e.g. !switch, !swap, !team")
-        self.trigger_input.textChanged.connect(self._save_chat_config)
+        self.trigger_input.setPlaceholderText("e.g. !switch or !team")
+        self.trigger_input.setToolTip(
+            "The whole message a player types to change team (e.g. !switch). "
+            "It must be the entire message; a chat command can't be used.")
+        if self._trigger_clash(self.trigger_input.text()):
+            self.trigger_input.setText('!switch')
+        self.trigger_input.editingFinished.connect(self._trigger_edited)
         swap_layout.addWidget(self.trigger_input, 1, 1)
 
         self.coop_block_cb = QCheckBox("Block team swaps on co-op maps (stops players joining the bots)")
@@ -5459,6 +5981,10 @@ class ChatBotTab(QWidget):
 
         spam_layout.addWidget(QLabel("secs)"))
         spam_layout.addStretch()
+        self.spam_cb.setToolTip(
+            "Exact only when WolfRAT runs on the server's own PC (it reads chat "
+            "10 times a second there). From another PC chat is read about every "
+            "5 seconds, and lines that arrive together are spread over that time.")
 
         filter_layout.addLayout(spam_layout)
 
@@ -5488,7 +6014,10 @@ class ChatBotTab(QWidget):
 
         filter_layout.addLayout(add_layout)
 
-        hint = QLabel("Each word can have its own action: Warn, Kick, or Ban")
+        hint = QLabel("Each word can have its own action: Warn, Kick, or Ban (Ban puts the "
+                      "player on WolfRAT's Bans list, name and address). Whole words only; "
+                      "a player's name is never checked.")
+        hint.setWordWrap(True)
         hint.setStyleSheet("font-size: 9pt; color: #6a6a20;")
         filter_layout.addWidget(hint)
 
@@ -5508,8 +6037,9 @@ class ChatBotTab(QWidget):
             )
 
     def _admin_chat_sent(self, message):
+        import html as _esc
         self.chat_display.append(
-            f"<span style='color: #e8c840'>[ADMIN] {message}</span>"
+            f"<span style='color: #e8c840'>[ADMIN] {_esc.escape(message)}</span>"
         )
         if self.chat_input.text().strip() == message:
             self.chat_input.clear()
@@ -5517,6 +6047,17 @@ class ChatBotTab(QWidget):
     def _add_bad_word(self):
         word = self.bad_word_input.text().strip().lower()
         action = self.bad_word_action.currentText()
+        if word:
+            try:
+                word.encode('latin-1')
+            except UnicodeEncodeError:
+                # 08 3.2: game chat can't carry these letters, so it would
+                # never match.
+                QMessageBox.warning(
+                    self, "Bad Words Filter",
+                    f"'{word}' has letters Joint Ops chat can't carry, so no "
+                    "player's line could ever match it. Not added.")
+                return
         if word and word not in self.bad_words:
             self.bad_words[word] = action
             self.bad_words_list.addItem(f"{word} → {action}")
@@ -5538,6 +6079,18 @@ class ChatBotTab(QWidget):
     def update_chat(self, messages: list):
         """The NEW chat lines, each once, with a checked speaker (the server
         manager does both: review 2026-12-15 patterns 7 and 11)."""
+        import html as _esc
+        now_read = time.time()
+        previous_read, self._last_chat_read = self._last_chat_read, now_read
+        # 08 3.13: lines that arrive in one read are spread over the time
+        # since the last read, not all stamped 'now' (a remote WolfRAT reads
+        # chat every ~5 s, so 6 lines typed over 5 s read as '6 in 0 s').
+        gap = min(10.0, now_read - previous_read) if previous_read else 0.0
+        per_player, seen_count = {}, {}
+        for msg in messages or ():
+            if isinstance(msg, dict) and msg.get('speaker'):
+                key = str(msg['speaker']).lower()
+                per_player[key] = per_player.get(key, 0) + 1
         for msg in messages or ():
             if not isinstance(msg, dict):
                 continue
@@ -5546,8 +6099,11 @@ class ChatBotTab(QWidget):
             # below crashed on it, abandoning the rest of the batch).
             if not text.strip():
                 continue
-            time_str = msg.get('time', '')
-            formatted = f"[{time_str}] {text}"
+            # 08 3.14: a player's text is shown as text (a '<' used to hide
+            # the rest of the line, and '<font size=40>' or a fake [FILTER]
+            # line were drawn as formatting); the time WolfRAT read it.
+            time_str = msg.get('time', '') or time.strftime('%H:%M:%S')
+            formatted = _esc.escape(f"[{time_str}] {text}")
             self.chat_display.append(f"<span style='color: #a89830'>{formatted}</span>")
 
             # Manual mode: the chat log is all this WolfRAT does with chat.
@@ -5566,10 +6122,11 @@ class ChatBotTab(QWidget):
             if not speaker:
                 continue
 
-            # Check for auto-swap trigger
+            # Check for auto-swap trigger: the WHOLE message (08 3.8: 'never
+            # type !switch, it kills you' used to swap the speaker).
             if self.auto_swap_cb.isChecked():
-                trigger = self.trigger_input.text().strip().lower()
-                if trigger and trigger in said.lower():
+                trigger = self.swap_trigger
+                if trigger and said.strip().lower() == trigger:
                     player_name = speaker
                     # Find player in current player list
                     found = False
@@ -5585,10 +6142,10 @@ class ChatBotTab(QWidget):
                             elif now - last_swap < 120:
                                 remaining = int(120 - (now - last_swap))
                                 self.chat_display.append(
-                                    f"<span style='color: #a89830'>[SWAP] {name} on cooldown ({remaining}s remaining)</span>")
+                                    f"<span style='color: #a89830'>[SWAP] {_esc.escape(name)} on cooldown ({remaining}s remaining)</span>")
                             elif name.lower() in self._swap_pending:
                                 self.chat_display.append(
-                                    f"<span style='color: #a89830'>[SWAP] {name} switch is already pending</span>"
+                                    f"<span style='color: #a89830'>[SWAP] {_esc.escape(name)} switch is already pending</span>"
                                 )
                             else:
                                 self._swap_pending.add(name.lower())
@@ -5610,11 +6167,16 @@ class ChatBotTab(QWidget):
                             break
                     if not found:
                         self.chat_display.append(
-                            f"<span style='color: #a89830'>[SWAP] Trigger detected but player '{player_name}' not found in player list</span>")
+                            f"<span style='color: #a89830'>[SWAP] Trigger detected but player '{_esc.escape(player_name)}' not found in player list</span>")
 
-            # Check for bad words (per-word action)
-            for word, action in self.bad_words.items():
-                if word in said.lower():
+            # Bad words: whole words, in the words after the name only, and
+            # the STRONGEST action once per line (08 3.2: three listed words
+            # used to fire warn, kick and ban, with two announcements).
+            hits = self._bad_words_in(said)
+            if hits:
+                strength = {'Warn': 0, 'Kick': 1, 'Ban': 2}
+                word, action = max(hits, key=lambda hit: strength.get(hit[1], 0))
+                if word:
                     player_name = speaker
                     # Find player in player list
                     player_target = None
@@ -5626,7 +6188,8 @@ class ChatBotTab(QWidget):
                             break
 
                     self.chat_display.append(
-                        f"<span style='color: #ff6040'>[FILTER] Bad word '{word}' from {display_name} - Action: {action}</span>")
+                        f"<span style='color: #ff6040'>[FILTER] Bad word '{_esc.escape(word)}' from "
+                        f"{_esc.escape(display_name)} - Action: {action}</span>")
 
                     if player_target is not None:
                         if action == 'Warn':
@@ -5638,7 +6201,7 @@ class ChatBotTab(QWidget):
                                 lambda _result, player_name=display_name: self.chat_display.append(
                                     f"<span style='color: #e8c840'>"
                                     f"[FILTER] Warning delivered to "
-                                    f"{player_name}</span>"
+                                    f"{_esc.escape(player_name)}</span>"
                                 ),
                                 f"Warn {display_name} for bad language",
                                 automatic=True,
@@ -5656,13 +6219,31 @@ class ChatBotTab(QWidget):
                                 automatic=True,
                             )
                         elif action == 'Ban':
+                            # 08 3.1: WolfRAT's own ban list (name + address)
+                            # then a kick, as the Players tab and !ban do.  JO's
+                            # PLAYER BAN bans nobody (vault Systems/Bans.md
+                            # line 12: no CD keys any more).
+                            bans_tab = getattr(self.server, '_bans_tab', None)
+                            banned = False
+                            if bans_tab is not None:
+                                try:
+                                    banned = bool(bans_tab.ban_now(
+                                        display_name, reason=f"Bad language ({word})",
+                                        added_by="Chat Bot filter", kind="both"))
+                                except Exception as error:
+                                    self.server._log(f"[FILTER] Could not ban {display_name}: {error}")
+                            if not banned:
+                                self.chat_display.append(
+                                    f"<span style='color: #ff6040'>[FILTER] No ban list to add "
+                                    f"{_esc.escape(display_name)} to: kicked only</span>")
+                            outcome = "banned" if banned else "kicked"
                             submit_admin(
                                 self,
-                                lambda player_target=player_target: self.server.ban_player(
+                                lambda player_target=player_target: self.server.punt_player(
                                     player_target, "Bad language"
                                 ),
-                                lambda _result, player_name=display_name: self._send_automod_announcement(
-                                    f"{player_name} was banned for bad language"
+                                lambda _result, player_name=display_name, outcome=outcome: self._send_automod_announcement(
+                                    f"{player_name} was {outcome} for bad language"
                                 ),
                                 f"Ban {display_name} for bad language",
                                 automatic=True,
@@ -5682,6 +6263,11 @@ class ChatBotTab(QWidget):
                         continue
                     history = self._player_chat_times.get(player_name.lower(), [])
                     window = self.spam_time_spin.value()
+                    key = player_name.lower()
+                    count = per_player.get(key, 1)
+                    seen_count[key] = seen_count.get(key, 0) + 1
+                    if count > 1 and gap > 0:
+                        now = now_read - gap + gap * seen_count[key] / count
                     # keep only messages within the time window
                     history = [t for t in history if now - t <= window]
                     history.append(now)
@@ -5726,24 +6312,27 @@ class ChatBotTab(QWidget):
         self._save_chat_config()
 
     def _refuse_coop_switch(self, name, now):
+        import html as _esc
         self.chat_display.append(
-            f"<span style='color: #ff6040'>[SWAP] {name} asked to switch - "
+            f"<span style='color: #ff6040'>[SWAP] {_esc.escape(name)} asked to switch - "
             f"refused, co-op map</span>"
         )
         key = name.lower()
         if now - self._coop_refused.get(key, 0) < 60:
             return  # told them already; don't let them spam the server chat
         self._coop_refused[key] = now
+        # 08 3.18: a long name used to cut the line ('...on co-op map').
         self._send_automod_announcement(
-            f"{name}: {coop_guard.REFUSAL}"[:CHAT_MAX_LEN]
+            one_chat_line(f"{name}: {coop_guard.REFUSAL}", coop_guard.REFUSAL)
         )
 
     def _swap_succeeded(self, name, timestamp):
         key = name.lower()
         self._swap_pending.discard(key)
         self._swap_cooldowns[key] = timestamp
+        import html as _esc
         self.chat_display.append(
-            f"<span style='color: #e8c840'>[SWAP] {name} requested team switch - swapped and respawned</span>"
+            f"<span style='color: #e8c840'>[SWAP] {_esc.escape(name)} requested team switch - swapped and respawned</span>"
         )
 
     def _send_automod_announcement(self, message):
@@ -5756,8 +6345,9 @@ class ChatBotTab(QWidget):
         self._spam_kick_pending.discard(player_key)
         self._spam_kick_cooldowns[player_key] = timestamp
         self._player_chat_times[player_key] = []
+        import html as _esc
         self.chat_display.append(
-            f"<span style='color: #ff6040'>[ANTI-SPAM] {display_name} kicked for spam</span>"
+            f"<span style='color: #ff6040'>[ANTI-SPAM] {_esc.escape(display_name)} kicked for spam</span>"
         )
         self._send_automod_announcement(
             f"{display_name} was kicked for spamming the chat"
@@ -7810,7 +8400,20 @@ class MissionsStore:
 
     def update_available(self, data_str):
         """Update available maps from 'mission available' response (raw text)."""
-        self._data['available'] = []
+        self._data['available'] = self.parse_available(data_str)
+        self._save()
+        # Refresh the MissionsTab table if linked
+        if self._missions_tab:
+            try:
+                self._missions_tab.load_available_from_store()
+            except Exception:
+                pass
+
+    @classmethod
+    def parse_available(cls, data_str):
+        """[{'name', 'file'}] from MISSION AVAILABLE text: the ONE parser
+        (the Missions tab used to have a second, weaker one, 05 A16)."""
+        out = []
         import re
         for line in (data_str or "").splitlines():
             line = line.strip()
@@ -7837,18 +8440,9 @@ class MissionsStore:
 
             if filename:
                 # Use description as the display name if available
-                name = desc if desc else self._strip_ext(filename)
-                self._data['available'].append({
-                    'name': name,
-                    'file': filename
-                })
-        self._save()
-        # Refresh the MissionsTab table if linked
-        if self._missions_tab:
-            try:
-                self._missions_tab.load_available_from_store()
-            except Exception:
-                pass
+                name = desc if desc else cls._strip_ext(filename)
+                out.append({'name': name, 'file': filename})
+        return out
 
     @property
     def prefer_tac(self):
@@ -7969,7 +8563,14 @@ class ModsTab(QWidget):
         self._skip_enabled = True  # controlled from Settings tab
         self._skip_threshold = 51  # controlled from Settings tab
         self._skip_active = False
-        self._skip_cooldown_until = 0  # epoch; skip cooldown timer (15 min)
+        # The 15-minute pause after a failed !vote / a passed or failed !skip,
+        # per server, kept on disk (vote_pause.py; Dale 2026-12-15).
+        self._vote_pause = vote_pause.VotePause(self.runtime.path("wolfrat_vote_pause.json"))
+        self._last_map_key = None   # the map being played (cancels votes at a change)
+        self._list_last = {}        # lowercase name -> time of their last !list
+        self.switch_word = lambda: '!switch'   # the Chat Bot's live word (None = off), wired by MainWindow
+        self._list_said_at = 0.0    # last public !list answer (any player)
+        self._ping_last = {}        # lowercase name -> time of their last !ping
         self._skip_voters = set()
         self._skip_total = 0
         self._skip_transition_pending = False
@@ -7983,6 +8584,73 @@ class ModsTab(QWidget):
     def mods(self):
         """{lowercase_name: display_name} of everyone holding any rank."""
         return self.roster.names()
+
+    # ---- players' !vote / !skip: pause, one at a time (review-1215) ----
+
+    @staticmethod
+    def _pause_server():
+        """The connected server's key (host:port), as Manual mode keeps it."""
+        try:
+            return manual_mode.state.key or ""
+        except Exception:
+            return ""
+
+    @property
+    def _skip_cooldown_until(self):
+        return self._vote_pause.until(self._pause_server(), "skip")
+
+    @_skip_cooldown_until.setter
+    def _skip_cooldown_until(self, until):
+        self._vote_pause.set_until(self._pause_server(), "skip", until)
+
+    def player_vote_running(self):
+        """True while a players' !vote or !skip runs (Map Voting waits)."""
+        return bool(self._vote_active or self._skip_active)
+
+    def _on_server(self, names):
+        """The lower-case ``names`` of players still on the server: a voter
+        who left (or rejoined under another name) no longer counts (08 3.12)."""
+        here = {str(p.get('name', '')).strip().lower()
+                for p in (getattr(self.server, 'players', None) or ())}
+        return {n for n in names if n in here}
+
+    @staticmethod
+    def _fit_line(head, name, tail):
+        """head + name + tail in one chat line: the map name is trimmed, the
+        fixed words kept (08 3.16: '- !yes. 60 seconds.' used to spill)."""
+        room = CHAT_MAX_LEN - len(head) - len(tail)
+        name = str(name or "")
+        if len(name) > room:
+            name = name[:max(1, room - 3)].rstrip() + "..."
+        return f"{head}{name}{tail}"
+
+    def on_missions_updated(self, _missions=None):
+        """Each mission list read: when the map being played changes, a
+        players' vote still running is dropped with one line (08 3.10: it used
+        to carry on and switch the fresh map away)."""
+        entries = getattr(self.server, 'mission_entries', None) or ()
+        current = next((m.filename.casefold() for m in entries
+                        if getattr(m, 'is_current', False)), None)
+        if current is None:
+            return
+        previous, self._last_map_key = self._last_map_key, current
+        if previous is None or previous == current:
+            return
+        stopped = []
+        if self._vote_active and not self._vote_transition_pending:
+            self._vote_timer.stop()
+            self._vote_active = False
+            stopped.append("map vote")
+        if self._skip_active and not self._skip_transition_pending:
+            self._skip_timer.stop()
+            self._skip_active = False
+            stopped.append("skip vote")
+        if stopped:
+            self._send_mod_chat("Vote cancelled: the map changed.", "Cancel player vote at map change")
+            self.mod_log.addItem(
+                f"[{time.strftime('%H:%M:%S')}] The map changed: "
+                f"{' and '.join(stopped)} cancelled")
+            wire_log(f"[VOTE] {', '.join(stopped)} cancelled: map changed")
 
     def reset_chat(self):
         """Nothing to reset: the server manager hands each chat line over once
@@ -8156,11 +8824,14 @@ class ModsTab(QWidget):
     def _skip_transition_succeeded(self):
         self._skip_transition_pending = False
         self._skip_active = False
-        self._skip_cooldown_until = time.time() + 900
+        self._vote_pause.start(self._pause_server(), "skip")
 
     def _skip_transition_failed(self):
         self._skip_transition_pending = False
         self._skip_active = False
+        # 08 3.11: players were told nothing when the skip could not happen.
+        self._send_mod_chat("Skip vote passed, but the server would not skip.",
+                            "Announce failed skip")
 
     def _start_vote_transition(self, announcement, log_message):
         if self._vote_transition_pending:
@@ -8176,11 +8847,10 @@ class ModsTab(QWidget):
             if self._vote_source == "rotation"
             else self._vote_map_file
         )
+        # Only maps already in the rotation can be voted (Dale 2026-12-15), so
+        # a passed vote never adds a map to the rotation for good (08 3.3).
         self._submit_mod_action(
-            lambda: self.server.switch_mission(
-                target,
-                add_if_missing=self._vote_source == "available",
-            ),
+            lambda: self.server.switch_mission(target, add_if_missing=False),
             context=f"Switch to voted mission {self._vote_map_name}",
             announcement=announcement,
             log_message=log_message,
@@ -8195,6 +8865,9 @@ class ModsTab(QWidget):
     def _vote_transition_failed(self):
         self._vote_transition_pending = False
         self._vote_active = False
+        # 08 3.11: a passed vote that could not switch used to say nothing.
+        self._send_mod_chat("Vote passed, but the map could not be loaded.",
+                            "Announce failed map vote switch")
 
     def _start_forced_map_vote(self, map_tab, now, sender):
         map_tab._start_vote()
@@ -8682,6 +9355,7 @@ class ModsTab(QWidget):
 
         if typed_on_phone:
             sender = WEB_ADMIN
+            shown_sender = WEB_ADMIN
             message = text.strip()
         else:
             # Ignore server error messages (e.g. "Unknown command: !killme")
@@ -8697,6 +9371,7 @@ class ModsTab(QWidget):
                     wire_log(f"[MODS] Not a player on the server, not a command: {text[:120]}")
                 return  # a console line, or a name nobody here has: never a command
             sender = str(speaker).strip().lower()
+            shown_sender = str(speaker).strip()   # as the player wrote it (08 3.18)
             message = (said if said is not None else text).strip()
             if sender == WEB_ADMIN:
                 # That name is reserved for the phone page.
@@ -8754,9 +9429,17 @@ class ModsTab(QWidget):
             tell_phone(f"Player not found: {args[0]}" if args
                        else f"Add a player name: {cmd} <player>")
 
-        # !switch is handled by ChatBot for ALL players
-        if cmd == '!switch':
+        # The team-switch word is handled by the Chat Bot tab for ALL players.
+        # 08 3.9: the word the owner set NOW (it was always '!switch' here, so
+        # a changed word was swapped AND answered 'Unknown command').
+        try:
+            switch_word = self.switch_word()
+        except Exception:
+            switch_word = '!switch'
+        if switch_word and cmd == switch_word:
             return
+        if cmd == '!switch' and switch_word is None:
+            return   # team switching is off: nothing to say
 
         # !stats / !rank - lifetime stats, XP and rank (career.py).  !kd gives the
         # !stats answer too; with nothing to read (WolfRAT not on the server's PC)
@@ -8864,6 +9547,11 @@ class ModsTab(QWidget):
         # !ping - any player can check their ping
         if cmd == '!ping':
             wire_log(f"[MODS] !ping triggered: sender={sender}")
+            now_s = time.time()
+            if refusals is None and now_s - self._ping_last.get(sender, 0) < PLAYER_REPLY_COOLDOWN:
+                wire_log(f"[MODS] !ping: {sender} on cooldown")   # 08 3.4
+                return
+            self._ping_last[sender] = now_s
             player = find_player(sender)
             if player and player.get('ping') and player['ping'] != '-':
                 ping_str = f"{player['name']}: {player['ping']}ms"
@@ -8871,7 +9559,8 @@ class ModsTab(QWidget):
                 wire_log(f"[MODS] !ping: sent '{ping_str}'")
             else:
                 self._send_mod_chat(
-                    f"{sender}: ping unavailable", "Send ping response"
+                    one_chat_line(f"{shown_sender}: ping unavailable", "Ping unavailable."),
+                    "Send ping response"
                 )
                 wire_log(f"[MODS] !ping: ping unavailable for '{sender}'")
             return
@@ -8957,39 +9646,86 @@ class ModsTab(QWidget):
 
         # !list - available to ALL players, shows current map rotation
         if cmd == '!list':
+            # 08 3.4: one !list used to post the whole rotation in public (16
+            # lines on our server), with no cooldown.  Now: to the player only
+            # through the chat helper where it is loaded (a few lines), else
+            # ONE short public line; once a minute per player, and one public
+            # answer per 20 seconds on the server.
+            now_s = time.time()
+            if refusals is None and now_s - self._list_last.get(sender, 0) < LIST_COOLDOWN:
+                wire_log(f"[MODS] !list: {sender} on cooldown")
+                return
             rotation = self.missions_store._data.get('rotation', [])
             if not rotation:
-                self._send_mod_chat(
-                    "No maps in rotation", "Send empty rotation response"
-                )
+                self._list_last[sender] = now_s
+                refuse("No maps in rotation", "Send empty rotation response")
                 return
-            # Build numbered list, send in chunks that fit the chat limit
             names = [r['name'] for r in rotation]
-            full = "Rotation: " + ", ".join(f"{i}.{n}" for i, n in enumerate(names, 1))
-            chunk = ""
-            for part in full.split(", "):
-                test = f"{chunk}, {part}" if chunk else part
-                if len(test) > CHAT_MAX_LEN:
-                    if chunk:
-                        self._send_mod_chat(
-                            chunk, "Send rotation list"
-                        )
-                    chunk = part
-                else:
-                    chunk = test
-            if chunk:
-                self._send_mod_chat(chunk, "Send rotation list")
+            to_player = self.private_line
+            if refusals is None and to_player is not None and sender != WEB_ADMIN:
+                sent = 0
+                for line in mycmd.list_lines(names):
+                    if not to_player(shown_sender, line):
+                        break
+                    sent += 1
+                if sent:
+                    self._list_last[sender] = now_s
+                    wire_log(f"[MODS] !list: {sent} private line(s) to {sender}")
+                    return
+            if refusals is None and now_s - self._list_said_at < LIST_PUBLIC_GAP:
+                wire_log("[MODS] !list: a public answer went out moments ago")
+                return
+            self._list_last[sender] = now_s
+            self._list_said_at = now_s
+            entries = sorted(getattr(self.server, 'mission_entries', None) or (),
+                             key=lambda m: m.queue_index)
+            upcoming = next((m for m in entries if m.is_next), None)
+            if upcoming is None:
+                for index, m in enumerate(entries):
+                    if m.is_current and entries:
+                        upcoming = entries[(index + 1) % len(entries)]
+                        break
+            count = f"{len(names)} map{'s' if len(names) != 1 else ''} in the rotation"
+            if upcoming is not None:
+                titles = {str(e.get('file', '')).casefold(): e.get('name')
+                          for e in self.missions_store._data.get('available', [])}
+                next_name = (titles.get(upcoming.filename.casefold())
+                             or MissionsStore._strip_ext(upcoming.filename))
+                line = self._fit_line(f"{count}. Next: ", next_name, "")
+            else:
+                line = f"{count}."
+            self._send_mod_chat(line, "Send rotation list")
             return
 
         # !vote <map> - any player can start a map vote
+        def another_vote_running():
+            """True (after telling the player) while any vote runs: one vote
+            at a time, players' or end-of-match (08 3.10, 13 #16)."""
+            if self._vote_active or self._skip_active:
+                refuse("A vote is running - type !yes", "Send vote status")
+                return True
+            map_tab = getattr(self.server, '_map_voting_tab', None)
+            if map_tab is not None and getattr(map_tab, '_vote_active', False):
+                count = max(2, len(getattr(map_tab, '_map_choices', ()) or ()))
+                refuse(f"A map vote is running - type !1 to !{count}",
+                       "Send vote status")
+                return True
+            return False
+
+        def paused(kind, what):
+            """True (after telling the player) during the 15-minute pause."""
+            left = self._vote_pause.left(self._pause_server(), kind)
+            if left <= 0:
+                return False
+            refuse(f"{what} paused - {vote_pause.wait_text(left)} left",
+                   f"Send {kind} pause")
+            return True
+
         if cmd == '!vote':
             if not self._vote_enabled:
                 tell_phone("Map voting is switched off in WolfRAT.")
                 return
-            if self._vote_active:
-                refuse(
-                    "Vote already in progress", "Send vote status"
-                )
+            if another_vote_running() or paused("vote", "Map votes"):
                 return
             map_name = ' '.join(args) if args else ''
             if not map_name:
@@ -9007,40 +9743,56 @@ class ModsTab(QWidget):
                     "Send vote player requirement",
                 )
                 return
-            # Find the map
-            name, filename, source = find_map(map_name)
-            if not name or not filename:
-                map_not_found(map_name)
+            # Only maps in the rotation (Dale 2026-12-15; 08 3.3: it reached
+            # every map the server can load and added the winner for good).
+            entries = self.missions_store.entries(
+                extra_rotation=self.server.missions or ())
+            found = map_match.find(
+                map_name, [e for e in entries if e.source == 'rotation'],
+                prefer_tac=self.missions_store.prefer_tac)
+            map_choices[:] = found.choices
+            if found.entry is None:
+                if not found.choices and find_map(map_name)[1]:
+                    refuse("Only maps in the rotation can be voted. Type !list",
+                           "Refuse map vote outside the rotation")
+                else:
+                    map_not_found(map_name)
                 return
-            mission_entry = None
-            if source == "rotation":
-                try:
-                    mission_entry = MissionsTab._resolve_unique_mission_entry(
-                        self.server.mission_entries, filename
-                    )
-                except ValueError:
-                    refuse(
-                        f"Map is queued more than once: {name}",
-                        "Reject ambiguous map vote",
-                    )
-                    return
-                if mission_entry is None:
-                    refuse(
-                        f"Map queue changed: {name}",
-                        "Reject stale map vote",
-                    )
-                    return
+            name, filename = found.entry.name, found.entry.file
+            if map_names.too_long(filename):
+                refuse(map_names.CHAT_REFUSAL, "Refuse map vote: name too long")
+                return
+            if map_names.looks_coop_or_training(filename, name):
+                refuse("No votes for co-op or training maps.",
+                       "Refuse map vote: co-op or training map")
+                return
+            try:
+                mission_entry = MissionsTab._resolve_unique_mission_entry(
+                    self.server.mission_entries, filename
+                )
+            except ValueError:
+                refuse(
+                    self._fit_line("Map is queued more than once: ", name, ""),
+                    "Reject ambiguous map vote",
+                )
+                return
+            if mission_entry is None:
+                refuse(
+                    self._fit_line("Map queue changed: ", name, ""),
+                    "Reject stale map vote",
+                )
+                return
             # Start the vote
             self._vote_active = True
             self._vote_map_name = name
             self._vote_map_file = filename
             self._vote_map_entry = mission_entry
-            self._vote_source = source
+            self._vote_source = "rotation"
             self._vote_voters = set()
             self._vote_total = player_count
             self._vote_voters.add(sender)  # starter auto-votes
             self._send_mod_chat(
-                f"Map vote: {name}. Type !yes. 60 seconds.",
+                self._fit_line("Map vote: ", name, ". Type !yes. 60 seconds."),
                 "Announce map vote",
             )
             self._vote_timer.start(60000)
@@ -9054,22 +9806,13 @@ class ModsTab(QWidget):
             if not self._skip_enabled:
                 tell_phone("Skip voting is switched off in WolfRAT.")
                 return
-            if self._skip_active:
-                refuse(
-                    "Skip vote already in progress", "Send skip vote status"
-                )
+            if another_vote_running():
                 return
             if vote_too_late():
                 return
-            # 15-minute cooldown check
-            remaining = int(self._skip_cooldown_until - time.time())
-            if remaining > 0:
-                mins = remaining // 60
-                secs = remaining % 60
-                refuse(
-                    f"Skip on cooldown - {mins}m {secs}s left",
-                    "Send skip cooldown",
-                )
+            # The 15-minute pause after a skip (passed or failed), per server,
+            # kept across a restart (vote_pause.py).
+            if paused("skip", "Skip votes"):
                 return
             player_count = len(self.server.players)
             if player_count < 1:
@@ -9115,7 +9858,7 @@ class ModsTab(QWidget):
                     )
                     if sender_is_player:
                         self._skip_voters.add(sender)
-                        votes = len(self._skip_voters)
+                        votes = len(self._on_server(self._skip_voters))
                         threshold = votes_needed(self._skip_total, self._skip_threshold)
                         wire_log(f"[SKIP] {sender} voted yes. {votes}/{self._skip_total} (need {threshold}, {self._skip_threshold}%)")
                         if votes >= threshold:
@@ -9140,13 +9883,13 @@ class ModsTab(QWidget):
             if not sender_is_player:
                 return
             self._vote_voters.add(sender)
-            votes = len(self._vote_voters)
+            votes = len(self._on_server(self._vote_voters))
             threshold = votes_needed(self._vote_total, self._vote_threshold)
             wire_log(f"[VOTE] {sender} voted yes. {votes}/{self._vote_total} (need {threshold}, {self._vote_threshold}%)")
             # Check if we hit threshold
             if votes >= threshold:
                 self._start_vote_transition(
-                    f"Vote passed! Switching to {self._vote_map_name}...",
+                    self._fit_line("Vote passed! Switching to ", self._vote_map_name, "..."),
                     f"[{now}] Vote passed: {self._vote_map_name} "
                     f"({votes}/{self._vote_total})",
                 )
@@ -9214,10 +9957,16 @@ class ModsTab(QWidget):
         if cmd == '!startvote':
             map_tab = getattr(self.server, '_map_voting_tab', None)
             if map_tab:
+                why_not = (map_tab.why_no_vote() if hasattr(map_tab, 'why_no_vote')
+                           else None)
                 if map_tab._vote_active:
                     refuse(
                         "Vote is already running.", "Send vote status"
                     )
+                elif why_not:
+                    # 13 #20: announced only when the vote can really start.
+                    refuse(why_not, "Refuse !startvote")
+                    self.mod_log.addItem(f"[{now}] {sender} tried !startvote: {why_not}")
                 else:
                     hand = manual_mode.acting_by_hand()     # typed on the phone
 
@@ -9505,6 +10254,10 @@ class ModsTab(QWidget):
             wire_log(f"[MODS] !map: map_name='{map_name}'")
             name, filename, source = find_map(map_name)
             wire_log(f"[MODS] !map result: name={name} file={filename} source={source}")
+            if name and filename and map_names.too_long(filename):
+                refuse(map_names.CHAT_REFUSAL, "Refuse !map: name too long")   # 05 A1
+                self.mod_log.addItem(f"[{now}] {sender} tried !map {filename}: file name too long")
+                return
             if name and filename:
                 mission_target = filename
                 if source == "rotation":
@@ -9516,13 +10269,13 @@ class ModsTab(QWidget):
                         )
                     except ValueError:
                         refuse(
-                            f"Map is queued more than once: {name}",
+                            self._fit_line("Map is queued more than once: ", name, ""),
                             "Reject ambiguous mission switch",
                         )
                         return
                     if entry is None:
                         refuse(
-                            f"Map queue changed: {name}",
+                            self._fit_line("Map queue changed: ", name, ""),
                             "Reject stale mission switch",
                         )
                         return
@@ -9533,7 +10286,7 @@ class ModsTab(QWidget):
                         add_if_missing=source == "available",
                     ),
                     context=f"Switch to mission {name}",
-                    announcement=f"Switching to {name}...",
+                    announcement=self._fit_line("Switching to ", name, "..."),
                     log_message=f"[{now}] {sender} switched to {name}",
                 )
             else:
@@ -9553,32 +10306,44 @@ class ModsTab(QWidget):
                 map_not_found(map_name)
                 self.mod_log.addItem(f"[{now}] {sender} tried !setnext but '{map_name}' not found")
                 return
+            if map_names.too_long(filename):
+                refuse(map_names.CHAT_REFUSAL, "Refuse !setnext: name too long")   # 05 A1
+                self.mod_log.addItem(f"[{now}] {sender} tried !setnext {filename}: file name too long")
+                return
             queued = [
                 m for m in self.server.mission_entries
                 if m.filename.casefold() == filename.casefold()
             ]
             if len(queued) > 1:
                 refuse(
-                    f"Map is queued more than once: {name}",
+                    self._fit_line("Map is queued more than once: ", name, ""),
                     "Reject ambiguous next mission",
                 )
                 self.mod_log.addItem(f"[{now}] {sender} tried !setnext {name} - queued more than once")
                 return
             if not queued and source == "rotation":
                 refuse(
-                    f"Map queue changed: {name}",
+                    self._fit_line("Map queue changed: ", name, ""),
                     "Reject stale next mission",
                 )
                 return
             add_first = not queued
+
+            def queued_by_hand(_result, filename=filename):
+                # 13 #8: the end-of-match vote leaves a mod's pick alone.
+                map_tab = getattr(self.server, '_map_voting_tab', None)
+                if map_tab is not None and hasattr(map_tab, 'note_hand_queued'):
+                    map_tab.note_hand_queued(filename, f"Mod {shown_sender}")
+
             self._submit_mod_action(
                 lambda: self.server.set_next_mission(
                     filename, add_if_missing=add_first
                 ),
+                on_success=queued_by_hand,
                 context=f"Queue mission {name} as next",
                 announcement=(
-                    f"Next map: {name} (added to rotation)" if add_first
-                    else f"Next map: {name}"
+                    self._fit_line("Next map: ", name, " (added to rotation)") if add_first
+                    else self._fit_line("Next map: ", name, "")
                 ),
                 log_message=(
                     f"[{now}] {sender} set next map to {name}"
@@ -9589,6 +10354,10 @@ class ModsTab(QWidget):
         elif cmd == '!add':
             map_name = ' '.join(args) if args else ''
             name, filename, source = find_map(map_name)
+            if name and filename and map_names.too_long(filename):
+                refuse(map_names.CHAT_REFUSAL, "Refuse !add: name too long")   # 05 A1
+                self.mod_log.addItem(f"[{now}] {sender} tried !add {filename}: file name too long")
+                return
             if name and filename:
                 self._submit_mod_action(
                     lambda: MissionsTab._send_mission_add_to_server(
@@ -9650,7 +10419,7 @@ class ModsTab(QWidget):
     def _vote_milestone(self, vote_id, seconds):
         if not self._vote_active or getattr(self, '_vote_id', 0) != vote_id:
             return
-        votes = len(self._vote_voters)
+        votes = len(self._on_server(self._vote_voters))
         threshold = votes_needed(self._vote_total, self._vote_threshold)
         needed = max(0, threshold - votes)
         if seconds == 20:
@@ -9675,7 +10444,7 @@ class ModsTab(QWidget):
     def _skip_milestone(self, skip_id, seconds):
         if not self._skip_active or getattr(self, '_skip_id', 0) != skip_id:
             return
-        votes = len(self._skip_voters)
+        votes = len(self._on_server(self._skip_voters))
         threshold = votes_needed(self._skip_total, self._skip_threshold)
         needed = max(0, threshold - votes)
         if seconds == 20:
@@ -9693,19 +10462,22 @@ class ModsTab(QWidget):
         """Called when the 60-second vote timer expires."""
         if not self._vote_active:
             return
-        votes = len(self._vote_voters)
+        votes = len(self._on_server(self._vote_voters))
         name = self._vote_map_name
         threshold = votes_needed(self._vote_total, self._vote_threshold)
         if votes >= threshold:
             wire_log(f"[VOTE] Passed on expiry: {name} ({votes}/{self._vote_total})")
             self._start_vote_transition(
-                f"Vote passed! Switching to {name}...",
+                self._fit_line("Vote passed! Switching to ", name, "..."),
                 f"Vote passed on expiry: {name} "
                 f"({votes}/{self._vote_total})",
             )
         else:
+            # Dale 2026-12-15: a failed vote pauses !vote for 15 minutes,
+            # server-wide, kept across a restart (replaces 2026-09-21).
+            self._vote_pause.start(self._pause_server(), "vote")
             self._send_mod_chat(
-                f"Vote ended: not enough votes ({votes}/{self._vote_total})",
+                f"Vote ended: not enough votes ({votes}/{self._vote_total}). Paused 15 min.",
                 "Announce expired map vote",
             )
             self.mod_log.addItem(f"Vote expired: {name} ({votes}/{self._vote_total})")
@@ -9716,7 +10488,7 @@ class ModsTab(QWidget):
         """Called when the 60-second skip vote timer expires."""
         if not self._skip_active:
             return
-        votes = len(self._skip_voters)
+        votes = len(self._on_server(self._skip_voters))
         threshold = votes_needed(self._skip_total, self._skip_threshold)
         if votes >= threshold:
             wire_log(f"[SKIP] Passed on expiry ({votes}/{self._skip_total})")
@@ -9725,8 +10497,10 @@ class ModsTab(QWidget):
                 f"Skip vote passed ({votes}/{self._skip_total})",
             )
         else:
+            # The same 15-minute pause as after a passed skip (Dale 2026-12-15).
+            self._vote_pause.start(self._pause_server(), "skip")
             self._send_mod_chat(
-                f"Skip vote ended: not enough votes ({votes}/{self._skip_total})",
+                f"Skip vote ended: not enough votes ({votes}/{self._skip_total}). Paused 15 min.",
                 "Announce expired skip vote",
             )
             self.mod_log.addItem(f"Skip vote expired ({votes}/{self._skip_total})")
@@ -9810,6 +10584,15 @@ class MapVotingTab(QWidget):
         self._zone_fired_map = None
         self.coop_objectives = lambda: None     # (done, total) on co-op, wired by the main window
         self._coop_fired_map = None
+        # review-1215: the map being played from the server's memory (13 #3),
+        # whether a players' !vote / !skip runs (13 #16), a next map queued by
+        # hand on this map (13 #8), and how long this vote runs (13 #7).
+        self.loaded_map = lambda: None
+        self.player_vote_running = lambda: False
+        self._hand_queued = None      # (map being played, casefolded; file; who)
+        self._hand_logged = False
+        self._vote_seconds = None
+        self._vote_done_map = None    # 13 #11: the map whose vote has run
 
         self._recently_played_file = str(
             self.runtime.path("wolfrat_recently_played.json")
@@ -9862,6 +10645,12 @@ class MapVotingTab(QWidget):
             self._coop_minutes = pick(data, 'coop_minutes', vote_rules.DEFAULT_MINUTES_IN, int,
                                       lo=1, hi=240, label=label)
             self._coop_ai_pct = pick(data, 'coop_ai_pct', 25, int, lo=1, hi=99, label=label)
+            done = data.get('vote_done_map')
+            self._vote_done_map = done if isinstance(done, str) and done else None
+        if (self._vote_done_map and self._current_map
+                and self._vote_done_map.casefold() == self._current_map.casefold()):
+            # 13 #11: WolfRAT restarted on a map whose vote has already run.
+            self._vote_stage = 'done'
 
         self._build_ui()
 
@@ -9922,10 +10711,17 @@ class MapVotingTab(QWidget):
         self.enable_cb.setChecked(self._voting_enabled)
         config_layout.addWidget(self.enable_cb, 0, 0, 1, 6)
 
-        config_layout.addWidget(QLabel("Match Duration (mins):"), 1, 0)
+        # 13 #21: this box looked like a setting but was overwritten by the
+        # server's game time on every read: now it only shows it.
+        match_label = QLabel("Match length (from the server):")
+        match_label.setToolTip("The map's game time as the server reports it. Set it on the Settings tab or with !gametime.")
+        config_layout.addWidget(match_label, 1, 0)
         self.match_duration_spin = small(QSpinBox())
         self.match_duration_spin.setRange(1, 120)
         self.match_duration_spin.setValue(self._match_duration)
+        self.match_duration_spin.setReadOnly(True)
+        self.match_duration_spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+        self.match_duration_spin.setToolTip(match_label.toolTip())
         config_layout.addWidget(self.match_duration_spin, 1, 1)
 
         config_layout.addWidget(QLabel("Trigger Vote X mins before end:"), 2, 0)
@@ -9990,6 +10786,15 @@ class MapVotingTab(QWidget):
         self.min_players_spin.setValue(self._min_players)
         self.min_players_spin.setToolTip(min_tip)
         config_layout.addWidget(self.min_players_spin, 4, 1)
+
+        # 13 #7: say so when a vote would not fit in the minutes left.
+        self.timing_warn_lbl = QLabel("")
+        self.timing_warn_lbl.setWordWrap(True)
+        self.timing_warn_lbl.setStyleSheet("color: #ff8060;")
+        config_layout.addWidget(self.timing_warn_lbl, 6, 0, 1, 6)
+        self.trigger_spin.valueChanged.connect(self._update_timing_warning)
+        self.duration_spin.valueChanged.connect(self._update_timing_warning)
+        self._update_timing_warning()
 
         self.start_btn = SatisfyingButton("Start Vote Now")
         self.start_btn.clicked.connect(self._start_vote_by_hand)
@@ -10274,6 +11079,25 @@ class MapVotingTab(QWidget):
             f"{vote_rules.MODE_LABELS.get(mode, mode)}"
         )
 
+    def _update_timing_warning(self, *_args):
+        if self.duration_spin.value() >= self.trigger_spin.value():
+            self.timing_warn_lbl.setText(
+                "Vote Duration is not shorter than the trigger: the map would end "
+                "before the vote does. WolfRAT shortens the vote to fit the time "
+                "left, so make the trigger longer than the vote.")
+        else:
+            self.timing_warn_lbl.setText("")
+
+    def note_hand_queued(self, filename, who):
+        """The owner (Queue Next) or a mod (!setnext) picked the next map
+        by hand on this map: the automatic vote leaves it alone (13 #8)."""
+        current = (self._current_map or '').casefold()
+        self._hand_queued = (current, str(filename), str(who))
+        self._hand_logged = False
+        if self._vote_stage == 'idle':
+            self.log(f"{who} queued {filename} as the next map: no automatic "
+                     "vote on this map.")
+
     def _on_reset_pool_changed(self, val):
         self.reset_pool_val_lbl.setText(f"{val}%")
         self._update_blacklist_label()
@@ -10325,41 +11149,63 @@ class MapVotingTab(QWidget):
                 'coop_ai_enabled': (self.coop_ai_cb.isChecked() if hasattr(self, 'coop_ai_cb')
                                     else self._coop_ai_enabled),
                 'coop_ai_pct': self.coop_ai_spin.value() if hasattr(self, 'coop_ai_spin') else self._coop_ai_pct,
+                # 13 #11: a restart on this map runs no second vote.
+                'vote_done_map': self._vote_done_map,
             }
         except Exception:
             return
         safe_store.save(self._recently_played_file, data, label=self._RP_LABEL, indent=None)
 
+    def _map_being_played(self, missions):
+        """The file name of the map being played, or None when nothing says.
+
+        The server's memory when WolfRAT is on its PC (as Map Weapons uses);
+        else the <CURRENT MISSION> row, its file name taken by the extension
+        so 'AS - Black Rock TAC.npj' stays whole (13 #5: it was cut to 'AS').
+        NEVER the <NEXT MISSION> row (13 #3: with no current row the vote's
+        own winner looked like a new map and a fresh vote started straight
+        after each one)."""
+        import re
+        try:
+            loaded = self.loaded_map()
+        except Exception:
+            loaded = None
+        if isinstance(loaded, str) and loaded.strip():
+            return loaded.strip()
+        for raw in missions or ():
+            raw = str(raw)
+            if '<CURRENT MISSION>' in raw:
+                name = MissionsStore._clean(re.sub(r'<[^>]*>', '', raw))
+                return name or None
+        for entry in getattr(self.server, 'mission_entries', None) or ():
+            if getattr(entry, 'is_current', False):
+                return entry.filename
+        return None
+
+    def _cancel_running_vote(self, why):
+        """A vote still running when its map ends is dropped WITH a line
+        (13 #7: it used to vanish without a word)."""
+        if self._vote_active and self._vote_stage == 'voting':
+            self._send_vote_chat("Map vote cancelled - the map ended.",
+                                 "Cancel map vote at map end")
+            self.log(f"Vote cancelled: {why}.")
+            wire_log(f"[VOTE] cancelled: {why}")
+
     def on_missions_updated(self, missions):
         import time
-        import re
-        current = None
-        # Pass 1: find <CURRENT MISSION> specifically
-        for m in missions:
-            if '<CURRENT MISSION>' in m:
-                current = m.split(' - ')[0].strip()
-                if ':' in current[:5]:
-                    current = current.split(':', 1)[1].strip()
-                # Strip any leftover tags like <CURRENT MISSION> <> etc.
-                current = re.sub(r'<[^>]*>', '', current).strip()
-                break
-        # Pass 2: fall back to <NEXT MISSION> only if no current found
-        if not current:
-            for m in missions:
-                if '<NEXT MISSION>' in m:
-                    current = m.split(' - ')[0].strip()
-                    if ':' in current[:5]:
-                        current = current.split(':', 1)[1].strip()
-                    current = re.sub(r'<[^>]*>', '', current).strip()
-                    break
+        current = self._map_being_played(missions)
 
-        if current and current != self._current_map:
+        if current and current.casefold() != (self._current_map or '').casefold():
             display = self.missions_tab._find_display_name(current)
             self.log(f"New map detected: {display}. Resetting stopwatch.")
+            self._cancel_running_vote("the map changed")
             self._current_map = current
             self._match_start_time = time.time()
             self._vote_active = False
             self._vote_stage = 'idle'
+            self._vote_done_map = None
+            self._hand_queued = None
+            self._hand_logged = False
             self._kill_watch.reset()
             self._caps_watch.reset()
             self._ai_watch.reset()
@@ -10403,12 +11249,31 @@ class MapVotingTab(QWidget):
             # (Dale 2026-10-15: a vote held from 0/0 started 1 min into Kutu.)
             self._join_grace.reset()
             return
+        prev_total = self._server_game_time_total
+        prev_left = self._server_game_time_remaining
+        prev_at = self._server_time_updated
         self._server_game_time_total = total_mins
         self._server_game_time_remaining = remaining_mins
         self._server_time_updated = time.time()
         # Auto-sync match duration spinbox with server value
         if total_mins > 0:
             self.match_duration_spin.setValue(total_mins)
+        if (prev_at and total_mins == prev_total and remaining_mins >= prev_left + 2
+                and remaining_mins >= total_mins - 1 and self._vote_stage != 'idle'):
+            # 13 #6: the clock went back to full on the same map (the same
+            # map played again, or the second half of an x2 map): a new round,
+            # so a new vote may run, as on a new map.
+            self._cancel_running_vote("the round started again")
+            self.log("The round started again on the same map: a new vote can run.")
+            self._vote_active = False
+            self._vote_stage = 'idle'
+            self._vote_done_map = None
+            self._hand_queued = None
+            self._match_start_time = time.time()
+            self._kill_watch.reset()
+            self._caps_watch.reset()
+            self._join_grace.reset()
+            self._save_recently_played()
 
     def _tick(self):
         import time
@@ -10416,7 +11281,7 @@ class MapVotingTab(QWidget):
         # Voting stage — uses local timer for vote duration (short, self-contained)
         if self._vote_stage == 'voting':
             vote_elapsed = time.time() - self._vote_start_time
-            vote_dur_secs = self.duration_spin.value() * 60
+            vote_dur_secs = self._vote_seconds or self.duration_spin.value() * 60
             rem = vote_dur_secs - vote_elapsed
             if rem > 0:
                 self.status_lbl.setText(f"Status: VOTE ACTIVE! ({int(rem//60):02d}:{int(rem%60):02d} remaining)")
@@ -10606,22 +11471,101 @@ class MapVotingTab(QWidget):
 
         self.status_lbl.setText(decision.status)
         if enabled and start is not None:
+            hand = self._hand_queued
+            if hand is not None and hand[0] == (self._current_map or '').casefold():
+                # 13 #8: the owner or a mod already picked the next map.
+                self.status_lbl.setText(
+                    f"Status: {hand[2]} queued {hand[1]} as the next map - "
+                    "no automatic vote on this map.")
+                if not self._hand_logged:
+                    self._hand_logged = True
+                    self.log(f"No automatic vote: {hand[2]} queued {hand[1]} as next.")
+                return False
+            if self.player_vote_running():
+                # 13 #16: one vote at a time; this one waits for the players'.
+                self.status_lbl.setText(
+                    "Status: a players' !vote / !skip is running - the map vote waits.")
+                return False
             self.log(f"Auto-vote: {start.reason}")
             wire_log(f"[VOTE] auto-start: {start.reason}")
-            self._start_vote()
-            return True
+            return self._start_vote() is not False   # False = could not start
         return False
 
+    def _vote_pool(self):
+        """[(MissionEntry, filename)] the vote may offer: one option per file
+        name (13 #9: a map listed twice was offered twice and could not win),
+        never the map being played (13 #6), never a training map or a file
+        name over 31 characters (13 #17: it would crash the server)."""
+        rotation = self.missions_tab._rotation_maps
+        current = (self._current_map or '').casefold()
+        seen, pool = set(), []
+        for idx, filename in enumerate(rotation):
+            mission = self.missions_tab._mission_entry_at(idx)
+            if mission is None:
+                continue
+            key = filename.casefold()
+            if key in seen or (current and key == current):
+                continue
+            low = filename.lower()
+            if low.startswith("00tr") or "training" in low or map_names.too_long(filename):
+                continue
+            seen.add(key)
+            pool.append((mission, filename))
+        return pool
+
+    def _vote_time(self):
+        """(seconds this vote may run, None) or (None, why it can't run).
+        13 #7: a vote longer than the minutes left was dropped at the map
+        change; it is now cut to fit. Unknown time (co-op) = the full time."""
+        wanted = self.duration_spin.value() * 60
+        try:
+            minutes = self.missions_tab.minutes_left()
+        except Exception:
+            minutes = None
+        if minutes is None:
+            return wanted, None
+        seconds = int(minutes) * 60
+        if seconds < 60:
+            return None, "Too little time left on this map for a vote."
+        return max(30, min(wanted, seconds - 15)), None
+
+    @staticmethod
+    def _time_words(seconds):
+        seconds = int(seconds or 0)
+        if seconds % 60 == 0:
+            minutes = seconds // 60
+            return f"{minutes} min{'s' if minutes != 1 else ''}"
+        return f"{seconds} seconds"
+
+    def why_no_vote(self):
+        """Why a vote can't start now (one chat-length line), or None.
+        A mod's !startvote is announced only when this is None (13 #20)."""
+        if self._vote_active:
+            return "Vote is already running."
+        try:
+            if self.player_vote_running():
+                return "A players' vote is running - try after it."
+        except Exception:
+            pass
+        if not self.missions_tab._rotation_maps:
+            return "No maps in the rotation to vote on."
+        if not self._vote_pool():
+            return "No other maps in the rotation to vote on."
+        _seconds, why = self._vote_time()
+        return why
+
     def _start_vote(self):
+        """Start the end-of-match vote. True when it started."""
         import time
         import random
         if self._vote_active:
-            return
+            return False
+        why = self.why_no_vote()
+        if why:
+            self.log(f"No vote started: {why}")
+            return False
 
         rotation = self.missions_tab._rotation_maps
-        if not rotation:
-            self.log("Cannot start vote: No maps in rotation.")
-            return
 
         # --- FIX: Only blacklist current map if players are present ---
         has_players = len(self.server.players) > 0
@@ -10636,47 +11580,30 @@ class MapVotingTab(QWidget):
 
         # Pick random maps, excluding recent if possible
         num_choices = self.choices_spin.value()
-        pool = []
-        for idx, filename in enumerate(rotation):
-            mission = self.missions_tab._mission_entry_at(idx)
-            if mission is None:
-                continue
-            if filename not in self._recently_played:
-                if not (filename.lower().startswith("00tr") or "training" in filename.lower()):
-                    pool.append((mission, filename))
+        every = self._vote_pool()
+        recent = {str(n).casefold() for n in self._recently_played}
+        pool = [item for item in every if item[1].casefold() not in recent]
 
-        # If pool is too small, just use full rotation
+        # If pool is too small, just use full rotation (the map being played
+        # stays out: 13 #6)
         if len(pool) < num_choices:
             if self._recently_played:
                 self.log(f"Fewer than {num_choices} non-blacklisted maps available. Clearing blacklist.")
                 self._recently_played.clear()
                 self._save_recently_played()
                 schedule_once(self, 500, self._update_blacklist_label)
-                pool = [
-                    (self.missions_tab._mission_entry_at(idx), fname)
-                    for idx, fname in enumerate(rotation)
-                    if self.missions_tab._mission_entry_at(idx) is not None
-                    and not (
-                        fname.lower().startswith("00tr")
-                        or "training" in fname.lower()
-                    )
-                ]
-            else:
-                pool = [
-                    (self.missions_tab._mission_entry_at(idx), fname)
-                    for idx, fname in enumerate(rotation)
-                    if self.missions_tab._mission_entry_at(idx) is not None
-                    and not (
-                        fname.lower().startswith("00tr")
-                        or "training" in fname.lower()
-                    )
-                ]
+            pool = list(every)
 
         random.shuffle(pool)
         self._map_choices = pool[:num_choices]
 
         if not self._map_choices:
-            return
+            self.log("No vote started: no maps to offer.")
+            return False
+        # 13 #14: every line counts the maps really offered, not the box.
+        count = len(self._map_choices)
+        seconds, _why = self._vote_time()
+        self._vote_seconds = seconds
 
         self._vote_active = True
         self._vote_by_hand = manual_mode.acting_by_hand()
@@ -10685,8 +11612,10 @@ class MapVotingTab(QWidget):
         self._votes = {}
         self._last_progress_update = 0
 
-        self.log("Map voting started.")
-        options_text = ", ".join([f"!{i+1}" for i in range(num_choices)])
+        self.log("Map voting started."
+                 + (f" It runs {self._time_words(seconds)} to end before the map does."
+                    if seconds and seconds < self.duration_spin.value() * 60 else ""))
+        options_text = ", ".join([f"!{i+1}" for i in range(count)])
         self._send_vote_chat(
             f"Map Voting Started! Type {options_text} to vote.",
             "Announce map voting",
@@ -10708,28 +11637,35 @@ class MapVotingTab(QWidget):
             )
 
         # Dynamically queue chat messages for however many choices we have
-        for i in range(num_choices):
+        vote_id = self._vote_start_time
+
+        def still_this_vote():
+            # 13 #7: option lines queued before a cancel must not go out after it.
+            return self._vote_active and self._vote_start_time == vote_id
+
+        for i in range(count):
             schedule_once(
                 self,
                 (i + 1) * 1000,
-                lambda idx=i: send_opt(idx),
+                lambda idx=i: still_this_vote() and send_opt(idx),
             )
 
-        dur_mins = self.duration_spin.value()
+        time_words = self._time_words(seconds)
         schedule_once(
             self,
-            (num_choices + 1) * 1000,
-            lambda: self._send_vote_chat(
-                f"Type {options_text}. You have {dur_mins} mins!",
+            (count + 1) * 1000,
+            lambda: still_this_vote() and self._send_vote_chat(
+                f"Type {options_text}. You have {time_words}!",
                 "Send map vote instructions",
             ),
         )
+        return True
 
     def _send_progress_update(self):
         """Send a mid-vote progress update to chat."""
         try:
             counts, _, total = self._tally_votes()
-            num_choices = self.choices_spin.value()
+            num_choices = len(self._map_choices) or self.choices_spin.value()
             if total == 0:
                 options = ", ".join([f"!{i+1}" for i in range(num_choices)])
                 self._send_vote_chat(
@@ -10748,8 +11684,10 @@ class MapVotingTab(QWidget):
             pass
 
     def _tally_votes(self):
-        """Tally current votes. Returns (counts_dict, winner_opt, total_votes)."""
-        num_choices = self.choices_spin.value()
+        """Tally current votes. Returns (counts_dict, winner_opt, total_votes).
+        Over the options this vote started with (13 #15: changing the box
+        mid-vote threw votes away)."""
+        num_choices = len(self._map_choices) or self.choices_spin.value()
         counts = {i:0 for i in range(1, num_choices + 1)}
         for v in self._votes.values():
             if v in counts:
@@ -10782,17 +11720,36 @@ class MapVotingTab(QWidget):
                 tally_parts.append(f"{k}={counts[k]}")
             self.log(f"Vote ended. Tally: {', '.join(tally_parts)}")
 
-            if total == 0:
-                # No votes cast at all, just silently pick the first option
-                winner_opt = 1
-                is_draw = False
-                max_v = 0
-            else:
-                import random
-                max_v = max(counts.values())
-                tied_opts = [opt for opt, c in counts.items() if c == max_v]
-                winner_opt = random.choice(tied_opts)
-                is_draw = len(tied_opts) > 1
+            # 13 #9 / candidate not on the server: only options still in the
+            # server's rotation can win (one removed during the vote is skipped).
+            in_rotation = {m.filename.casefold()
+                           for m in (getattr(self.server, 'mission_entries', None) or ())}
+            gone = [opt for opt in counts
+                    if opt - 1 < len(self._map_choices)
+                    and in_rotation
+                    and self._map_choices[opt - 1][1].casefold() not in in_rotation]
+            live = {opt: c for opt, c in counts.items() if opt not in gone}
+            if gone:
+                self.log("No longer in the rotation, so it can't win: " + ", ".join(
+                    self._map_choices[opt - 1][1] for opt in gone))
+
+            if total == 0 or not any(live.values()):
+                # 13 #8: no votes (or only for maps gone from the rotation):
+                # the rotation carries on as it is, and players are told.
+                self._vote_stage = 'done'
+                self._vote_done_map = self._current_map
+                self.status_lbl.setText("Status: No votes - the rotation continues.")
+                why = "0 votes cast" if total == 0 else "the voted maps left the rotation"
+                self.log(f"{why}: the next map stays as the rotation has it.")
+                self._send_vote_chat("No votes - the rotation continues.",
+                                     "Announce map vote with no votes")
+                self._save_recently_played()
+                return
+            import random
+            max_v = max(live.values())
+            tied_opts = [opt for opt, c in live.items() if c == max_v]
+            winner_opt = random.choice(tied_opts)   # a tie: the server's coin flip
+            is_draw = len(tied_opts) > 1
 
             winner_idx = winner_opt - 1
             if winner_idx >= len(self._map_choices):
@@ -10800,6 +11757,14 @@ class MapVotingTab(QWidget):
 
             mission, fname = self._map_choices[winner_idx]
             display = self.missions_tab._find_display_name(fname)
+            # 13 #9: send the exact row that was offered when it is still
+            # there; otherwise the file name (refused if it is listed twice).
+            target = fname
+            for entry in getattr(self.server, 'mission_entries', None) or ():
+                if (entry.queue_index == mission.queue_index
+                        and entry.filename.casefold() == fname.casefold()):
+                    target = entry
+                    break
 
             mtab = getattr(self, 'missions_tab', None)
             if not mtab and hasattr(self.parent(), 'missions_tab'):
@@ -10812,7 +11777,7 @@ class MapVotingTab(QWidget):
                 submit_admin(
                     self,
                     lambda: self.server.set_next_mission(
-                        fname, add_if_missing=False
+                        target, add_if_missing=False
                     ),
                     lambda _result: self._vote_winner_queued(
                         fname, display, total, is_draw, max_v, mtab
@@ -10820,7 +11785,7 @@ class MapVotingTab(QWidget):
                     f"Queue voted mission {display}",
                     lambda _message: (
                         wire_log(f"[VOTE] FAILED: {_message}"),
-                        self._vote_winner_failed(display)
+                        self._vote_winner_failed(display, _message)
                     ),
                     automatic=not getattr(self, "_vote_by_hand", False),
                 )
@@ -10841,18 +11806,19 @@ class MapVotingTab(QWidget):
     ):
         wire_log(f"[VOTE] SUCCESS: {display} queued")
         self._vote_stage = 'done'
+        self._vote_done_map = self._current_map
         self.status_lbl.setText("Status: Vote Complete")
         self.log(f"Winner queued: {display}")
 
         if total > 0:
+            # 13 #19: the map name is trimmed so the line stays one line.
+            fit = ModsTab._fit_line
             if is_draw:
-                message = f"Draw! Server coin flip selected: {display}"
+                message = fit("Draw! Server coin flip selected: ", display, "")
             else:
                 suffix = "s" if max_v != 1 else ""
-                message = (
-                    f"Vote Complete! {display} wins with "
-                    f"{max_v} vote{suffix}!"
-                )
+                message = fit("Vote Complete! ", display,
+                              f" wins with {max_v} vote{suffix}!")
             self._send_vote_chat(message, "Announce map vote winner")
 
         if missions_tab._rotation_maps:
@@ -10876,13 +11842,47 @@ class MapVotingTab(QWidget):
         self._save_recently_played()
         schedule_once(self, 500, self._update_blacklist_label)
 
-    def _vote_winner_failed(self, display):
+    def _vote_winner_failed(self, display, message=""):
         self._vote_stage = 'done'
+        self._vote_done_map = self._current_map
+        self._save_recently_played()
+        text = str(message or "")
+        if "not verified" in text:
+            # 13 #10: the server said OK but the read-back after it failed (a
+            # map change, the link dropping): the map is probably set.
+            self.status_lbl.setText("Status: Vote winner sent; the server's list could not be read back")
+            self.log(f"{display}: the server took it, but WolfRAT could not read the list back to check.")
+            self._send_vote_chat(
+                ModsTab._fit_line("Vote over: ", display, " should be next."),
+                f"Announce unconfirmed {display}",
+            )
+            return
         self.status_lbl.setText("Status: Vote failed; map unchanged")
+        if text:
+            self.log(f"The server did not take {display}: {text}")
         self._send_vote_chat(
             "Vote ended with an error. Map unchanged.",
             f"Announce failure to queue {display}",
         )
+
+    def _another_vote_seen(self):
+        """13 #13: another WolfRAT (or admin tool) announced a map vote on
+        this server.  Two votes with different maps under the same numbers
+        confuse everyone: this copy runs none on this map, and an AUTOMATIC
+        vote of its own still running stops quietly."""
+        if self._vote_active and self._vote_stage == 'voting':
+            if getattr(self, "_vote_by_hand", False):
+                return   # the owner started this one here: it runs on
+            self._vote_active = False
+            self._votes = {}
+            self._map_choices = []
+        elif self._vote_stage != 'idle':
+            return
+        self._vote_stage = 'done'
+        self.status_lbl.setText("Status: another WolfRAT runs this server's map vote.")
+        self.log("Another WolfRAT (or admin tool) started a map vote on this "
+                 "server: this copy runs none on this map.")
+        wire_log("[VOTE] another copy's vote seen: standing down for this map")
 
     def on_vote(self, sender, opt):
         """Record one player's vote (!1 .. !5).
@@ -10919,9 +11919,14 @@ class MapVotingTab(QWidget):
         against the players on the server (so 'a: !1', a colon in a name or
         the wrapped tail of a long line is nobody's vote).  A vote is a line
         that is exactly the player's name, ':' and !1 .. !5."""
-        if not self._vote_active:
-            return
         if not isinstance(chat_messages, list):
+            return
+        for chat_msg in chat_messages:
+            if (isinstance(chat_msg, dict) and not chat_msg.get('own')
+                    and not chat_msg.get('speaker')
+                    and str(chat_msg.get('text', '')).lstrip().startswith("Map Voting Started!")):
+                self._another_vote_seen()
+        if not self._vote_active:
             return
         for chat_msg in chat_messages:
             speaker, said = chat_speaker.speaker_and_said(
@@ -10957,7 +11962,29 @@ class WeaponsTab(QWidget):
         self._live_weapons = []              # the server's list, kept while a rule is shown
         self._rule_view = None               # match of the rule the grid shows, None = the server
         self._loaded_map = None              # () -> map the server has loaded (memory), or None
+        self._read_at = None                 # 07 A4: when the server's list was last read
+        self._connected_view = True
         self._build_ui()
+        # 07 A4: the grid says 'the server now', so the list is read again
+        # every 45 s while this tab is on screen (changes from the console,
+        # another admin tool or the server's own console used to never show).
+        self._reread_timer = QTimer(self)
+        self._reread_timer.timeout.connect(self._reread_weapons)
+        self._reread_timer.start(45000)
+
+    def _reread_weapons(self):
+        if not self.isVisible() or not getattr(self.server, "is_connected", False):
+            return
+        try:
+            self.server.refresh_weapons(quiet=True)
+        except Exception:
+            pass   # disconnected meanwhile: the next read tries again
+
+    def set_connected(self, connected):
+        """07 A4: grey the grid and say so while the link is down."""
+        self._connected_view = bool(connected)
+        self.weapon_table.setEnabled(self._connected_view)
+        self._refresh_grid_source()
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
@@ -11043,8 +12070,12 @@ class WeaponsTab(QWidget):
         self.map_enabled_cb = QCheckBox("Set the weapons for each map when it loads")
         self.map_enabled_cb.setToolTip(
             "When the server goes to a new map, WolfRAT sends that map's saved weapons\n"
-            "(within a few seconds, before the spawn timer runs out). Players already\n"
-            "holding a weapon keep it until they die.")
+            "before it loads (WolfRAT's own switches always; a map that ends by itself\n"
+            "only when WolfRAT runs on the server's PC - otherwise a few seconds after\n"
+            "the load). Players already holding a weapon keep it until they die.\n\n"
+            "While this is ticked it overrides the server's own (game.cfg) weapon\n"
+            "settings on every map; pick 'My saved default weapons' below to keep\n"
+            "your normal list on maps without a rule.")
         self.map_enabled_cb.toggled.connect(self._on_map_enabled)
         col.addWidget(self.map_enabled_cb)
 
@@ -11053,8 +12084,19 @@ class WeaponsTab(QWidget):
         self.map_no_rule_combo = QComboBox()
         for key, label in map_weapons.NO_RULE_LABELS.items():
             self.map_no_rule_combo.addItem(label, key)
+        self.map_no_rule_combo.setToolTip(
+            "Every weapon Yes: maps without a rule get every weapon.\n"
+            "Keep the last map's weapons: nothing is sent (the game keeps the last\n"
+            "map's list - it does not reset at a map change).\n"
+            "My saved default weapons: the list saved with 'Save as default'.")
         self.map_no_rule_combo.currentIndexChanged.connect(self._on_map_no_rule)
         row.addWidget(self.map_no_rule_combo)
+        default_btn = SatisfyingButton("Save as default")
+        default_btn.setToolTip(
+            "Save the weapons the server has now as your default for maps without\n"
+            "a rule (e.g. your game.cfg list), used with 'My saved default weapons'.")
+        default_btn.clicked.connect(self._save_default_weapons)
+        row.addWidget(default_btn)
         row.addStretch()
         col.addLayout(row)
 
@@ -11085,7 +12127,7 @@ class WeaponsTab(QWidget):
         copy_btn.clicked.connect(self._copy_map_rule)
         buttons.addWidget(copy_btn)
         remove_btn = SatisfyingButton("Remove rule")
-        remove_btn.setToolTip("Delete the selected map's rule")
+        remove_btn.setToolTip("Delete the highlighted map's rule")
         remove_btn.clicked.connect(self._remove_map_rule)
         buttons.addWidget(remove_btn)
         apply_btn = SatisfyingButton("Apply now")
@@ -11129,10 +12171,22 @@ class WeaponsTab(QWidget):
         keep = None
         table.blockSignals(True)
         table.setRowCount(0)
+        try:
+            known = [name for name, _label in (self._map_list() if self._map_list else [])]
+        except Exception:
+            known = []
         for i, rule in enumerate(rules):
             table.insertRow(i)
             shown = rule.match if not rule.label else f"{rule.label}  ({rule.match})"
-            table.setItem(i, 0, QTableWidgetItem(shown))
+            item = QTableWidgetItem(shown)
+            if known and not map_weapons.rule_matches_a_map(rule, known):
+                # 05 B4 / 07: a renamed map (or an old partial rule such as
+                # 'western') matches no map file now: say so.
+                item.setText(f"{shown}  - no map with this file name on the server")
+                item.setForeground(QColor("#ff8060"))
+                item.setToolTip("Rules match the exact map file name. Copy this rule to the "
+                                "map's new name, then remove it.")
+            table.setItem(i, 0, item)
             table.setItem(i, 1, QTableWidgetItem(rule.summary()))
             table.setItem(i, 2, QTableWidgetItem(rule.saved))
             if viewed and map_weapons.map_key(rule.match) == viewed:
@@ -11199,9 +12253,20 @@ class WeaponsTab(QWidget):
     def _refresh_grid_source(self):
         rule = self._viewed_rule()
         if rule is None:
-            self.weapon_group.setTitle("Weapons Availability - the server now")
+            # 07 A4: when it was read, and greyed when not connected.
+            if not getattr(self, "_connected_view", True):
+                self.weapon_group.setTitle("Weapons Availability - not connected")
+                when = (f" (read at {self._read_at})" if getattr(self, "_read_at", None) else "")
+                self.grid_source_label.setText(
+                    f"Not connected: this is the server's list as last read{when}.")
+                self.show_server_btn.setVisible(False)
+                return
+            read = getattr(self, "_read_at", None)
+            self.weapon_group.setTitle("Weapons Availability - the server"
+                                       + (f" (read at {read})" if read else ""))
             self.grid_source_label.setText(
-                "Showing the weapons the server has right now. Changes go straight to the server. "
+                "Showing the weapons the server had when WolfRAT last read them (every "
+                "45 s, and after every change). Changes go straight to the server. "
                 "Click a map in Map Weapons above to see or change its saved weapons.")
             self.show_server_btn.setVisible(False)
             return
@@ -11265,6 +12330,8 @@ class WeaponsTab(QWidget):
             what = f"rule '{rule.match}' ({rule.summary()})"
         else:
             what = "no rule: " + map_weapons.NO_RULE_LABELS[keeper.config.no_rule].lower()
+            if keeper.config.no_rule == map_weapons.NO_RULE_DEFAULT and not keeper.config.default:
+                what += " (none saved yet: every weapon Yes)"
         state = "" if keeper.config.enabled else "  [off]"
         self.map_current_label.setText(f"Current map: {self._display_name(current)}  ->  {what}{state}")
 
@@ -11282,25 +12349,100 @@ class WeaponsTab(QWidget):
         current = current or map_weapons.current_map_from_missions(missions)
         before = self.map_weapons.current_map
         self.map_weapons.on_next(map_weapons.next_map_from_missions(missions))
-        self.map_weapons.on_map(current)
+        self.map_weapons.on_map(current, map_weapons.current_half(missions))
         if current and current != before:
             self._refresh_map_current()
             self._refresh_grid_source()
+
+    def _offer_all_yes(self, why, reason):
+        """07 A1: Map Weapons turned off / 'keep the last map's weapons' /
+        the playing map's rule removed: the server keeps its restricted list on
+        every map after this (the game does not reset it at a map change:
+        Game_ApplySessionSettingsToGlobals @0x551500 only on a session's
+        first map, Kong.c L315733; vault Development/Map Weapons.md). Ask."""
+        if self.map_weapons is None:
+            return
+        entries = list(getattr(self.server, "weapon_entries", None) or ())
+        limited = [e for e in entries if e.mode is not WeaponMode.ALWAYS]
+        if entries and not limited:
+            return                                   # every weapon is Yes already
+        if not getattr(self.server, "is_connected", False):
+            self.map_status_label.setText(
+                "Last: not connected - the server keeps the weapons it has now.")
+            return
+        count = f"{len(limited)} weapon(s) are not Yes" if entries else "it may still have a map's restricted list"
+        answer = QMessageBox.question(
+            self, "Map Weapons",
+            f"{why}\n\nThe server keeps the weapons it has now ({count}) on every map "
+            "after this: the game does not reset them at a map change.\n\n"
+            "Put every weapon back to Yes now?")
+        if answer == QMessageBox.StandardButton.Yes:
+            self.map_weapons.all_yes_now(reason)
+            self.server._log(f"[MAP WEAPONS] every weapon back to Yes ({reason})")
+        else:
+            self.map_status_label.setText("Last: the server keeps the weapons it has now.")
 
     def _on_map_enabled(self, checked):
         if self.map_weapons is not None:
             self.map_weapons.set_enabled(checked)
             self.server._log(f"[MAP WEAPONS] {'on' if checked else 'off'}")
             self._refresh_map_current()
+            if not checked:
+                self._offer_all_yes("Map Weapons is off now.", "Map Weapons turned off")
 
     def _on_map_no_rule(self, _index):
         if self.map_weapons is not None:
-            self.map_weapons.set_no_rule(self.map_no_rule_combo.currentData())
+            choice = self.map_no_rule_combo.currentData()
+            self.map_weapons.set_no_rule(choice)
             self._refresh_map_current()
+            keeper = self.map_weapons
+            if (choice == map_weapons.NO_RULE_LEAVE and keeper.config.enabled
+                    and map_weapons.rule_for(keeper.current_map, keeper.config.rules) is None):
+                self._offer_all_yes("Maps without a rule now keep the last map's weapons.",
+                                    "maps without a rule keep the last list")
+
+    def _save_default_weapons(self):
+        """07 A7: the server's list now = the default for maps without a rule."""
+        keeper = self.map_weapons
+        entries = list(getattr(self.server, "weapon_entries", None) or ())
+        if keeper is None or not entries:
+            QMessageBox.information(self, "Map Weapons",
+                                    "Connect to the server first: WolfRAT needs its weapon list.")
+            return
+        count = keeper.save_default(entries)
+        index = self.map_no_rule_combo.findData(map_weapons.NO_RULE_DEFAULT)
+        if index >= 0:
+            self.map_no_rule_combo.setCurrentIndex(index)
+        self.server._log(f"[MAP WEAPONS] saved the server's {count} weapons as the default for maps without a rule")
+        self.map_status_label.setText(
+            f"Last: saved the server's weapons as your default for maps without a rule")
+        self._refresh_map_current()
+
+    def _busy_switching(self, title):
+        """07 A10: between a round's end and the next load the server already
+        has the NEXT map's weapons; Save / Apply would mix the two maps."""
+        keeper = self.map_weapons
+        upcoming = keeper.preparing_next() if keeper is not None else None
+        if upcoming is None:
+            return False
+        QMessageBox.information(
+            self, title,
+            f"The round has ended and the weapons for the next map "
+            f"({self._display_name(upcoming)}) are already on the server. "
+            "Wait until it has loaded, then try again.")
+        return True
+
+    def _picked_rule_row(self):
+        """The highlighted rule's row, or -1 (07 A13: currentRow() acted on a
+        rule that was no longer highlighted)."""
+        rows = self.map_rules_table.selectionModel().selectedRows()
+        return rows[0].row() if rows else -1
 
     def _save_map_rule(self):
         keeper = self.map_weapons
         if keeper is None:
+            return
+        if self._busy_switching("Save for this map"):
             return
         self._show_server_weapons()                  # it saves the server's weapons: show those
         current = keeper.current_map
@@ -11311,10 +12453,7 @@ class WeaponsTab(QWidget):
                                     "and its weapon list.")
             return
         existing = map_weapons.rule_for(current, keeper.config.rules)
-        if existing is not None and map_weapons.map_key(existing.match) != map_weapons.map_key(current):
-            match = existing.match           # a partial rule (say "western") covers this map: update that one
-        else:
-            match = current
+        match = existing.match if existing is not None else current   # exact names only now
         rule = keeper.save_rule(current, entries, label=self._display_name(current), match=match)
         self.server._log(f"[MAP WEAPONS] saved rule '{rule.match}': {rule.summary()}")
         self.map_status_label.setText(
@@ -11331,7 +12470,7 @@ class WeaponsTab(QWidget):
                                     "then click 'Save for this map'.")
             return
         from wolfrat.map_weapons_copy_dialog import CopyRuleDialog
-        row = self.map_rules_table.currentRow()
+        row = self._picked_rule_row()
         if 0 <= row < len(keeper.config.rules):
             source = keeper.config.rules[row]
         else:
@@ -11350,19 +12489,27 @@ class WeaponsTab(QWidget):
 
     def _remove_map_rule(self):
         keeper = self.map_weapons
-        row = self.map_rules_table.currentRow()
+        row = self._picked_rule_row()
         if keeper is None or row < 0 or row >= len(keeper.config.rules):
             return
         rule = keeper.config.rules[row]
         answer = QMessageBox.question(self, "Map Weapons", f"Remove the weapons rule for '{rule.match}'?")
         if answer != QMessageBox.StandardButton.Yes:
             return
+        playing = self._rule_is_live(rule)
         keeper.remove_rule(rule.match)
         self.server._log(f"[MAP WEAPONS] removed rule '{rule.match}'")
         self._refresh_map_rules()
+        if playing and keeper.config.no_rule == map_weapons.NO_RULE_LEAVE:
+            self._offer_all_yes("The rule for the map being played is removed.",
+                                "the playing map's rule removed")
+        elif playing:
+            keeper.apply_now()   # the map now gets 'maps without a rule'
 
     def _apply_map_rule_now(self):
         if self.map_weapons is not None:
+            if self._busy_switching("Apply now"):
+                return
             self.map_weapons.apply_now()
 
     def _note_manual_weapon_change(self):
@@ -11400,8 +12547,10 @@ class WeaponsTab(QWidget):
         """The authoritative ADMDEF list returned by retail.  Shown unless the grid
         is showing a saved map's rule (then it only keeps the rows in step)."""
         self._live_weapons = list(weapons)
+        self._read_at = time.strftime("%H:%M:%S")
         rule = self._viewed_rule()
         self._render_weapons(self._live_weapons if rule is None else self._rule_entries(rule))
+        self._refresh_grid_source()
 
     def _render_weapons(self, weapons):
         weapons = list(weapons)
@@ -11476,15 +12625,17 @@ class WeaponsTab(QWidget):
         if rule is not None:
             self._edit_rule(rule, {weapon.name: mode}, single=weapon)
             return
-        self._note_manual_weapon_change()
+        def done(_result):
+            # 07 A12: marked as a hand change only once the server took it.
+            self._note_manual_weapon_change()
+            self.server._log(f"ADMDEF {weapon.admdef_id} is now {mode.value}")
+
         submit_admin(
             self,
             lambda: self.server.set_weapon(weapon.admdef_id, mode),
-            lambda _result: self.server._log(
-                f"ADMDEF {weapon.admdef_id} is now {mode.value}"
-            ),
+            done,
             f"Change weapon ADMDEF {weapon.admdef_id}",
-            lambda _message: self.server.refresh_weapons(),
+            lambda _message: when_connected(self.server, self.server.refresh_weapons),
         )
 
     def _set_all_weapons(self, mode):
@@ -11493,15 +12644,16 @@ class WeaponsTab(QWidget):
             self._edit_rule(rule, {w.name: mode for w in self._weapons_by_row}, all_mode=mode)
             self._render_weapons(self._rule_entries(rule))
             return
-        self._note_manual_weapon_change()
+        def done(_result):
+            self._note_manual_weapon_change()   # 07 A12: only once the server took it
+            self.server._log(f"Every weapon is now {mode.value}")
+
         submit_admin(
             self,
             lambda: self.server.set_all_weapons(mode),
-            lambda _result: self.server._log(
-                f"Every weapon is now {mode.value}"
-            ),
+            done,
             "Change every weapon",
-            lambda _message: self.server.refresh_weapons(),
+            lambda _message: when_connected(self.server, self.server.refresh_weapons),
         )
 
 
@@ -12346,6 +13498,10 @@ class MainWindow(QMainWindow):
         self.signals.connected_signal.connect(lambda: self.set_connected(True))
         self.signals.connected_signal.connect(self.chatbot_tab.reset_chat)
         self.signals.connected_signal.connect(self.mods_tab.on_connect)
+        self.signals.connected_signal.connect(lambda: self.missions_tab.set_connected(True))   # review-1215 05 A15
+        self.signals.disconnected_signal.connect(lambda: self.missions_tab.set_connected(False))
+        self.signals.connected_signal.connect(lambda: self.weapons_tab.set_connected(True))   # 07 A4
+        self.signals.disconnected_signal.connect(lambda: self.weapons_tab.set_connected(False))
         self.signals.connected_signal.connect(self.phone_bridge.schedule_publish)
         self.signals.connected_signal.connect(lambda: sounds.play("connect"))
         self.signals.disconnected_signal.connect(lambda: self.set_connected(False, 'Disconnected'))
@@ -12950,6 +14106,15 @@ class MainWindow(QMainWindow):
 
         # Connect MapVoting signals
         self.signals.missions_signal.connect(self.map_voting_tab.on_missions_updated)
+        # review-1215: players' votes end at a map change (08 3.10); one vote at a
+        # time between them and the end-of-match vote (13 #16); the map being
+        # played from the server's memory when it is on this PC (13 #3).
+        self.signals.missions_signal.connect(self.mods_tab.on_missions_updated)
+        self.mods_tab.switch_word = self.chatbot_tab.live_switch_word   # 08 3.9
+        self.map_voting_tab.player_vote_running = self.mods_tab.player_vote_running
+        self.map_voting_tab.loaded_map = lambda: (
+            self.weather_tab.loaded_map()
+            if getattr(self, 'weather_tab', None) is not None else None)
         self.signals.missions_signal.connect(self.spree_tab.on_missions_updated)
         self.signals.settings_signal.connect(self.spree_tab.on_settings_updated)
         self.signals.chat_signal.connect(self.map_voting_tab.on_chat)
@@ -13558,8 +14723,6 @@ class MainWindow(QMainWindow):
                 self.web_led_label.setText(" ● Web: Off ")
                 self.web_led_label.setStyleSheet("font-size: 9pt; color: #555; padding: 2px 8px;")
 
-    def update_status_map(self, text):
-        self.status_map_label.setText(text)
 
     def update_status_time(self, settings):
         """Status bar time left, from GameTime = "remaining/total" minutes."""

@@ -64,10 +64,17 @@ def western_rule():
 
 # ---- matching ----------------------------------------------------------------
 
-def test_rule_matches_the_file_name_in_any_case_and_a_part_of_the_name():
-    rules = [mw.MapRule(match="Mogadishu.bms"), mw.MapRule(match="western")]
+def test_rule_matches_the_exact_file_name_in_any_case_only():
+    """review-1215 (05 B3 / 07): a part of a name no longer matches - MegaCity's
+    rule went to MegaCity2 and MegaCityNoHeli, AS-Villa's to AAS-Villa."""
+    rules = [mw.MapRule(match="Mogadishu.bms"), mw.MapRule(match="western"),
+             mw.MapRule(match="MegaCity.bms"), mw.MapRule(match="AS-Villa.bms")]
     assert mw.rule_for("MOGADISHU.BMS", rules).match == "Mogadishu.bms"
-    assert mw.rule_for("TD-Wild Western Town.bms", rules).match == "western"
+    assert mw.rule_for("mogadishu", rules).match == "Mogadishu.bms"
+    assert mw.rule_for("TD-Wild Western Town.bms", rules) is None
+    assert mw.rule_for("MegaCity2.bms", rules) is None
+    assert mw.rule_for("MegaCityNoHeli.bms", rules) is None
+    assert mw.rule_for("AAS-Villa.bms", rules) is None
     assert mw.rule_for("AS-Doslin.bms", rules) is None
 
 
@@ -87,8 +94,8 @@ def test_game_mode_prefix_keeps_dm_and_td_apart():
     assert mw.rule_for("DM-SulphurCreek.bms", rules).match == "DM-SulphurCreek.bms"
     assert mw.rule_for("TD-SulphurCreek.bms", rules) is None
     assert mw.rule_for("TK-SulphurCreek.bms", rules) is None
-    # a rule saved under the bare name still covers every mode
-    assert mw.rule_for("TD-SulphurCreek.bms", [mw.MapRule(match="SulphurCreek")]).match == "SulphurCreek"
+    # review-1215: a rule saved under a bare name no longer covers other files
+    assert mw.rule_for("TD-SulphurCreek.bms", [mw.MapRule(match="SulphurCreek")]) is None
 
 
 def test_saving_td_leaves_the_dm_rule_alone(tmp_path):
