@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -26,6 +27,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QFrame, QHBoxLayout, QHeaderView
                              QListWidget, QListWidgetItem, QSizePolicy, QTableWidget,
                              QTableWidgetItem, QVBoxLayout, QWidget)
 
+from wolfrat import map_names
 from wolfrat import now_playing as np_
 from wolfrat import vote_rules
 from wolfrat.map_timeline import MapClock
@@ -817,6 +819,27 @@ class NowPlayingTab(QWidget):
         self.time_lbl.setStyleSheet("font-size: 20pt; font-weight: bold; color: %s;"
                                     % ("#ff6040" if low else "#40e040"))
 
+    _CO_PREFIX = re.compile(r"^\s*CO[-_]", re.IGNORECASE)
+    _TRAINING = re.compile(r"^\s*\d\dTR|training", re.IGNORECASE)
+
+    @classmethod
+    def _remote_coop(cls, snapshot: Snapshot, info: dict) -> str:
+        """'Co-op' / 'Training' when the picture is from the admin port only
+        and the map's NAME says so, else ''.  A guess (unverified): the admin
+        port never gives the game type, so this is tabs-maps' shared name check
+        (map_names.looks_coop_or_training: CP01-CP19, '00TR', 'co-op' in the
+        file or title) plus a 'CO-' / 'CO_' file prefix (review 02-now-playing 8:
+        a remote co-op map said 'Joint Ops ahead by 46 kills')."""
+        if snapshot.from_memory:
+            return ""
+        file = str(info.get("map_file") or snapshot.mission or "")
+        title = str(info.get("map_title") or "")
+        if not (map_names.looks_coop_or_training(file, title) or cls._CO_PREFIX.match(file)):
+            return ""
+        if cls._TRAINING.search(file) or title.casefold().startswith("training:"):
+            return "Training"
+        return "Co-op"
+
     @staticmethod
     def _remote_family(snapshot: Snapshot, info: dict):
         """The map file's mode family when the picture is from the admin port
@@ -850,6 +873,17 @@ class NowPlayingTab(QWidget):
     def _score(self, snapshot: Snapshot, info: Optional[dict] = None) -> None:
         mode = snapshot.mode
         family = self._remote_family(snapshot, info or {})
+        coop = self._remote_coop(snapshot, info or {})
+        if coop:
+            # Server on another PC on a co-op / training map: the players are
+            # all on one side against the bots, so no 'ahead by N kills'
+            # (review 02-now-playing 8).  Objectives are read only from the
+            # server's memory, on the server's own PC.
+            self.strip.show_sides({}, "", f"{coop}  -  {np_.plural(len(snapshot.players), 'player')}")
+            self._graph.clear()
+            self.graph.show_points(())
+            self.graph.setVisible(False)
+            return
         if family in (vote_rules.MODE_AS, vote_rules.MODE_TKOTH, vote_rules.MODE_CTF, vote_rules.MODE_FB):
             # Server on another PC on a mode that is not won on kills: the admin
             # port has no zones / hill / flags, so no "ahead by N kills"

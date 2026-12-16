@@ -1939,3 +1939,63 @@ def test_a_history_row_of_the_wrong_kind_does_not_stop_the_page(qtbot, tmp_path,
     assert t.rowCount() == 2
     assert [t.item(1, c).text() for c in range(6)] == ["2026-12-01 20:00", "30", "x", "0", "0", "-"]
     assert [t.item(0, c).text() for c in (0, 3, 4, 5)] == ["", "12", "10", "+20%"]
+
+
+# ---- Round 2 (review 01-10): switched off from outside while the box is ticked ----------
+def _outside_off_panel(qtbot, tmp_path, monkeypatch, elsewhere):
+    p, now, calls, logs = _switchable(qtbot, tmp_path, monkeypatch, {"on": True},
+                                      _loaded(alive=True), elsewhere=elsewhere)
+    # This version's own helper, run by another WolfRAT (its owner stamp) or by this one.
+    monkeypatch.setattr(lc, "managed_elsewhere",
+                        lambda st, **kw: now["elsewhere"] and st.kind in (lc.OLD, lc.ON),
+                        raising=False)
+    monkeypatch.setattr(lc, "stamp_owner", lambda memory, st: None)
+    return p, now, calls, logs
+
+
+def test_another_wolfrat_switching_it_off_unticks_the_box_and_says_so(qtbot, tmp_path, monkeypatch):
+    p, now, calls, logs = _outside_off_panel(qtbot, tmp_path, monkeypatch, elsewhere=True)
+    p.server_tick(_Mem(), writable=True)
+    assert p.on_cb.isChecked() and "run by another WolfRAT" in p.state_lbl.text()
+    now["state"] = lc.State(lc.STOCK)               # that WolfRAT unticked
+    p.server_tick(_Mem(), writable=True)
+    assert not p.on_cb.isChecked()
+    assert "switched off by another WolfRAT" in p.state_lbl.text()
+    assert "Tick the box to put it back on" in p.state_lbl.text()
+    said = [line for line in logs if "switched off by another WolfRAT" in line]
+    assert len(said) == 1
+    assert _saved(tmp_path)["on"] is False
+    p.server_tick(_Mem(), writable=True)            # next poll: no second line, no fight
+    assert len([line for line in logs if "switched off by" in line]) == 1
+    assert "on" not in calls
+
+
+def test_switched_off_under_this_wolfrat_names_no_one_for_sure(qtbot, tmp_path, monkeypatch):
+    p, now, calls, logs = _outside_off_panel(qtbot, tmp_path, monkeypatch, elsewhere=False)
+    p.server_tick(_Mem(), writable=True)
+    assert p.on_cb.isChecked()
+    now["state"] = lc.State(lc.STOCK)               # an admin tool took it out
+    p.server_tick(_Mem(), writable=True)
+    assert not p.on_cb.isChecked()
+    assert "something outside this WolfRAT" in p.state_lbl.text()
+    assert "on" not in calls
+
+
+def test_ticking_again_after_an_outside_switch_off_puts_it_back(qtbot, tmp_path, monkeypatch):
+    p, now, calls, logs = _outside_off_panel(qtbot, tmp_path, monkeypatch, elsewhere=True)
+    p.server_tick(_Mem(), writable=True)
+    now["state"] = lc.State(lc.STOCK)
+    now["elsewhere"] = False
+    p.server_tick(_Mem(), writable=True)
+    p.on_cb.setChecked(True)                        # the owner's click
+    p.server_tick(_Mem(), writable=True)
+    assert calls == ["on"]
+    assert "switched off by" not in p.state_lbl.text()
+
+
+def test_a_new_server_is_not_an_outside_switch_off(qtbot, tmp_path, monkeypatch):
+    p, now, calls, logs = _outside_off_panel(qtbot, tmp_path, monkeypatch, elsewhere=False)
+    p.server_tick(_Mem(), writable=True)
+    now["state"] = lc.State(lc.STOCK)
+    p.server_tick(_Mem2(), writable=True)           # another process: the restart rules apply
+    assert not any("switched off by" in line for line in logs)

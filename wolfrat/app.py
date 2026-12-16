@@ -1575,13 +1575,18 @@ class ServerTab(QWidget):
 class ConsoleTab(QWidget):
     """Console tab - full server log with command input."""
 
-    def __init__(self, server: ServerManager):
+    _PREFS_LABEL = "Console tab settings (wolfrat_console.json)"
+
+    def __init__(self, server: ServerManager, prefs_path=None):
         super().__init__()
         self.server = server
         self._max_lines = 5000
         self._in_flight = None          # the command on its way, until its answer or failure
         self._last_sent = ("", 0.0)    # (text, monotonic time) of the last command sent
+        self._prefs_path = str(prefs_path) if prefs_path else None
         self._build_ui()
+        self._load_prefs()
+        self.better_console_cb.toggled.connect(self._save_prefs)
         # Never stuck greyed out: re-open the box if no answer or failure ever
         # arrives (the admin link answers or fails within ~30 s).
         self._in_flight_timer = QTimer(self)
@@ -1667,6 +1672,21 @@ class ConsoleTab(QWidget):
 
         layout.addLayout(cmd_layout)
 
+    # The Better Console tick is kept between runs (review 03-console 8).
+    def _load_prefs(self):
+        if not self._prefs_path:
+            return
+        data = safe_store.load_data(self._prefs_path, label=self._PREFS_LABEL) or {}
+        better = safe_store.pick(data, "better_console", True, bool, label=self._PREFS_LABEL)
+        self.better_console_cb.setChecked(bool(better))
+
+    def _save_prefs(self, *_args):
+        if not self._prefs_path:
+            return False
+        return safe_store.save(self._prefs_path,
+                               {"better_console": self.better_console_cb.isChecked()},
+                               label=self._PREFS_LABEL)
+
     def log(self, msg: str):
         """Append a log line without flicker."""
         if self.better_console_cb.isChecked():
@@ -1704,6 +1724,9 @@ class ConsoleTab(QWidget):
                           "(a chat line at most 23)."),
         ("non-host range 1-250", "The player number must be 1 to 250 (0 is the server itself)."),
         ("numeric retail id", "Use the player's number (the ID column on the Players tab)."),
+        ("not an admin command once logged in",
+         "QUERY and EVENTLOG are not admin commands: the server only answers with its "
+         "USAGE line. For the game's state use GET GAMESTATE."),
     )
 
     @classmethod
@@ -1760,6 +1783,11 @@ class ConsoleTab(QWidget):
         except ValueError as error:
             self.log(f"Not sent: {self._plain_refusal(str(error))}")
             return
+        if wire_text.changed(cmd):
+            # Curly quotes, long dashes and the like go out as plain ones; say
+            # what was sent (review 2026-12-16 NF3). A character with no byte
+            # at all ('?') was refused above by raw_command.
+            self.log(f"[{cmd}] Note: sent as: {wire_text.fold(cmd)}")
         self._in_flight = cmd
         self._last_sent = (cmd, time.monotonic())
         self.cmd_input.setEnabled(False)
@@ -5816,10 +5844,7 @@ class SettingsTab(QWidget):
             return (mods._vote_enabled, mods._vote_threshold, mods._skip_enabled, mods._skip_threshold)
         cfg = safe_store.peek(self.runtime.path("wolfrat_mods.json"))
         label = "Your moderators and ranks (wolfrat_mods.json)"
-        return (safe_store.pick(cfg, 'vote_enabled', True, bool, label=label),
-                safe_store.pick(cfg, 'vote_threshold', 51, int, lo=51, hi=90, label=label),
-                safe_store.pick(cfg, 'skip_enabled', True, bool, label=label),
-                safe_store.pick(cfg, 'skip_threshold', 51, int, lo=51, hi=90, label=label))
+        return read_vote_settings(cfg, label)
 
     def _save_mods_file(self, kind):
         """Vote / skip changes are saved by the Mods tab with everything else in
@@ -9499,22 +9524,36 @@ class MissionsStore:
         return len(self._data.get('available', []))
 
 
-def votes_needed(total, percent) -> int:
-    """Yes votes a player !vote / !skip needs: at least ``percent`` % of the
-    ``total`` players, rounded up (75 % of 4 = 3).  It was one more than that
-    (int(total * pct / 100) + 1: 75 % of 4 needed all 4; review 06-settings 5).
-    A threshold that is not a number counts as 51 %, and it is held to 51-90
-    as the Settings tab shows it (review 06-settings 4)."""
-    try:
-        pct = int(percent)
-    except (TypeError, ValueError):
-        pct = 51
-    pct = min(90, max(51, pct))
-    try:
-        players = max(0, int(total))
-    except (TypeError, ValueError):
-        players = 0
-    return max(1, -(-players * pct // 100))
+# One rule for the game, the Settings tab and the phone (vote_rules; round 2 NF2).
+votes_needed = vote_rules.votes_needed
+
+
+def read_vote_settings(cfg, label):
+    """(vote on, vote %, skip on, skip %) from wolfrat_mods.json as the owner
+    may have written it (review 06-settings 4): "false" / "no" / 0 = off, "60"
+    = 60, held to 51-90.  Anything else keeps the default (on, 51) with one
+    log line.  The Settings tab and the Mods tab both read it here."""
+    cfg = cfg if isinstance(cfg, dict) else {}
+
+    def switch(key):
+        if key not in cfg:
+            return True
+        value = vote_rules.vote_switch(cfg[key])
+        return safe_store.pick({key: cfg[key] if value is None else value}, key, True, bool,
+                               label=label)
+
+    def percent(key):
+        if key not in cfg:
+            return vote_rules.DEFAULT_VOTE_PERCENT
+        value = vote_rules.vote_percent(cfg[key])
+        return safe_store.pick({key: cfg[key] if value is None else value}, key,
+                               vote_rules.DEFAULT_VOTE_PERCENT, int,
+                               lo=vote_rules.VOTE_PERCENT_MIN, hi=vote_rules.VOTE_PERCENT_MAX,
+                               label=label)
+
+    return (switch('vote_enabled'), percent('vote_threshold'),
+            switch('skip_enabled'), percent('skip_threshold'))
+
 
 class ModsTab(QWidget):
     """Moderator management - assign mods, track their commands."""
@@ -9979,10 +10018,9 @@ class ModsTab(QWidget):
                 f"where a letter was ({', '.join(marked[:5])}). WolfRAT now reads those "
                 f"letters as they are, so their commands are not recognised: remove them on "
                 f"the Mods tab and add them again by their name on the server.")
-        self._vote_enabled = safe_store.pick(cfg, 'vote_enabled', True, bool, label=label)
-        self._vote_threshold = safe_store.pick(cfg, 'vote_threshold', 51, int, lo=51, hi=90, label=label)
-        self._skip_enabled = safe_store.pick(cfg, 'skip_enabled', True, bool, label=label)
-        self._skip_threshold = safe_store.pick(cfg, 'skip_threshold', 51, int, lo=51, hi=90, label=label)
+        # The same reader as the Settings tab (review 06-settings 4).
+        (self._vote_enabled, self._vote_threshold,
+         self._skip_enabled, self._skip_threshold) = read_vote_settings(cfg, label)
 
     def _save_config(self):
         cfg = {**self.roster.to_config(), 'vote_enabled': self._vote_enabled, 'vote_threshold': self._vote_threshold, 'skip_enabled': self._skip_enabled, 'skip_threshold': self._skip_threshold}
@@ -14985,7 +15023,8 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
 
         self.server_tab = ServerTab(self.server, self.signals, self.runtime)
-        self.console_tab = ConsoleTab(self.server)
+        self.console_tab = ConsoleTab(
+            self.server, prefs_path=self.runtime.path("wolfrat_console.json"))
         self.players_tab = PlayersTab(self.server)
         self.missions_tab = MissionsTab(
             self.server, self.missions_store, self.runtime

@@ -430,3 +430,62 @@ class JoinGrace:
         start = decision if decision.fire else self.held
         self.reset()
         return start, None
+
+
+# ---------------------------------------------------------------------------
+# Players' !vote / !skip (Settings tab, Mods tab, the phone): one rule for all
+# (review 06-settings 4 / 5, round 2 NF2).
+
+VOTE_PERCENT_MIN = 51          # the Settings tab's range
+VOTE_PERCENT_MAX = 90
+DEFAULT_VOTE_PERCENT = 51
+
+_PERCENT_TEXT = re.compile(r"\s*(\d{1,3})\s*%?\s*")
+_SWITCH_WORDS = {"true": True, "yes": True, "on": True, "1": True,
+                 "false": False, "no": False, "off": False, "0": False}
+
+
+def vote_percent(value) -> int | None:
+    """A vote threshold as the owner may have written it in wolfrat_mods.json:
+    60, 60.0, "60" or "60%" -> 60, held to the tab's 51-90 (so 100 -> 90 and
+    0 -> 51; on / off is the tick box, not the number).  None when it is not a
+    number at all (the caller uses the default and says so)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if isinstance(value, str):
+        match = _PERCENT_TEXT.fullmatch(value)
+        value = int(match.group(1)) if match else None
+    if not isinstance(value, int):
+        return None
+    return min(VOTE_PERCENT_MAX, max(VOTE_PERCENT_MIN, value))
+
+
+def vote_switch(value) -> bool | None:
+    """A vote on / off value as written: true / false, 1 / 0, "false", "no",
+    "off" ...  None when it is neither (the caller keeps the default and says
+    so).  "false" used to count as ON (any non-bool fell back to the default)."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        return _SWITCH_WORDS.get(value.strip().casefold())
+    return None
+
+
+def votes_needed(total, percent) -> int:
+    """Yes votes a player !vote / !skip needs: at least ``percent`` % of the
+    ``total`` players, rounded up (75 % of 4 = 3).  It was one more than that
+    (int(total * pct / 100) + 1: 75 % of 4 needed all 4; review 06-settings 5).
+    ``percent`` is read as vote_percent reads the file ("60" = 60, held to
+    51-90); not a number = 51."""
+    pct = vote_percent(percent)
+    if pct is None:
+        pct = DEFAULT_VOTE_PERCENT
+    try:
+        players = max(0, int(total))
+    except (TypeError, ValueError):
+        players = 0
+    return max(1, -(-players * pct // 100))

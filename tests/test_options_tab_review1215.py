@@ -246,18 +246,59 @@ def test_dragging_a_threshold_saves_the_mods_file_once(qapp, tmp_path):
     assert saves == [90]
 
 
-# ---- 4: hand-edited vote values (core-files' loader, checked through this tab) ---------
-@pytest.mark.parametrize("text, expected", [
-    ('{"vote_threshold": "60"}', 51), ('{"vote_threshold": 100}', 90), ('{"vote_enabled": "false"}', 51),
-])
-def test_hand_edited_vote_values_never_crash_and_stay_in_range(qapp, tmp_path, text, expected):
+# ---- 4: hand-edited vote values: the Settings tab, the Mods tab and the game agree -----
+# (round 2: "60" used to load as 51 and "false" as ON, and this test pinned that.)
+HAND_EDITED = [
+    # file text,                                   vote on, vote %, skip on, skip %
+    ('{"vote_threshold": "60"}',                      True, 60, True, 51),
+    ('{"vote_threshold": " 60% "}',                  True, 60, True, 51),
+    ('{"vote_threshold": 60.0}',                      True, 60, True, 51),
+    ('{"vote_threshold": 100}',                       True, 90, True, 51),   # held to the tab's 51-90
+    ('{"vote_threshold": 0}',                         True, 51, True, 51),   # on / off is the tick box
+    ('{"vote_threshold": "lots"}',                    True, 51, True, 51),   # not a number: default
+    ('{"vote_enabled": "false"}',                     False, 51, True, 51),
+    ('{"vote_enabled": "no", "skip_enabled": 0}',     False, 51, False, 51),
+    ('{"vote_enabled": "OFF", "skip_enabled": "yes"}', False, 51, True, 51),
+    ('{"vote_enabled": "maybe"}',                     True, 51, True, 51),   # neither: default
+    ('{"skip_threshold": "75", "skip_enabled": false}', True, 51, False, 75),
+]
+
+
+@pytest.mark.parametrize("text, vote_on, vote_at, skip_on, skip_at", HAND_EDITED)
+def test_hand_edited_vote_values_on_the_settings_tab(qapp, tmp_path, text, vote_on, vote_at,
+                                                     skip_on, skip_at):
     (tmp_path / "wolfrat_mods.json").write_text(text, encoding="utf-8")
     _server, tab = make(qapp, tmp_path)
     tab.load_vote_settings()
+    tab.load_skip_settings()
     assert tab._loading is False
-    assert 51 <= tab.vote_threshold_spin.value() <= 90
-    assert tab.vote_threshold_spin.value() == expected
-    assert tab.vote_enabled_cb.isChecked() is True
+    assert tab.vote_enabled_cb.isChecked() is vote_on
+    assert tab.vote_threshold_spin.value() == vote_at
+    assert tab.skip_enabled_cb.isChecked() is skip_on
+    assert tab.skip_threshold_spin.value() == skip_at
+
+
+@pytest.mark.parametrize("text, vote_on, vote_at, skip_on, skip_at", HAND_EDITED)
+def test_hand_edited_vote_values_in_the_game(qapp, tmp_path, text, vote_on, vote_at,
+                                             skip_on, skip_at):
+    from wolfrat import app as app_module
+    from wolfrat.runtime import DesktopRuntime
+    rt = DesktopRuntime.isolated(str(tmp_path))
+    (tmp_path / "wolfrat_mods.json").write_text(text, encoding="utf-8")
+
+    class Server:
+        players, missions, mission_entries = [], [], []
+
+        def _log(self, _msg):
+            pass
+
+    mods = app_module.ModsTab(Server(), app_module.MissionsStore(rt), rt)
+    keep.append(mods)
+    assert (mods._vote_enabled, mods._vote_threshold,
+            mods._skip_enabled, mods._skip_threshold) == (vote_on, vote_at, skip_on, skip_at)
+    # The number the game asks for is the number the tab shows.
+    assert app_module.votes_needed(10, mods._vote_threshold) == \
+        app_module.votes_needed(10, vote_at)
 
 
 # ---- 5: the threshold sum -----------------------------------------------------------
@@ -269,5 +310,10 @@ def test_votes_needed_is_at_least_the_percentage_rounded_up():
     assert votes_needed(10, 51) == 6
     assert votes_needed(0, 51) == 1
     assert votes_needed(10, "60") == 6          # a hand-edited text value
+    assert votes_needed(10, "60%") == 6
     assert votes_needed(10, 100) == 9            # held to 90 %, as the tab shows
+    assert votes_needed(10, 0) == 6              # held to 51 %
     assert votes_needed(10, None) == 6
+    assert votes_needed(10, True) == 6           # a tick, not a number
+    from wolfrat import vote_rules
+    assert votes_needed is vote_rules.votes_needed   # one rule (the phone uses it too)

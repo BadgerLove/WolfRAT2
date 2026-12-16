@@ -35,6 +35,7 @@ from wolfrat import coop_guard
 from wolfrat import lag_comp
 from wolfrat import manual_mode
 from wolfrat import sky
+from wolfrat import vote_rules
 from wolfrat import weather
 from wolfrat import web_map_lists
 from wolfrat import web_state
@@ -791,13 +792,22 @@ class PhoneBridge(QObject):
             left = timer.remainingTime()
             return None if left < 0 else (left + 999) // 1000
 
+        def counted(voters):
+            # Only voters still on the server count, as in the game (round 2
+            # NF2; ModsTab._on_server, 08 3.12).
+            on_server = getattr(mods, "_on_server", None)
+            try:
+                return len(on_server(voters)) if callable(on_server) else len(voters)
+            except Exception:
+                return len(voters)
+
         if mods is not None and getattr(mods, "_vote_active", False):
             return {
                 "kind": "map",
                 "active": True,
                 "map": mods._vote_map_name,
-                "votes": len(mods._vote_voters),
-                "needed": int(mods._vote_total * mods._vote_threshold / 100) + 1,
+                "votes": counted(mods._vote_voters),
+                "needed": vote_rules.votes_needed(mods._vote_total, mods._vote_threshold),
                 "seconds_left": seconds(mods._vote_timer),
             }
         if mods is not None and getattr(mods, "_skip_active", False):
@@ -805,8 +815,8 @@ class PhoneBridge(QObject):
                 "kind": "skip",
                 "active": True,
                 "map": None,
-                "votes": len(mods._skip_voters),
-                "needed": int(mods._skip_total * mods._skip_threshold / 100) + 1,
+                "votes": counted(mods._skip_voters),
+                "needed": vote_rules.votes_needed(mods._skip_total, mods._skip_threshold),
                 "seconds_left": seconds(mods._skip_timer),
             }
         if voting is not None and getattr(voting, "_vote_stage", "") == "voting":

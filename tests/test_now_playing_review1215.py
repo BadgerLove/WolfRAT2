@@ -149,6 +149,35 @@ def test_remote_advance_and_secure_is_not_scored_by_kills(qapp):
     assert tab.time_lbl.text() == "12 min"
 
 
+# Round 2 (02-8): the verifier's maps, CO-NightRaid.npj and the stock CP08.BMS, said
+# "Joint Ops ahead by 46 kills".
+@pytest.mark.parametrize("map_file, title, shown", [
+    ("CO-NightRaid.npj", "", "Co-op"),
+    ("CP08.BMS", "Operation: Something", "Co-op"),
+    ("Jungle_Coop.bms", "", "Co-op"),
+    ("Harbour.bms", "Harbour Co-op", "Co-op"),
+    ("03TR.BMS", "Training: Weapons", "Training"),
+])
+def test_remote_co_op_is_not_scored_by_kills(qapp, map_file, title, shown):
+    info = {"connected": True, "map_file": map_file, "map_title": title,
+            "left_min": 0, "limit_min": 30}
+    tab = make_tab(qapp, reader=Reader(), server_info=lambda: dict(info))
+    tab.on_players([{"name": "Mako", "team": "1", "kills": "46"},
+                    {"name": "Ham", "team": "1", "kills": "3"}])
+    tab.refresh()
+    assert "ahead" not in tab.strip._solo.lower() and tab.strip._headline == ""
+    assert tab.strip._solo.startswith(shown) and "2 players" in tab.strip._solo
+    assert not tab.graph.isVisible()
+
+
+def test_a_remote_team_map_still_gets_its_kills_headline(qapp):
+    info = {"connected": True, "map_file": "TDM-Spanaird.bms", "left_min": 12, "limit_min": 30}
+    tab = make_tab(qapp, reader=Reader(), server_info=lambda: dict(info))
+    tab.on_players([{"name": "A", "team": "1", "kills": "40"}, {"name": "B", "team": "2", "kills": "1"}])
+    tab.refresh()
+    assert "Co-op" not in tab.strip._solo
+
+
 # ---- 9: map clock put back ----------------------------------------------------------
 def test_map_clock_survives_the_pc_clock_going_back():
     clock = MapClock()

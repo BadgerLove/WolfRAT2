@@ -380,6 +380,7 @@ class LagCompPanel(QWidget):
         self._takeover = False          # the admin ticked the box: take it over even then
         self._elsewhere = False         # another running WolfRAT runs the helper that is on
         self._held_logged = False       # "leaves it alone" is logged once, not every poll
+        self._outside_off = ""          # "switched off by another WolfRAT ..." (01-10)
         self._partial_logged = False    # so is "a switch did not finish"
         self._pid: Optional[int] = None
         self._state: Optional[lc.State] = None
@@ -714,6 +715,7 @@ class LagCompPanel(QWidget):
         if self._updating:
             return
         self._wish_on = bool(on)
+        self._outside_off = ""
         self._takeover = bool(on)       # a deliberate click, not WolfRAT acting by itself
         self._dirty = True
         self._retry_at = 0.0
@@ -848,7 +850,28 @@ class LagCompPanel(QWidget):
         except lc.LagCompError as exc:
             self.state_lbl.setText("⚠ " + str(exc))
             return
+        was = None if new_server else self._state
+        was_elsewhere = self._elsewhere
         self._elsewhere = self._run_elsewhere(state)
+        if new_server or _running(state):
+            self._outside_off = ""
+        if (was is not None and _running(was) and not _running(state)
+                and state.kind != lc.FOREIGN and self._wish_on and not self._dirty):
+            # Switched off from outside while the box here was ticked (review
+            # 01-10): another WolfRAT that ran it unticked, or an admin tool took
+            # it out. The box used to stay ticked over 'Off', with no line.
+            who = ("another WolfRAT" if was_elsewhere
+                   else "something outside this WolfRAT (another WolfRAT or an admin tool)")
+            self._wish_on = False
+            self._takeover = False
+            self._retry_at = 0.0
+            self._failed_text = ""
+            self._save()
+            self._show_wish()
+            self._outside_off = ("⚪ Off - switched off by " + who + " at "
+                                 + time.strftime("%H:%M") + ". Tick the box to put it back on.")
+            self._log("Lag compensation: switched off by " + who
+                      + " - the box here is unticked. Tick it to put it back on.")
         if new_server and self._wish_on and not state.on and not self._dirty:
             if state.kind == lc.OLD:
                 # On already, from another WolfRAT version's helper: the server
@@ -1055,7 +1078,7 @@ class LagCompPanel(QWidget):
                 text = ("\U0001F7E1 On, from another WolfRAT version. Tick the box to run "
                         "it from this one (the numbers start again).")
         else:
-            text = "⚪ Off - normal JO hits."
+            text = self._outside_off or "⚪ Off - normal JO hits."
         self.state_lbl.setText(text)
 
     # ------------------------------------------------------------- !mycomp

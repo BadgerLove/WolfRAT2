@@ -922,7 +922,16 @@ def raw_command(text: str) -> CommandSpec:
     ``AdminCommands`` instead; this exists only for an explicit raw console.
     """
 
-    # Typed by the owner: curly quotes and the like become plain ones.
+    # Typed by the owner: curly quotes and the like become plain ones, but a
+    # character the game has no byte for at all would go out as '?' with
+    # nobody told: refused, as v2.10.44 did (review 2026-12-16 NF3).
+    lost = [ch for ch in dict.fromkeys(str(text or ""))
+            if ch != "?" and wire_text.fold(ch) == "?"]
+    if lost:
+        shown = " ".join(lost[:6]) + (" ..." if len(lost) > 6 else "")
+        raise ValueError(
+            f"the game has no letter for {shown}: it would go out as '?'"
+        )
     text = _validate_wire_text(wire_text.fold(text).strip())
     upper = " ".join(text.upper().split())
     tokens = upper.split()
@@ -930,6 +939,15 @@ def raw_command(text: str) -> CommandSpec:
         raise ValueError("raw command cannot be empty")
     if tokens[0] in {"QUIT", "PETERRABBIT"}:
         raise ValueError(f"{tokens[0]} is not safe on a managed session")
+    if tokens[0] in {"QUERY", "EVENTLOG"}:
+        # Not admin commands (review 03-console 11). QUERY is answered only
+        # BEFORE login, as the login packet (CAdminServer_HandleLogin
+        # @0x405870, Kong.c L40009); CAdminServer_DispatchCommand @0x406720
+        # (L40587-40750) has no QUERY or EVENTLOG branch, so after login both
+        # get only the USAGE line. EVENTLOG is nowhere in the exe.
+        raise ValueError(
+            f"{tokens[0]} is not an admin command once logged in"
+        )
     if tokens[0] == "GOTO":
         raise ValueError(
             "GOTO is blocked; use the typed mission-cycle operation"
@@ -1077,8 +1095,6 @@ def raw_command(text: str) -> CommandSpec:
         "MISSION AVAILABLE",
         "WEAPON LIST",
         "CHAT GET",
-        "QUERY",
-        "EVENTLOG",
     }
     return _spec(
         text,
