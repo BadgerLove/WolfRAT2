@@ -136,6 +136,7 @@ class FirstBloodMemory:
         self._seen: dict = {}            # slot -> _Seen at the last poll
         self._deaths: dict = {}          # victim slot -> _Death not yet matched to a kill
         self._teamkills: dict = {}       # killer slot -> KOTH team kills its kills counter will show
+        self._waited: set = set()        # KOTH: slots whose unmatched gain already waited one read
         self._counting = False           # a first look has been taken
         self._new_map = False            # counting starts from 0 once the map is running
         self._pid = None
@@ -147,6 +148,7 @@ class FirstBloodMemory:
         started at 0 when it loaded, so kills already there are this map's (a
         poll during the old map's round-over wait counts nothing)."""
         self._seen, self._deaths, self._teamkills = {}, {}, {}
+        self._waited = set()
         self._counting = False
         self._new_map = new_map
 
@@ -238,9 +240,10 @@ class FirstBloodMemory:
             else:
                 self._seen = dict(rows)
             self._new_map = False
-        before, self._seen = self._seen, rows
+        before, self._seen = self._seen, dict(rows)
         self._note_deaths(mem, rows, before, now)
         found = []
+        koth = None                              # decided only when a gain has no victim yet
         for slot, row in rows.items():
             last = before.get(slot)
             if last is None or last.name != row.name:
@@ -257,6 +260,18 @@ class FirstBloodMemory:
                 continue                         # Keep Stats gave them their score back
             mine = sorted(((victim, death) for victim, death in self._deaths.items()
                            if death.killer == slot), key=lambda item: item[1].clock)[:gained]
+            if not mine and slot not in self._waited:
+                if koth is None:
+                    koth = self._koth_teams(mem, rows)
+                if koth:
+                    # King of the Hill: the counter moved but no victim's death
+                    # has been read yet; it may be a team kill whose death comes
+                    # in the next read (the two "can fall either side of a read").
+                    # Wait one read, as the kill feed does (round 2, verify K1).
+                    self._waited.add(slot)
+                    self._seen[slot] = last
+                    continue
+            self._waited.discard(slot)
             for victim, _death in mine:
                 del self._deaths[victim]
             first = mine[0][1] if mine else None
@@ -265,6 +280,8 @@ class FirstBloodMemory:
         self._deaths = {v: d for v, d in self._deaths.items()
                         if now - d.seen < DEATH_KEEP_SECONDS and v in rows}
         self._teamkills = {k: n for k, n in self._teamkills.items() if n > 0 and k in rows}
+        self._waited &= {slot for slot, seen in self._seen.items()
+                         if slot in rows and seen is not rows[slot]}
         # In the order they happened.  Kills with no clock (a bot, a victim who left)
         # go after: the server keeps no time for them, so their order is slot order.
         found.sort(key=lambda k: (k.clock is None, k.clock or 0, k.slot))
@@ -290,6 +307,20 @@ class FirstBloodMemory:
                                 struct.unpack_from("<i", head, KILLS_OFFSET)[0],
                                 _u32(mem, address + DEATH_CLOCK_OFFSET))
         return rows
+
+    @staticmethod
+    def _koth_teams(mem, rows: dict) -> bool:
+        """King of the Hill played by two teams: the engine counts a team kill
+        as a kill there (game_modes.engine_has_no_teams)."""
+        from wolfrat import game_modes
+        try:
+            game_type = _u32(mem, GAME_TYPE_VA)
+        except Exception:
+            return False
+        if not game_modes.engine_has_no_teams(game_type):
+            return False
+        return game_modes.round_has_teams(game_type, mem, [r.entity for r in rows.values()],
+                                          TEAM_OFFSET)
 
     def _note_deaths(self, mem, rows: dict, before: dict, now: float) -> None:
         """Every player who died since the last poll and was killed by an enemy

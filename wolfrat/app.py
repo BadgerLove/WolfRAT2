@@ -680,17 +680,64 @@ def _show_text_warning(label, text):
     label.setVisible(bool(problem))
 
 
-_CONNECTION_TROUBLE = ("not connected", "connection", "timed out", "timeout",
-                       "session", "closed", "disconnect", "not sent: connection")
+# What a failed line means (review 2026-12-15 round 2, verify/chat V1).
+UNSENT = "unsent"          # provably never left WolfRAT: safe to send again
+MAYBE_SENT = "maybe"       # in flight when the answer was late or the link dropped:
+                           # it may well be on players' screens - never sent again
+REFUSED = "refused"        # the server or the check before it said no
+HELD = "held"              # Manual mode
+
+# Errors raised BEFORE a line is handed to the server: admin_session's
+# RequestNotSentError ("not sent: ...", "session is closed"; core-link), and
+# protocol's "not connected to a retail admin session" (_require_session).
+_NEVER_SENT = ("not sent", "not connected", "session is closed")
+# A line in flight when the link failed (admin_session: TimeoutError "timed
+# out: ...", ConnectionError "retail server closed ...", transport errors).
+_IN_FLIGHT = ("timed out", "timeout", "closed", "connection", "disconnect",
+              "outstanding", "reset", "broken pipe", "aborted", "transport")
+
+
+class SendFailure(str):
+    """A failed line's reason (what the owner reads) with its verdict."""
+
+    def __new__(cls, text, outcome):
+        obj = super().__new__(cls, text)
+        obj.outcome = outcome
+        return obj
+
+
+def send_outcome(reason, context="") -> str:
+    """UNSENT / MAYBE_SENT / REFUSED / HELD for a failed line.
+
+    Only the error itself is read: the dispatcher reports "<context> failed:
+    <error>" and a welcome's context holds the player's name ('SessionKiller'
+    made a refusal look like a lost link).  Words are matched only at the
+    start of the error for 'never sent'."""
+    known = getattr(reason, "outcome", None)
+    if known:
+        return known
+    text = str(reason or "")
+    if context:
+        if text.startswith(f"{context} rejected: "):
+            return REFUSED
+        prefix = f"{context} failed: "
+        if text.startswith(prefix):
+            text = text[len(prefix):]
+    low = text.strip().lower()
+    if low.startswith("held"):
+        return HELD
+    if low.startswith(_NEVER_SENT):
+        return UNSENT
+    if any(word in low for word in _IN_FLIGHT):
+        return MAYBE_SENT
+    return REFUSED
 
 
 def connection_trouble(reason) -> bool:
-    """True when a failed send failed for the link (map change, dropped
-    connection), not because the line itself was refused: worth sending again."""
-    text = str(reason or "").lower()
-    if text.startswith("held"):
-        return False
-    return any(word in text for word in _CONNECTION_TROUBLE)
+    """True only when the line provably never left (send it again).  A late
+    answer or a drop mid-answer is NOT trouble here: the line may have been
+    shown, and sending it again showed it twice (verify/chat V1)."""
+    return send_outcome(reason) == UNSENT
 
 
 def say_public(
@@ -726,22 +773,24 @@ def say_public(
     line was sent or queued, False when it was held or refused at once.
     """
 
-    def failed(reason):
+    def failed(reason, outcome=None):
         if on_failed is not None:
+            text = str(reason)
+            verdict = outcome or send_outcome(text, context)
             try:
-                on_failed(str(reason))
+                on_failed(SendFailure(text, verdict))
             except Exception as error:
                 wire_log(f"[CHAT] {context}: on_failed raised {error}")
 
     if manual_mode.held(context, by_hand=by_hand, exempt=exempt):
-        failed("held: Manual mode")
+        failed("held: Manual mode", HELD)
         return False
     keep = tone is chat_out.KEEP
     line = chat_out.coloured(text, tone)
     if not chat_markup.visible(line).strip():
         reason = "nothing to say (the line is empty)"
         wire_log(f"[CHAT] {context}: not sent, {reason}")
-        failed(reason)
+        failed(reason, REFUSED)
         return False
     if not keep:
         sent = chat_out.route.to_everyone(line, about)
@@ -761,7 +810,7 @@ def say_public(
             target._log(f"{context} not sent: {error}")
         except Exception:
             pass
-        failed(error)
+        failed(error, REFUSED)
         return False
     submit_admin(
         owner,
@@ -7242,11 +7291,18 @@ class MessagesTab(QWidget):
         """One line the server (or the check before it) refused must not stop
         the rotation for good (review 2026-12-15, 09 #1): move on to the next
         line.  Only a lost connection tries the same line again next time."""
-        reason = str(reason)
-        retry = connection_trouble(reason)
-        self.log_text.append(
-            f"[{time.strftime('%H:%M:%S')}] RECURRING not sent: {message} - {reason}"
-            + (" (tried again when connected)" if retry else ""))
+        outcome = send_outcome(reason)
+        retry = outcome == UNSENT
+        if outcome == MAYBE_SENT:
+            # In flight when the answer was late / the link dropped: it may
+            # be on screen.  Counted as sent, never repeated (verify V1b).
+            self.log_text.append(
+                f"[{time.strftime('%H:%M:%S')}] RECURRING (no answer, may have been shown): "
+                f"{message} - {reason}")
+        else:
+            self.log_text.append(
+                f"[{time.strftime('%H:%M:%S')}] RECURRING not sent: {message} - {reason}"
+                + (" (tried again when connected)" if retry else ""))
         if retry and self._recurring_timer.isActive():
             self._recurring_waiting = True          # once, on the next player list
         if not retry:
@@ -7511,10 +7567,20 @@ class MessagesTab(QWidget):
         """Not welcomed: never marked as seen.  A lost connection (map change)
         tries again on a later player list (for 10 minutes); a refused text is
         not tried again until WolfRAT restarts (so a bad text cannot repeat
-        every 5 s)."""
+        every 5 s).  A line in flight when the answer was late or the link
+        dropped may be on screen: counted as welcomed, never sent again
+        (round 2, verify V1: 5 copies of one welcome)."""
+        outcome = send_outcome(reason)
         reason = str(reason)
         self._welcome_pending.discard(name)
-        if connection_trouble(reason):
+        if outcome == MAYBE_SENT:
+            self._mark_seen(name)
+            self._save_config()
+            self._welcome_row(f"{name} (no answer from the server - probably shown, not repeated)")
+            self.log_text.append(
+                f"[{time.strftime('%H:%M:%S')}] WELCOME probably sent: {name} - {reason}")
+            return
+        if outcome == UNSENT:
             self._welcome_retry.setdefault(name, self._join_clock())
         else:
             self._welcome_refused.add(name)
@@ -8002,7 +8068,7 @@ class SpreeTab(QWidget):
     def _toggle_spree(self, state):
         self._spree_enabled = (state == 2)
         self._save_config()
-        if self._spree_enabled or self._spree_end_enabled:
+        if self._feed_wanted():
             self._start_end_watch(new_map=False)
         else:
             self._stop_end_watch()
@@ -8012,6 +8078,10 @@ class SpreeTab(QWidget):
         self._save_config()
         if self._first_blood_enabled and self._first_blood_ready:
             self._start_memory_watch(new_map=False)
+        if self._feed_wanted():
+            self._start_end_watch(new_map=False)
+        else:
+            self._stop_end_watch()
 
     def _stats_toggled(self, on):
         self.messages_tab.set_stats_tracking(on)
@@ -8133,7 +8203,7 @@ class SpreeTab(QWidget):
         about.setStyleSheet("color: #6a6a30; font-size: 8pt;")
         box.addWidget(about)
         self._show_spree_end_preview()
-        if self._spree_end_enabled or self._spree_enabled:
+        if self._feed_wanted():
             self._start_end_watch(new_map=False)
         return group
 
@@ -8150,7 +8220,7 @@ class SpreeTab(QWidget):
     def _toggle_spree_end(self, on):
         self._spree_end_enabled = bool(on)
         self._save_config()
-        if self._spree_end_enabled or self._spree_enabled:
+        if self._feed_wanted():
             self._start_end_watch(new_map=False)
         else:
             self._stop_end_watch()
@@ -8589,7 +8659,17 @@ class SpreeTab(QWidget):
                 continue
             if name:
                 current[name] = (team, kills)
-        if self._tdm_totals is None:
+        # Players still on the same team whose kills went DOWN: a new round
+        # (the first list after a map change can still carry the old map's
+        # scores, score_lead's docstring), not a leaver.  When most of those
+        # who had kills dropped, the base is taken again from the list
+        # (round 2, verify V2: the totals only ever grew).
+        had = [n for n, (team, kills) in current.items()
+               if n in self._tdm_last and self._tdm_last[n][0] == team and self._tdm_last[n][1] > 0]
+        fell = [n for n in had if current[n][1] < self._tdm_last[n][1]]
+        rebase = (self._tdm_totals is None or self._new_map_since is not None
+                  or (had and len(fell) * 2 >= len(had)))
+        if rebase:
             self._tdm_totals = score_lead.team_kills(players)
         else:
             for name, (team, kills) in current.items():
@@ -8742,6 +8822,11 @@ class SpreeTab(QWidget):
             if (not prev or prev.get('name') != str(p.get('name', '')).strip()
                     or prev['kills'] + prev['deaths'] <= 0):
                 continue
+            if prev.get('team') not in (None, '') and prev['team'] != str(p.get('team', '')):
+                # Changed side: the game zeroes his record (Server_ChangeEntityTeam
+                # @0x518D70, keep_stats.py docstring) - a Mix, not a new round
+                # (round 2, verify V3: a second first blood mid-round).
+                continue
             try:
                 k_val, d_val = p.get('kills', '0'), p.get('deaths', '0')
                 now = (int(k_val) if k_val != '-' else 0) + (int(d_val) if d_val != '-' else 0)
@@ -8773,7 +8858,10 @@ class SpreeTab(QWidget):
     def check_sprees(self, players):
         kd_enabled = self.messages_tab._kd_enabled
         self._note_players(players)
-        if not self._spree_enabled and not kd_enabled and not self._spree_end_enabled:
+        if (not self._spree_enabled and not kd_enabled and not self._spree_end_enabled
+                and not self._first_blood_enabled):
+            # First blood alone still needs the list (round 2, verify V5: an
+            # owner with only First blood ticked got none from the list).
             return
 
         # The same map again with WolfRAT not reading the server's memory: the
@@ -8824,28 +8912,34 @@ class SpreeTab(QWidget):
             except ValueError:
                 continue
             present.add(pid)
+            team = str(p.get('team', ''))
             known = self._player_stats.get(pid)
             if known is not None and known.get('name') and known['name'] != name:
                 # Another player in this slot (or a new name): his own count
                 # from what he has now; the old streak is not his (10 #7).
-                self._player_stats[pid] = {'kills': kills, 'deaths': deaths, 'streak': 0, 'name': name}
+                self._player_stats[pid] = {'kills': kills, 'deaths': deaths, 'streak': 0, 'name': name,
+                                           'team': team}
                 kd_add(name, kills, deaths, 0)
                 continue
 
             if self._stats_restored_until.get(name, 0) > time.time():
-                self._player_stats[pid] = {'kills': kills, 'deaths': deaths, 'streak': 0, 'name': name}
+                self._player_stats[pid] = {'kills': kills, 'deaths': deaths, 'streak': 0, 'name': name,
+                                           'team': team}
                 continue
 
             if pid not in self._player_stats and fresh_map:
-                self._player_stats[pid] = {'kills': 0, 'deaths': 0, 'streak': 0, 'name': name}
+                self._player_stats[pid] = {'kills': 0, 'deaths': 0, 'streak': 0, 'name': name,
+                                           'team': team}
 
             if pid not in self._player_stats:
-                self._player_stats[pid] = {'kills': kills, 'deaths': deaths, 'streak': 0, 'name': name}
+                self._player_stats[pid] = {'kills': kills, 'deaths': deaths, 'streak': 0, 'name': name,
+                                           'team': team}
                 kd_add(name, kills, deaths, 0)
                 continue
 
             prev = self._player_stats[pid]
             prev['name'] = name
+            prev['team'] = team
 
             # First blood: ANY kill counts, also one in the same list as the
             # killer's own death - a trade, or a satchel that kills its owner too
@@ -9036,10 +9130,15 @@ class SpreeTab(QWidget):
             return
         self._say("SPREE ENDED", [line], "Announce spree ended", first=name, priority=0)
 
+    def _feed_wanted(self):
+        """The kill feed runs for sprees, "spree ended", and first blood (its
+        round-end latch is how the same map again is seen, verify V5)."""
+        return self._spree_end_enabled or self._spree_enabled or self._first_blood_enabled
+
     def _start_end_watch(self, new_map):
-        """Read kills from the server's memory while sprees or "spree ended" are
-        on.  ``new_map``: a map change seen in the mission list."""
-        if not self._spree_end_enabled and not self._spree_enabled:
+        """Read kills from the server's memory while sprees, "spree ended" or
+        first blood are on.  ``new_map``: a map change seen in the mission list."""
+        if not self._feed_wanted():
             return
         if self._end_timer.isActive():
             if new_map and self._feed_live:
@@ -9082,7 +9181,7 @@ class SpreeTab(QWidget):
     def _feed_tick(self):
         """Twice a second while sprees or "spree ended" are on: every kill and
         death since the last read, in the order they happened (kill_feed_memory)."""
-        if not self._spree_end_enabled and not self._spree_enabled:
+        if not self._feed_wanted():
             self._stop_end_watch()
             return
         # No 'skip' here: Keep Stats' restored() rebases the memory readers
@@ -9189,6 +9288,7 @@ class SpreeTab(QWidget):
             self._fb_store.announced(current, name)
 
     def _first_blood_sent(self, message, name=""):
+        self._note_said()          # never held back, but counted (round 2, verify V4)
         self._first_blood_pending = False
         self._first_blood_ready = False
         self._remember_first_blood(name)
@@ -9202,8 +9302,16 @@ class SpreeTab(QWidget):
         blood for this round."""
         self._first_blood_pending = False
         self._first_blood_ready = False
+        outcome = send_outcome(reason)
         reason = str(reason)
-        if connection_trouble(reason) and not self._fb_retried:
+        if outcome == MAYBE_SENT:
+            # In flight: probably shown.  Said once, never twice (verify S2).
+            self._remember_first_blood(name)
+            self.log_text.append(
+                f"[{time.strftime('%H:%M:%S')}] FIRST BLOOD ({name}): no answer from the "
+                f"server - probably shown, not repeated ({reason})")
+            return
+        if outcome == UNSENT and not self._fb_retried:
             self._fb_retried = True
             round_now = self._round
             schedule_once(self, self.FIRST_BLOOD_RETRY_MS,
