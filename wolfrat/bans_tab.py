@@ -639,15 +639,15 @@ class BansTab(QWidget):
                 pass
         for event in self._zone_watch.update(self.zones, self._positions, teams):
             if isinstance(event, zone_rules.LeadEvent):
-                self.log(f"{zone_rules.team_name(event.team)} now lead {event.owned}-{event.total - event.owned}")
+                self._log_zone(f"{zone_rules.team_name(event.team)} now lead {event.owned}-{event.total - event.owned}")
             else:
-                self.log(f"{zone_rules.team_name(event.team)} took {event.name}"
-                         + (f" ({event.player})" if event.player else "") + (" - first zone of the map" if event.first else ""))
+                self._log_zone(f"{zone_rules.team_name(event.team)} took {event.name}"
+                               + (f" ({event.player})" if event.player else "") + (" - first zone of the map" if event.first else ""))
             if self.zone_capture is not None:
                 try:
                     self.zone_capture(event)
                 except Exception as exc:
-                    self.log(f"Capture announcement failed: {exc}")
+                    self._log_zone(f"Capture announcement failed: {exc}")
 
     def _objective_tick(self) -> None:
         """A zone, a flag or the hill changing hands, for the phone page's bell.
@@ -657,7 +657,7 @@ class BansTab(QWidget):
                                                   self.team_caps, self.cap_goals, self.hill)
         except Exception as exc:
             self._objective_watch.reset()
-            self.log(f"Zone and flag alerts: {exc}")
+            self._log_zone(f"Zone and flag alerts: {exc}")
             return
         if self.on_objective_event is None:
             return
@@ -665,7 +665,7 @@ class BansTab(QWidget):
             try:
                 self.on_objective_event(kind, text)
             except Exception as exc:
-                self.log(f"Alert not shown ({text}): {exc}")
+                self._log_zone(f"Alert not shown ({text}): {exc}")
 
     def _build_checks_page(self):
         page = QWidget()
@@ -1120,26 +1120,15 @@ class BansTab(QWidget):
         kept = getattr(self, "_kept_online", None)
         return kept.picked() if kept is not None else None
 
-    BAN_QUESTIONS = {
-        KIND_NAME: "Ban the name {name}? They are removed from the server.",
-        KIND_IP: "Ban {name}'s address? They are removed from the server.",
-        "both": "Ban {name}? Their name and address go on the ban list and they are "
-                "removed from the server.",
-    }
-
     def _ban_selected(self, kind):
+        # Acts at once, no 'are you sure?' (Dale 2026-12-16: "if I want to kill
+        # somebody, I just want it to kill them"), as in 2.10.44.  The picked
+        # player is still kept by slot + name across the refresh.
         player = self._selected_online()
         if player is None:
             self.log("Pick a player in the 'On the server now' table first.")
             return
         name = str(player.get("name", ""))
-        question = self.BAN_QUESTIONS.get(kind, self.BAN_QUESTIONS["both"]).format(name=name)
-        if not table_selection.confirm(self, "Ban player", question):
-            return
-        if not self._kept_online.still_there(player):
-            # The list refreshed while the question was open.
-            self.log(f"{name} has left the server. Nothing was banned.")
-            return
         added = self.ban_now(name, reason=self.online_reason.text().strip(), kind=kind,
                              expiry=self._expiry_code(self.online_expiry))
         if added:
@@ -1301,10 +1290,7 @@ class BansTab(QWidget):
         rec = self._kept_history.picked()
         if rec is None:
             return
-        question = (f"Ban the name {rec.name}?" if kind == KIND_NAME
-                    else f"Ban {rec.name}'s last address?")
-        if not table_selection.confirm(self, "Ban player", question):
-            return
+        # Acts at once, no 'are you sure?' (Dale 2026-12-16).
         self.ban_now(rec.name, reason="from player history", kind=kind)
 
     # ---- tables -------------------------------------------------------------------
@@ -1452,8 +1438,19 @@ class BansTab(QWidget):
             self._refresh_history()
 
     def log(self, text: str) -> None:
+        self._log_line(text, self._log_out)
+
+    # Where zone / flag lines go in WolfRAT's own log (app.py sets it: a
+    # '[ZONES]' tag, not '[BANS]'; the zone watcher only lives on this tab
+    # because it shares the memory reader).  None = the tab's own log.
+    zone_log: Optional[Callable[[str], None]] = None
+
+    def _log_zone(self, text: str) -> None:
+        self._log_line(text, self.zone_log or self._log_out)
+
+    def _log_line(self, text: str, out) -> None:
         stamp = time.strftime("%H:%M:%S", time.localtime(self._clock()))
         log_text = getattr(self, "log_text", None)
         if log_text is not None:          # not built yet while the pages are being made
             log_text.appendPlainText(f"[{stamp}] {text}")
-        self._log_out(text)
+        out(text)

@@ -10,6 +10,7 @@ import re
 import html as _html
 import time
 import random
+import contextlib
 import dataclasses
 import threading
 from PyQt6.QtWidgets import (
@@ -2121,15 +2122,6 @@ class PlayersTab(QWidget):
         balance_page_layout.addWidget(balance_group)
         balance_page_layout.addStretch(1)
 
-    # Actions that ask first, naming the player (review 2026-12-15 pattern 12).
-    CONFIRM = {
-        "punt": ("Kick player", "Kick {name} off the server?"),
-        "ban": ("Ban player", "Ban {name}? Their name and address go on the ban list "
-                "and they are removed from the server."),
-        "kill": ("Kill player", "Kill {name}?"),
-        "zero": ("Zero score", "Set {name}'s score to zero?"),
-    }
-
     def _get_selected_player_target(self):
         # The picked player in the newest list (kept by slot + name across
         # refreshes), never 'whoever is in that row now'.
@@ -2155,17 +2147,11 @@ class PlayersTab(QWidget):
 
         msg = self.msg_input.text().strip()
         display = player_target.name or str(player_target.server_id)
-
-        if action in self.CONFIRM:
-            title, question = self.CONFIRM[action]
-            if not table_selection.confirm(self, title, question.format(name=display)):
-                return
-            # The list kept refreshing while the question was open.
-            if not self._kept.still_there(player_target):
-                QMessageBox.information(
-                    self, title, f"{display} has left the server. Nothing was done."
-                )
-                return
+        # Kick, Ban, Kill, Zero Score, Warn and Swap act at once, no 'are you
+        # sure?' (Dale 2026-12-16: "if I want to kill somebody, I just want it
+        # to kill them"), as in 2.10.44.  The picked player is kept by slot +
+        # name across the 5 s refresh (pattern 12), so the click hits the
+        # player the admin picked.
 
         if action == "warn":
             # Send warning with custom message to player
@@ -9614,6 +9600,11 @@ class ModsTab(QWidget):
         # The 15-minute pause after a failed !vote / a passed or failed !skip,
         # per server, kept on disk (vote_pause.py; Dale 2026-12-15).
         self._vote_pause = vote_pause.VotePause(self.runtime.path("wolfrat_vote_pause.json"))
+        # A !vote / !skip typed on the phone is the admin's own doing (Dale
+        # 2026-12-16: it must work in Manual mode when votes are on): its !yes
+        # count, 20 s / 40 s lines, result and map change are never held.
+        self._vote_by_hand = False
+        self._skip_by_hand = False
         self._last_map_key = None   # the map being played (cancels votes at a change)
         self._list_last = {}        # lowercase name -> time of their last !list
         self.switch_word = lambda: '!switch'   # the Chat Bot's live word (None = off), wired by MainWindow
@@ -9655,6 +9646,16 @@ class ModsTab(QWidget):
         """True while a players' !vote or !skip runs (Map Voting waits)."""
         return bool(self._vote_active or self._skip_active)
 
+    def _hand_vote_running(self):
+        """True while a !vote / !skip started on the phone is running."""
+        return bool((self._vote_active and self._vote_by_hand)
+                    or (self._skip_active and self._skip_by_hand))
+
+    def _as_started(self, by_hand):
+        """The block runs as the admin's own doing when the vote was started
+        on the phone (never held in Manual mode), else as it is."""
+        return manual_mode.by_hand() if by_hand else contextlib.nullcontext()
+
     def _on_server(self, names):
         """The lower-case ``names`` of players still on the server: a voter
         who left (or rejoined under another name) no longer counts (08 3.12)."""
@@ -9694,7 +9695,11 @@ class ModsTab(QWidget):
             self._skip_active = False
             stopped.append("skip vote")
         if stopped:
-            self._send_mod_chat("Vote cancelled: the map changed.", "Cancel player vote at map change")
+            hand = (("map vote" in stopped and self._vote_by_hand)
+                    or ("skip vote" in stopped and self._skip_by_hand))
+            with self._as_started(hand):
+                self._send_mod_chat("Vote cancelled: the map changed.",
+                                    "Cancel player vote at map change")
             self.mod_log.addItem(
                 f"[{time.strftime('%H:%M:%S')}] The map changed: "
                 f"{' and '.join(stopped)} cancelled")
@@ -9871,20 +9876,21 @@ class ModsTab(QWidget):
     def _start_skip_transition(self, announcement, log_message):
         if self._skip_transition_pending:
             return
-        if manual_mode.skip("Skip vote"):
+        if not self._skip_by_hand and manual_mode.skip("Skip vote"):
             self._skip_timer.stop()
             self._skip_active = False
             return
         self._skip_transition_pending = True
         self._skip_timer.stop()
-        self._submit_mod_action(
-            lambda: self.server.cycle_mission(),
-            context="Cycle mission after skip vote",
-            announcement=announcement,
-            log_message=log_message,
-            on_success=lambda _result: self._skip_transition_succeeded(),
-            on_failure=lambda message: self._skip_transition_failed(message),
-        )
+        with self._as_started(self._skip_by_hand):
+            self._submit_mod_action(
+                lambda: self.server.cycle_mission(),
+                context="Cycle mission after skip vote",
+                announcement=announcement,
+                log_message=log_message,
+                on_success=lambda _result: self._skip_transition_succeeded(),
+                on_failure=lambda message: self._skip_transition_failed(message),
+            )
 
     def _skip_transition_succeeded(self):
         self._skip_transition_pending = False
@@ -9895,13 +9901,14 @@ class ModsTab(QWidget):
         self._skip_transition_pending = False
         self._skip_active = False
         # 08 3.11: players were told nothing when the skip could not happen.
-        if "crash the server" in str(message or ""):
-            # Round 2 N1: the next row's file name is over 31 characters.
-            self._send_mod_chat("Skip passed, but the next map would crash the server.",
-                                "Announce refused skip")
-            return
-        self._send_mod_chat("Skip vote passed, but the server would not skip.",
-                            "Announce failed skip")
+        with self._as_started(self._skip_by_hand):
+            if "crash the server" in str(message or ""):
+                # Round 2 N1: the next row's file name is over 31 characters.
+                self._send_mod_chat("Skip passed, but the next map would crash the server.",
+                                    "Announce refused skip")
+                return
+            self._send_mod_chat("Skip vote passed, but the server would not skip.",
+                                "Announce failed skip")
 
     def _rotation_examples(self):
         """'Rotation maps only, e.g. A, B' in one chat line."""
@@ -9935,7 +9942,7 @@ class ModsTab(QWidget):
     def _start_vote_transition(self, announcement, log_message):
         if self._vote_transition_pending:
             return
-        if manual_mode.skip("Player map vote"):
+        if not self._vote_by_hand and manual_mode.skip("Player map vote"):
             self._vote_timer.stop()
             self._vote_active = False
             return
@@ -9948,14 +9955,15 @@ class ModsTab(QWidget):
         )
         # Only maps already in the rotation can be voted (Dale 2026-12-15), so
         # a passed vote never adds a map to the rotation for good (08 3.3).
-        self._submit_mod_action(
-            lambda: self.server.switch_mission(target, add_if_missing=False),
-            context=f"Switch to voted mission {self._vote_map_name}",
-            announcement=announcement,
-            log_message=log_message,
-            on_success=lambda _result: self._vote_transition_succeeded(),
-            on_failure=lambda _message: self._vote_transition_failed(),
-        )
+        with self._as_started(self._vote_by_hand):
+            self._submit_mod_action(
+                lambda: self.server.switch_mission(target, add_if_missing=False),
+                context=f"Switch to voted mission {self._vote_map_name}",
+                announcement=announcement,
+                log_message=log_message,
+                on_success=lambda _result: self._vote_transition_succeeded(),
+                on_failure=lambda _message: self._vote_transition_failed(),
+            )
 
     def _vote_transition_succeeded(self):
         self._vote_transition_pending = False
@@ -9965,8 +9973,9 @@ class ModsTab(QWidget):
         self._vote_transition_pending = False
         self._vote_active = False
         # 08 3.11: a passed vote that could not switch used to say nothing.
-        self._send_mod_chat("Vote passed, but the map could not be loaded.",
-                            "Announce failed map vote switch")
+        with self._as_started(self._vote_by_hand):
+            self._send_mod_chat("Vote passed, but the map could not be loaded.",
+                                "Announce failed map vote switch")
 
     def _start_forced_map_vote(self, map_tab, now, sender):
         map_tab._start_vote()
@@ -10434,6 +10443,9 @@ class ModsTab(QWidget):
                     wire_log(f"[MODS] Own line, not read as a command: {text[:120]}")
                 continue
             if manual_mode.quiet():
+                if self._hand_yes(msg):
+                    processed += 1
+                    continue
                 # Marked as seen, so a later switch to Full does not run
                 # commands typed while this WolfRAT was in Manual mode.
                 if '!' in text:
@@ -10453,6 +10465,23 @@ class ModsTab(QWidget):
 
         if processed:
             wire_log(f"[MODS] Processed {processed} messages")
+
+    def _hand_yes(self, msg):
+        """Manual mode: a player's !yes for a vote started on the phone is
+        still counted (Dale 2026-12-16: phone !vote / !skip must work when
+        votes are on).  Every other chat command stays skipped.  True = this
+        line was a !yes and was counted here."""
+        if not self._hand_vote_running() or msg.get('continued'):
+            return False
+        speaker, said = chat_speaker.speaker_and_said(
+            msg, getattr(self.server, 'players', None) or ()
+        )
+        if not speaker or str(said or '').strip().lower().split()[:1] != ['!yes']:
+            return False
+        wire_log(f"[MODS] Manual mode: !yes counted for the phone's vote: {str(msg.get('text', ''))[:120]}")
+        with manual_mode.by_hand():
+            self._check_mod_command(msg.get('text', ''), speaker=speaker, said=said)
+        return True
 
     def _check_mod_command(self, text, *, typed_on_phone=False, refusals=None,
                            speaker=_FIND_SPEAKER, said=None):
@@ -10922,6 +10951,7 @@ class ModsTab(QWidget):
                 return
             # Start the vote
             self._vote_active = True
+            self._vote_by_hand = manual_mode.acting_by_hand()   # typed on the phone
             self._vote_map_name = name
             self._vote_map_file = filename
             self._vote_map_entry = mission_entry
@@ -10964,6 +10994,7 @@ class ModsTab(QWidget):
                 )
                 return
             self._skip_active = True
+            self._skip_by_hand = manual_mode.acting_by_hand()   # typed on the phone
             self._skip_voters = set()
             self._skip_total = player_count
             self._skip_voters.add(sender)  # starter auto-votes
@@ -11629,6 +11660,10 @@ class ModsTab(QWidget):
     def _vote_milestone(self, vote_id, seconds):
         if not self._vote_active or getattr(self, '_vote_id', 0) != vote_id:
             return
+        with self._as_started(self._vote_by_hand):
+            self._vote_milestone_line(seconds)
+
+    def _vote_milestone_line(self, seconds):
         votes = len(self._on_server(self._vote_voters))
         threshold = votes_needed(self._vote_total, self._vote_threshold)
         needed = max(0, threshold - votes)
@@ -11654,6 +11689,10 @@ class ModsTab(QWidget):
     def _skip_milestone(self, skip_id, seconds):
         if not self._skip_active or getattr(self, '_skip_id', 0) != skip_id:
             return
+        with self._as_started(self._skip_by_hand):
+            self._skip_milestone_line(seconds)
+
+    def _skip_milestone_line(self, seconds):
         votes = len(self._on_server(self._skip_voters))
         threshold = votes_needed(self._skip_total, self._skip_threshold)
         needed = max(0, threshold - votes)
@@ -11672,6 +11711,10 @@ class ModsTab(QWidget):
         """Called when the 60-second vote timer expires."""
         if not self._vote_active:
             return
+        with self._as_started(self._vote_by_hand):
+            self._vote_result()
+
+    def _vote_result(self):
         votes = len(self._on_server(self._vote_voters))
         name = self._vote_map_name
         threshold = votes_needed(self._vote_total, self._vote_threshold)
@@ -11683,9 +11726,9 @@ class ModsTab(QWidget):
                 f"({votes}/{self._vote_total})",
             )
         else:
-            # Dale 2026-12-15: a failed vote pauses !vote for 15 minutes,
-            # server-wide, kept across a restart (replaces 2026-09-21).
-            self._vote_pause.start(self._pause_server(), "vote")
+            # Dale 2026-12-15 / 12-16: a failed vote pauses !vote AND !skip for
+            # 15 minutes (one shared pause), server-wide, kept across a restart.
+            self._vote_pause.failed(self._pause_server())
             self._send_mod_chat(
                 f"Vote ended: not enough votes ({votes}/{self._vote_total}). Paused 15 min.",
                 "Announce expired map vote",
@@ -11698,6 +11741,10 @@ class ModsTab(QWidget):
         """Called when the 60-second skip vote timer expires."""
         if not self._skip_active:
             return
+        with self._as_started(self._skip_by_hand):
+            self._skip_result()
+
+    def _skip_result(self):
         votes = len(self._on_server(self._skip_voters))
         threshold = votes_needed(self._skip_total, self._skip_threshold)
         if votes >= threshold:
@@ -11707,8 +11754,9 @@ class ModsTab(QWidget):
                 f"Skip vote passed ({votes}/{self._skip_total})",
             )
         else:
-            # The same 15-minute pause as after a passed skip (Dale 2026-12-15).
-            self._vote_pause.start(self._pause_server(), "skip")
+            # A failed skip pauses !skip AND !vote for 15 minutes, one shared
+            # pause (Dale 2026-12-16).  A passed skip pauses !skip only.
+            self._vote_pause.failed(self._pause_server())
             self._send_mod_chat(
                 f"Skip vote ended: not enough votes ({votes}/{self._skip_total}). Paused 15 min.",
                 "Announce expired skip vote",
@@ -11722,13 +11770,19 @@ class ModsTab(QWidget):
         still running ends here, quietly.  This copy no longer reads !yes, so
         its 20 s / 40 s lines and its 'not enough votes' would double up with,
         or contradict, the other WolfRAT.  The milestone timers find the vote
-        gone and say nothing."""
+        gone and say nothing.
+
+        A vote started on the phone runs on: it is the admin's own doing, and
+        this copy keeps reading !yes for it (Dale 2026-12-16), as a map vote
+        the admin started by hand on the Map Voting tab runs on."""
         stopped = []
-        if self._vote_active and not self._vote_transition_pending:
+        if (self._vote_active and not self._vote_transition_pending
+                and not self._vote_by_hand):
             self._vote_timer.stop()
             self._vote_active = False
             stopped.append("player map vote")
-        if self._skip_active and not self._skip_transition_pending:
+        if (self._skip_active and not self._skip_transition_pending
+                and not self._skip_by_hand):
             self._skip_timer.stop()
             self._skip_active = False
             stopped.append("skip vote")
@@ -15140,6 +15194,7 @@ class MainWindow(QMainWindow):
         # Manual mode (manual_mode.py): a second WolfRAT on a server only
         # does what its admin clicks.
         self._manual_mode_dialog_open = False
+        self._manual_mode_asked = set()     # servers asked this run (06 M6: once per run)
         manual_mode.state.reset()
         chat_out.route.reset()        # wired to this window's chat helper below
         try:
@@ -15194,6 +15249,8 @@ class MainWindow(QMainWindow):
         )
         self.messages_tab.bans_tab = self.bans_tab  # where-from line reads its connection checks
         self.bans_tab.zone_capture = self.spree_tab.announce_zone_capture
+        # Zone / flag lines are tagged as such in the wire log, not '[BANS]'.
+        self.bans_tab.zone_log = lambda text: wire_log(f"[ZONES] {text}")
         self.map_voting_tab.zones_left = self.bans_tab.zones_left
         self.map_voting_tab.coop_objectives = self.bans_tab.objectives_now
         self.map_voting_tab.game_type_now = self.bans_tab.game_type_now
@@ -15676,6 +15733,13 @@ class MainWindow(QMainWindow):
                 "Manual mode: this WolfRAT only does what you click on this server. "
                 "Change it on the Server tab.")
         elif state.mode == manual_mode.UNDECIDED:
+            if state.key in self._manual_mode_asked:
+                # Asked once this run already (Dale 2026-12-16, 06 M6): no
+                # question at every map change, one log line instead.
+                self.server_tab.log(
+                    "Automatic features are still paused: answer the Manual mode "
+                    "question with the button on the Server tab.")
+                return
             if getattr(self, "_server_shared_pid", None) is not None:
                 self.server_tab.log(
                     "Another WolfRAT on this PC is already connected to this server: "
@@ -15691,6 +15755,10 @@ class MainWindow(QMainWindow):
             return
         if not by_hand and state.mode != manual_mode.UNDECIDED:
             return
+        if not by_hand:
+            if state.key in self._manual_mode_asked:
+                return                      # once per run per server (06 M6)
+            self._manual_mode_asked.add(state.key)
         self._manual_mode_dialog_open = True
         try:
             shared = getattr(self, "_server_shared_pid", None)

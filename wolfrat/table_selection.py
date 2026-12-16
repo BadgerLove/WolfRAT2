@@ -24,8 +24,11 @@ How to use it on a table (QTableView with a model, or QTableWidget):
     def on_button(self):
         player = self._kept.picked()
         if player is None: <say "pick a player"> ; return
-        if not confirm(self, "Ban", f"Ban {name}?"): return
-        if not self._kept.still_there(player): <say "{name} has left">; return
+        <act on player at once>
+
+Player actions (Kick / Ban / Kill / Zero Score / Warn / Swap) never ask first
+(Dale 2026-12-16).  ``confirm`` is kept for the few other questions (Clear
+log, a wide IP range); ``still_there`` for anything that waits before acting.
 
 ``rebuild`` must be given the items in the order they are drawn, row for row.
 For a table filled elsewhere, call ``remember()`` before the data changes and
@@ -174,8 +177,9 @@ class KeptSelection:
 
 
 def confirm(parent, title: str, question: str) -> bool:
-    """One yes / no question before an action on a player.  No is the default
-    (Enter or Esc does nothing).  Tests replace this function."""
+    """One yes / no question (not for player actions: they act at once, Dale
+    2026-12-16).  No is the default (Enter or Esc does nothing).  Tests
+    replace this function."""
     answer = QMessageBox.question(
         parent, title, question,
         QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,

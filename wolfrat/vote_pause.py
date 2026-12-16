@@ -5,9 +5,12 @@ cooldown for !vote': after a FAILED vote (not enough !yes in time) the same
 15-minute pause as after a passed skip, server-wide (one pause for everybody on
 that server, not per player), and the pause survives a WolfRAT restart.
 
-- ``vote``: a map vote that ran out without enough votes pauses !vote.
-- ``skip``: a skip vote that passed, or ran out without enough votes, pauses
-  !skip (a passed skip has always paused it).
+- A FAILED vote of either kind (the 60 s ran out without enough !yes) pauses
+  BOTH !vote and !skip for 15 minutes: one shared pause (Dale 2026-12-16,
+  'Yes, let's share the cooldown together').  ``failed()`` does that.
+- A skip vote that PASSED pauses !skip only (as it always has).
+- A passed !vote, a vote cancelled by a map change and one stopped for
+  Manual mode pause nothing.
 
 Kept per server (``host:port``, as Manual mode keys its answers) in
 ``wolfrat_vote_pause.json`` through safe_store (damaged file kept aside, the
@@ -59,6 +62,16 @@ class VotePause:
     def start(self, server: str, kind: str, seconds: int = PAUSE_SECONDS) -> None:
         self.set_until(server, kind, self.clock() + seconds)
 
+    def failed(self, server: str, seconds: int = PAUSE_SECONDS) -> None:
+        """A !vote or a !skip ran out without enough votes: pause BOTH, in one
+        write.  A pause already running longer is never shortened."""
+        key = str(server or "")
+        until = self.clock() + seconds
+        kinds = self._until.setdefault(key, {})
+        for kind in KINDS:
+            kinds[kind] = max(float(kinds.get(kind, 0.0)), until)
+        self._save()
+
     def _save(self) -> bool:
         now = self.clock()
         live = {}
@@ -76,4 +89,4 @@ def wait_text(seconds: int) -> str:
     return f"{seconds // 60}m {seconds % 60}s"
 
 
-__all__ = ["VotePause", "PAUSE_SECONDS", "wait_text"]
+__all__ = ["VotePause", "PAUSE_SECONDS", "KINDS", "wait_text"]

@@ -1,8 +1,10 @@
-"""The owner's pick is kept by WHO it is across the 5 s refresh, and Ban /
-Kick / Punt / Kill / Zero Score ask first, naming the player (review
-2026-12-15, pattern 12; 04-players 6, 12-bans 3.4).
+"""The owner's pick is kept by WHO it is across the 5 s refresh (review
+2026-12-15, pattern 12; 04-players 6, 12-bans 3.4).  Kick / Ban / Kill /
+Zero Score / Warn / Swap act at once, with no 'are you sure?' (Dale
+2026-12-16, review-1215 round 3: "if I want to kill somebody, I just want it
+to kill them").
 
-The table-level questions are answered by tests/conftest.py's stand-in:
+Any question still asked is recorded by tests/conftest.py's stand-in:
 ``table_selection.ASKED`` lists what was asked, ``ANSWER`` is the reply.
 """
 import os
@@ -110,45 +112,31 @@ def test_a_reused_slot_is_not_the_pick(ptab):
     assert picked_name(tab) is None
 
 
-def test_kick_ban_kill_zero_ask_first_and_name_the_player(ptab, monkeypatch):
+def test_kick_ban_kill_zero_act_at_once_on_the_picked_player(ptab, monkeypatch):
+    """Dale 2026-12-16: no question; the action hits the player picked."""
     tab, server = ptab
     monkeypatch.setattr(tab.server, "_bans_tab", None, raising=False)
     tab.update_players(players((3, "Alice"), (4, "Cheater")))
     tab.table.selectRow(1)
+    table_selection.ANSWER = False          # a question would stop it: there must be none
     for action in ("punt", "ban", "kill", "zero"):
         tab._admin_action(action)
-    assert [q for _t, q in table_selection.ASKED] == [
-        "Kick Cheater off the server?",
-        "Ban Cheater? Their name and address go on the ban list and they are removed from the server.",
-        "Kill Cheater?",
-        "Set Cheater's score to zero?",
-    ]
+    assert table_selection.ASKED == []
     assert [c[:2] for c in server.calls if c[0] != "chat"] == [
         ("punt", "Cheater"), ("punt", "Cheater"), ("kill", "Cheater"), ("zero", "Cheater")]
 
 
-def test_no_means_nothing_happens(ptab):
+def test_no_question_box_of_any_kind_on_a_player_action(ptab, monkeypatch):
     tab, server = ptab
+    monkeypatch.setattr(tab.server, "_bans_tab", None, raising=False)
+    boxes = []
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: boxes.append(a) or QMessageBox.StandardButton.No)
     tab.update_players(players((3, "Alice"), (4, "Cheater")))
     tab.table.selectRow(1)
-    table_selection.ANSWER = False
-    tab._admin_action("punt")
-    assert server.calls == []
-
-
-def test_player_who_left_while_the_question_was_open_is_not_touched(ptab, monkeypatch):
-    tab, server = ptab
-    tab.update_players(players((3, "Alice"), (4, "Cheater")))
-    tab.table.selectRow(1)
-
-    def answer_after_a_refresh(parent, title, question):
-        tab.update_players(players((3, "Alice"), (5, "Bob")))              # poll lands meanwhile
-        return True
-
-    monkeypatch.setattr(table_selection, "confirm", answer_after_a_refresh)
-    tab._admin_action("kill")
-    assert server.calls == []
-    assert tab.infos and "has left" in tab.infos[-1]
+    for action in ("punt", "ban", "kill", "zero", "warn"):
+        tab._admin_action(action)
+    assert boxes == [] and table_selection.ASKED == []
+    assert len([c for c in server.calls if c[0] != "chat"]) == 5
 
 
 def test_warn_does_not_ask(ptab):
@@ -194,7 +182,7 @@ def test_bans_pick_survives_a_refresh_and_the_right_player_is_banned(tmp_path):
     rig.tab._ban_selected("both")
     assert [(e.kind, e.value) for e in rig.tab.bans.entries] == [("name", "Troll"), ("ip", "6.6.6.6")]
     assert rig.punts == ["Troll"]
-    assert table_selection.ASKED[-1][1].startswith("Ban Troll?")
+    assert table_selection.ASKED == []                 # acts at once (Dale 2026-12-16)
 
 
 def test_bans_pick_cleared_when_the_player_leaves(tmp_path):
@@ -206,13 +194,15 @@ def test_bans_pick_cleared_when_the_player_leaves(tmp_path):
     assert rig.tab.bans.entries == [] and rig.punts == []
 
 
-def test_bans_no_means_no_ban(tmp_path):
+def test_bans_ban_acts_without_asking(tmp_path):
+    """Dale 2026-12-16: the Bans tab's Ban buttons act at once too."""
     rig = BansRig(tmp_path)
     rig.poll((1, "Troll", "6.6.6.6"))
     rig.tab.online_table.selectRow(0)
-    table_selection.ANSWER = False
-    rig.tab._ban_selected(br_kind := "name")
-    assert rig.tab.bans.entries == [] and br_kind == "name"
+    table_selection.ANSWER = False          # a question would stop it: there must be none
+    rig.tab._ban_selected("name")
+    assert [(e.kind, e.value) for e in rig.tab.bans.entries] == [("name", "Troll")]
+    assert rig.punts == ["Troll"] and table_selection.ASKED == []
 
 
 def test_ban_list_remove_keeps_its_pick_when_a_new_ban_is_added(tmp_path):
