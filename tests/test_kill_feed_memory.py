@@ -228,7 +228,9 @@ def test_round_over_resets_once_and_the_new_map_counts_from_zero(server, feed, c
     server.join(2, "ares2", kills=30, deaths=31)
     feed.poll()
     server.round_over(True)
-    assert short(feed.poll()) == [("reset", "", "")]
+    # The round end's reset says so (10 #3: the same map again is a new round).
+    assert short(feed.poll()) == [("reset", "", "round over")]
+    assert feed.round_over
     assert feed.poll() == []                          # only once
     server.zero_scores()
     server.die(1, 2, at(100.0))                       # first kill of the new map, before our first read

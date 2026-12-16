@@ -227,15 +227,19 @@ def test_messages_tab_queues_first_timers_after_the_welcome(qtbot, tmp_path):
     tab.country._connection = lambda n: conn.get(n, ("", None))
     tab.country._request = lambda n: None
 
+    tab._join_clock = lambda: now[0]
     tab.check_new_players([{"name": "Dale"}])
     assert tab.country.pending() == 0                # line off: nothing queued
     tab.country_cb.setChecked(True)
-    tab.check_new_players([{"name": "Dale"}])        # already seen by the welcome list
+    now[0] += 31
+    tab.check_new_players([{"name": "Dale"}])        # already here when WolfRAT started
     assert tab.country.pending() == 0
-    # His welcome is still on its way (seen only once it is sent, review
-    # 2026-12-15); forget both to make him a first-timer again.
-    tab._seen_players.clear()
-    tab._welcome_pending.clear()
+    # Review 2026-12-15 (09 #7): a welcome goes to a player who ARRIVES.  Dale
+    # leaves for more than 10 minutes and comes back: a new visit, and he was
+    # never welcomed, so he is a first-timer.
+    now[0] += 601
+    tab.check_new_players([])
+    now[0] += 1
     tab.check_new_players([{"name": "Dale"}])
     assert tab.country.pending() == 1
     now[0] += 42
