@@ -153,8 +153,10 @@ async def test_chat_refusals_name_the_limit_hit(rig):  # noqa: F811
     service, client = rig
     with pytest.raises(ValueError, match="Too many words for one chat line"):
         await service._phone_message(" ".join(["a"] * 23))
-    with pytest.raises(ValueError, match="plain letters, numbers and punctuation"):
-        await service._phone_message("dobry wieczór")
+    # fault 14: since core-chat (wire_text) accents go as typed, nothing is refused for
+    # them; the plain sentence stays as the fallback for any line the splitter refuses
+    from wolfrat.protocol import split_chat
+    assert split_chat(ws_mod.PHONE_PREFIX + "dobry wieczór")
     state = service._build_state()
     assert state["private_max"] == 110 and state["chat_words_max"] == 22
 
