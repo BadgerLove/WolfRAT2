@@ -842,18 +842,6 @@ def submit_team_workflow(owner, operation, on_success, context, on_failure=None,
     )
 
 
-def _forget_chat_ids_outside(tab, messages):
-    """Keep only the seen ids still in the server's chat window.
-
-    The old trim, set(list(seen)[-500:]), kept a random 500 (set order is
-    not insertion order). Recent ids it dropped came back as new on the next
-    poll, so old chat - and old !skip/!switch/!ping commands - ran again.
-    Ids only grow, so a message that has left the window never returns.
-    """
-    window = {m.get('id', m.get('raw', '')) for m in messages}
-    tab._seen_chat_ids &= window
-
-
 def speaker_is(player, speaker, players) -> bool:
     """True when ``player`` (a player-list dict) is the one who spoke: his
     exact name, and no other player's name differs from it only in case
@@ -5961,7 +5949,6 @@ class ChatBotTab(QWidget):
             parent=self, error_sink=self.server._log
         )
         self.bad_words = {}  # {word: action} e.g. {"nigger": "Kick", "cunt": "Warn"}
-        self._seen_chat_ids = set()  # msg ids we've already processed
         self._swap_cooldowns = {}  # player_name -> timestamp of last swap
         self._swap_pending = set()
         self._player_chat_times = {} # player_name -> list of timestamps
@@ -6334,9 +6321,6 @@ class ChatBotTab(QWidget):
             self.bad_words.pop(word, None)
             self.bad_words_list.takeItem(row)
             self._save_chat_config()
-
-    def _forget_chat_ids_outside(self, messages):
-        _forget_chat_ids_outside(self, messages)
 
     def update_chat(self, messages: list):
         """The NEW chat lines, each once, with a checked speaker (the server
@@ -9564,7 +9548,6 @@ class ModsTab(QWidget):
         # phone page's alerts (MainWindow points it at the web server).
         self.on_admin_event = None
         self.roster = ModRoster()  # who is a mod, at which rank
-        self._seen_chat_ids = set()  # for dedup
         self._chat_initialized = False
         # No player !vote / !skip near the end of a map (vote_end_guard, Dale
         # 2026-12-03).  Wired by the main window: whole minutes left (None =
@@ -10394,9 +10377,6 @@ class ModsTab(QWidget):
             p.get('name', '').strip() for p in players
         )
 
-
-    def _forget_chat_ids_outside(self, messages):
-        _forget_chat_ids_outside(self, messages)
 
     def update_chat(self, messages):
         """Mod and player commands in the NEW chat lines.

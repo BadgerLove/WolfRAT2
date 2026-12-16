@@ -208,7 +208,10 @@ class Rig:
         self.tab.update_chat([])           # the first batch is history
 
     def chat(self, *lines, own=False):
-        start = len(self.tab._seen_chat_ids) + 100
+        # Ids only go up (the shared chat reader, core-speaker): a counter of our own.
+        self._next_id = getattr(self, "_next_id", 100)
+        start = self._next_id
+        self._next_id += len(lines)
         batch = [{"id": start + n, "text": line, "raw": line} for n, line in enumerate(lines)]
         if own:
             for message in batch:
