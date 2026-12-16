@@ -70,6 +70,10 @@ class PlayerHistory:
     def __init__(self):
         self._players: dict[str, PlayerRecord] = {}
         self.dirty = False
+        # A change worth writing at once: a new name, a new visit, a new address or a chat
+        # line.  Only 'last seen' moving (every poll with anyone on) waits for the next
+        # timed save (12-bans 3.8: a 19 MB history took 1.9 s to write, every 5 s).
+        self.important = False
         self.skipped = 0          # unreadable records left out at load
 
     # -- feeding it ----------------------------------------------------------
@@ -86,12 +90,18 @@ class PlayerHistory:
                     del self._players[oldest]
                 rec = PlayerRecord(name, first_seen=now)
                 self._players[name.lower()] = rec
+                self.important = True
             if now - rec.last_seen > SESSION_GAP_SECONDS:
                 rec.visits += 1
+                self.important = True
+            if rec.name != name:
+                self.important = True
             rec.name = name
             rec.last_seen = now
             ip = str(ips.get(name, "") or "")
             if ip:
+                if ip not in rec.ips:
+                    self.important = True
                 meta = rec.ips.setdefault(ip, [0, now])
                 meta[0] += 1
                 meta[1] = now
@@ -103,6 +113,7 @@ class PlayerHistory:
             return
         rec.chat.append([now, text])
         self.dirty = True
+        self.important = True
 
     # -- reading it ----------------------------------------------------------
     def get(self, name: str) -> Optional[PlayerRecord]:

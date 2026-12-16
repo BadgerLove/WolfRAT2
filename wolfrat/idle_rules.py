@@ -79,12 +79,23 @@ class IdleWatch:
         events = []
         present = set()
         limit = config.minutes * 60
+        players = list(players)
+        counts: dict = {}
+        for player in players:
+            key = str(player.get("name", "")).lower()
+            counts[key] = counts.get(key, 0) + 1
         for player in players:
             name = str(player.get("name", ""))
             key = name.lower()
             if not name or key == "host":
                 continue
             present.add(key)
+            if counts.get(key, 0) > 1:
+                # Two players with one name: positions are read by name, so whose
+                # position this is can't be told (12-bans 3.10 kicked the one running about).
+                self._last_pos.pop(key, None)
+                self._since.pop(key, None)
+                continue
             pos = positions.get(name)
             if not pos or all(int(v) == 0 for v in pos):
                 # no reading: clock does not run (and does not reset either)
@@ -116,10 +127,23 @@ class IdleWatch:
 # Chat lines.  The game shows ~60 characters and a name can be 32, so the
 # warning goes out as TWO short lines (Dale, live 2026-09-22: one line ended
 # at "60" with the "s" cut off).
+LINE_LIMIT = 50          # kept from the live check above (a 60-character line lost its end)
+
+
+def _with_name(name: str, rest: str, limit: int = LINE_LIMIT) -> str:
+    """``name`` + ``rest``, the NAME shortened if the line would be too long - never a
+    word of the message cut in half (12-bans 3.19)."""
+    room = max(4, limit - len(rest))
+    shown = name if len(name) <= room else name[:room - 2].rstrip() + ".."
+    return f"{shown}{rest}"[:limit]
+
+
 def warn_lines(name: str, minutes_idle: int, seconds: int = WARN_SECONDS) -> list:
-    return [f"{name[:32]}: you have not moved for {minutes_idle} min"[:50],
-            f"Move now or you will be kicked in {seconds} seconds"[:50]]
+    # At the 1-minute setting the warning comes at once: no "for 0 min" (12-bans 3.19).
+    first = (_with_name(name, f": you have not moved for {minutes_idle} min") if minutes_idle >= 1
+             else _with_name(name, ": you are not moving"))
+    return [first, f"Move now or you will be kicked in {seconds} seconds"]
 
 
 def kick_text(name: str, minutes: int) -> str:
-    return f"{name[:32]} kicked - idle {minutes} min"[:50]
+    return _with_name(name, f" kicked - idle {minutes} min")

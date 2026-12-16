@@ -21,9 +21,13 @@ used.  Leaving out kills on players who had been alive under 3 s changed nothing
 the text is "NEW".  The same idea as the "provisional" ratings other games use: the number is
 there, but not sure enough to show or to rank by.
 
-**Maps left out.**  The owner can leave maps out of the rating (``load_duels(maps_out)``): on
-our server DM-RedneckChristmas, a knife map that was 23 % of every kill (31 % by knife, 7.7 m
-apart on average).  Rating without it called the other maps' duels and rounds just as well.
+**Rounds left out (Dale 2026-12-15, the same rule as the global hub, game_modes.py).**
+Deathmatch, co-op, Redneck Christmas (a knife map that was 23 % of every kill on our server:
+31 % by knife, 7.7 m apart on average), kills on or by AI and kills outside a round never
+count; every other game type does.  No tick box changes that.
+
+**Maps left out.**  The owner can leave further maps out of the rating
+(``load_duels(maps_out)``), by file name with or without its ending.
 
 **Team play.**  Revives and zone captures are a second, limited part of the number
 (mmr_teamplay.py): ``value`` = the duel fit (``combat``) + ``team``.
@@ -44,6 +48,8 @@ import math
 import time
 from typing import Mapping, Optional
 
+from wolfrat import game_modes
+
 PRIOR = 15.0            # made-up wins AND losses against the average player
 MIN_DUELS = 100         # fewer duels than this = "NEW"
 AVERAGE = 1000.0
@@ -61,27 +67,58 @@ NEW_TEXT = "NEW"
 # our records (47 team rounds, 2026-12-11) calling winners went from 38 right at 0 to 40 at 50.
 NEW_MARGIN = 50.0
 
-DUELS_SQL = ("SELECT k.killer_lower, k.victim_lower, COUNT(*) FROM kills k"
-             " LEFT JOIN rounds r ON r.id = k.round_id"
-             " WHERE k.how = 'kill' AND k.killer_lower <> '' AND k.victim_lower <> ''"
-             " AND k.killer_lower <> k.victim_lower%s GROUP BY k.killer_lower, k.victim_lower")
+# Which rounds' kills are duels: Dale's rule for the local MMR (2026-12-15, the same as the hub):
+# deathmatch, co-op, Redneck Christmas, kills on or by AI and kills outside a round are left
+# out, everything else counts (game_modes.MMR_ROUND_SQL).  That SQL holds a literal '%' (a
+# LIKE), so it is joined on, never pushed through '%' formatting.
+# The rounds are picked first (a few hundred rows), then the kills in them: 0.03 s on our records
+# of 2026-12-15 against 0.15 s for a join that tests every kill's round.
+DUELS_HEAD = ("SELECT k.killer_lower, k.victim_lower, COUNT(*) FROM kills k"
+              " WHERE k.how = 'kill' AND k.killer_lower <> '' AND k.victim_lower <> ''"
+              " AND k.killer_lower <> k.victim_lower"
+              " AND k.round_id IN (SELECT r.id FROM rounds r WHERE " + game_modes.MMR_ROUND_SQL)
+DUELS_TAIL = ") GROUP BY k.killer_lower, k.victim_lower"
+DUELS_SQL = DUELS_HEAD.replace("%", "%%") + "%s" + DUELS_TAIL     # 'DUELS_SQL % clause', for older callers
 
 
-def maps_clause(maps_out, column: str = "r.mission") -> tuple:
+def _bare(name: str) -> str:
+    """A map name in lower case without its file ending (.npj / .bms / .npz)."""
+    low = str(name).strip().lower()
+    for end in (".npj", ".bms", ".npz"):
+        if low.endswith(end):
+            return low[:-len(end)]
+    return low
+
+
+def maps_clause(maps_out, column: str = "r.mission", db=None) -> tuple:
     """(SQL, values) that leaves out the rounds played on ``maps_out`` (map file names in any
-    case).  A kill between rounds has no map and is kept."""
+    case, with or without the file ending).  A kill between rounds has no map and is kept.
+
+    With ``db`` the names are matched in Python against the maps in the records (so a name
+    with an accented capital matches: SQLite's LOWER only knows A-Z) and the SQL lists the
+    exact names found; without it, SQLite's LOWER is used as before."""
     maps = sorted({str(name).lower() for name in maps_out or () if str(name).strip()})
     if not maps:
         return "", []
+    if db is not None:
+        wanted = {_bare(name) for name in maps}
+        exact = sorted({mission for (mission,) in db.execute("SELECT DISTINCT mission FROM rounds")
+                        if mission and _bare(mission) in wanted})
+        if not exact:
+            return "", []
+        marks = ",".join("?" * len(exact))
+        return " AND (%s IS NULL OR %s NOT IN (%s))" % (column, column, marks), exact
     marks = ",".join("?" * len(maps))
     return " AND (%s IS NULL OR LOWER(%s) NOT IN (%s))" % (column, column, marks), maps
 
 
 def load_duels(db, maps_out=()) -> dict:
-    """{(killer, victim): how many times} from the match records (names in lower case), without
-    the maps the owner has left out of the rating (a knife map, say)."""
-    clause, values = maps_clause(maps_out)
-    return {(killer, victim): int(count) for killer, victim, count in db.execute(DUELS_SQL % clause, values)}
+    """{(killer, victim): how many times} from the match records (names in lower case): the
+    rounds that count for the MMR (game_modes), without the maps the owner has left out of the
+    rating (a knife map, say)."""
+    clause, values = maps_clause(maps_out, db=db)
+    sql = DUELS_HEAD + clause + DUELS_TAIL
+    return {(killer, victim): int(count) for killer, victim, count in db.execute(sql, values)}
 
 
 def duel_counts(duels: Mapping) -> dict:
@@ -109,11 +146,13 @@ def group_duels(duels: Mapping, main: Optional[Mapping]) -> dict:
 
 
 def fit(duels: Mapping, start: Optional[Mapping] = None, prior: float = PRIOR,
-        max_passes: int = MAX_PASSES, budget: float = BUDGET_SECONDS) -> tuple:
+        max_passes: int = MAX_PASSES, budget: float = BUDGET_SECONDS, info: Optional[dict] = None) -> tuple:
     """({name: strength}, {name: duels}) for ``duels`` = {(winner, loser): count}.
 
     Strength 1.0 is the average player; ``points()`` turns it into the number shown.
-    ``start`` (the strengths of the last fit) makes the next fit a few passes long."""
+    ``start`` (the strengths of the last fit) makes the next fit a few passes long.
+    ``info`` (a dict), when given, is told ``settled``: False when the fit stopped on its
+    time or pass limit before the numbers stood still (the next fit carries on from here)."""
     wins: dict = {}
     count: dict = {}
     met: dict = {}
@@ -128,6 +167,7 @@ def fit(duels: Mapping, start: Optional[Mapping] = None, prior: float = PRIOR,
             row[b] = row.get(b, 0) + n
     strength = {name: float((start or {}).get(name) or 1.0) for name in wins}
     stop_at = time.perf_counter() + budget
+    settled = not met
     for _ in range(max_passes):
         moved = 0.0
         for name, others in met.items():
@@ -138,13 +178,20 @@ def fit(duels: Mapping, start: Optional[Mapping] = None, prior: float = PRIOR,
             new = (wins[name] + prior) / against
             moved = max(moved, abs(math.log(new / mine)))
             strength[name] = new
-        if moved < CLOSE_ENOUGH or time.perf_counter() > stop_at:
+        if moved < CLOSE_ENOUGH:
+            settled = True
             break
+        if time.perf_counter() > stop_at:
+            break
+    if info is not None:
+        info["settled"] = settled
     return strength, count
 
 
 def points(strength: float) -> int:
-    return int(round(AVERAGE + SCALE * math.log10(strength)))
+    """The number shown for a strength; never below 0 (a player who has lost 100,000 duels to
+    one opponent would otherwise show a minus number)."""
+    return max(0, int(round(AVERAGE + SCALE * math.log10(strength))))
 
 
 def win_chance(mine: float, theirs: float) -> float:
@@ -157,23 +204,25 @@ class Ratings:
 
     def __init__(self, strength: Optional[Mapping] = None, duels: Optional[Mapping] = None,
                  min_duels: int = MIN_DUELS, main: Optional[Mapping] = None,
-                 team: Optional[Mapping] = None) -> None:
+                 team: Optional[Mapping] = None, settled: bool = True) -> None:
+        self.settled = bool(settled)        # False: the fit hit its time limit, the numbers are still moving
         self._strength = dict(strength or {})
         self._duels = dict(duels or {})
         self._min = min_duels
         self._main = dict(main or {})       # name -> its player's main name (linked names)
         self._team = {name: int(round(value)) for name, value in (team or {}).items()}   # mmr_teamplay.py
         self._combat = {name: points(value) for name, value in self._strength.items()}
-        self._points = {name: value + self._team.get(name, 0) for name, value in self._combat.items()}
+        self._points = {name: max(0, value + self._team.get(name, 0)) for name, value in self._combat.items()}
 
     @classmethod
     def from_duels(cls, duels: Mapping, before: Optional["Ratings"] = None,
                    main: Optional[Mapping] = None, team: Optional[Mapping] = None) -> "Ratings":
         """Fitted on ``duels`` (as ``load_duels`` gives them), linked names rated as one.
         ``team`` ({main name: points}) is the team play part, added on top of the fit."""
+        info: dict = {}
         strength, count = fit(group_duels(duels, main),
-                              start=before._strength if before is not None else None)
-        return cls(strength, count, main=main, team=team)
+                              start=before._strength if before is not None else None, info=info)
+        return cls(strength, count, main=main, team=team, settled=info.get("settled", True))
 
     @classmethod
     def from_db(cls, db, before: Optional["Ratings"] = None, main: Optional[Mapping] = None,
@@ -249,6 +298,11 @@ class Ratings:
     def players(self) -> list:
         """Every player with a duel (main names), rated or not."""
         return list(self._duels)
+
+    def any(self) -> bool:
+        """True when at least one player has a duel.  No duel at all = no ratings (an empty
+        database, or a WolfRAT that cannot read the server): nothing says NEW for everybody."""
+        return any(n > 0 for n in self._duels.values())
 
     def known(self) -> int:
         """How many players have a number that is shown."""

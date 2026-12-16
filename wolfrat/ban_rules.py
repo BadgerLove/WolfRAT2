@@ -44,6 +44,9 @@ class BanEntry:
     last_hit_name: str = ""
     last_hit_ip: str = ""
     linked: str = ""               # the IP this name was banned with, or the name this IP belonged to
+    # A name taken from a real player (the online table, !ban, history): matched exactly, a
+    # '*' in it is a letter, never a wildcard (12-bans 3.11: banning 'Tr*' removed Troy).
+    exact: bool = False
 
     def key(self) -> tuple[str, str]:
         return self.kind, self.value.lower()
@@ -64,19 +67,46 @@ class BanEntry:
         entry.reason = str(entry.reason or "")
         entry.added_by = str(entry.added_by or "")
         entry.linked = str(entry.linked or "")
+        entry.exact = entry.exact is True
         try:
             entry.added_at = float(entry.added_at or 0.0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             entry.added_at = 0.0
+        if not sane_time(entry.added_at):
+            entry.added_at = 0.0                   # 12-bans 3.5: 1e18 stopped WolfRAT starting
         try:
             entry.expires_at = None if entry.expires_at in (None, "") else float(entry.expires_at)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            entry.expires_at = None
+        if entry.expires_at is not None and not sane_time(entry.expires_at):
+            # Infinity, NaN or past what the PC can show as a date (99999999d): a ban for
+            # good, as it was meant (12-bans 3.5).
             entry.expires_at = None
         try:
             entry.hits = int(entry.hits or 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             entry.hits = 0
+        for stamp in ("last_hit_at",):
+            value = getattr(entry, stamp)
+            try:
+                value = None if value in (None, "") else float(value)
+            except (TypeError, ValueError, OverflowError):
+                value = None
+            setattr(entry, stamp, value if value is None or sane_time(value) else None)
         return entry
+
+
+LATEST_TIME = 32503680000.0      # 3000-01-01: past this Windows can't turn a time into a date
+MAX_EXPIRY_SECONDS = 10 * 365 * 86400
+
+
+def sane_time(value) -> bool:
+    """A time WolfRAT can store and show: a real number from 1970 up to the year 3000."""
+    try:
+        value = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return value == value and 0.0 <= value < LATEST_TIME
 
 
 # ---- matching ---------------------------------------------------------------
@@ -89,6 +119,10 @@ def looks_like_ip_pattern(text: str) -> bool:
 def ip_pattern_problem(pattern: str) -> Optional[str]:
     """Plain-words reason a pattern is unusable, or None when it is fine."""
     p = pattern.strip()
+    # '081.*' or '81.02.*' never match anybody (the wildcard compares text): refuse
+    # them instead of letting the owner think a range is banned (12-bans 3.17).
+    if any(len(part) > 1 and part.startswith("0") for part in re.split(r"[.\-/\s]+", p) if part.isdigit()):
+        return "a number in the address starts with 0 (write 81.2.* not 81.02.*)"
     try:
         if _IPV4.match(p):
             ipaddress.IPv4Address(p)
@@ -133,11 +167,32 @@ def ip_matches(pattern: str, ip: str) -> bool:
     return False
 
 
-def name_matches(pattern: str, name: str) -> bool:
+def ip_pattern_size(pattern: str) -> int:
+    """How many addresses a pattern covers (1 for a plain address, 0 when unusable)."""
+    p = pattern.strip()
+    try:
+        if _IPV4.match(p):
+            return 1
+        if _WILD.match(p):
+            return 256 ** (4 - (len(p.split(".")) - 1))
+        if _CIDR.match(p):
+            return ipaddress.IPv4Network(p, strict=False).num_addresses
+        if _RANGE.match(p):
+            lo, hi = (ipaddress.IPv4Address(x.strip()) for x in p.split("-"))
+            return max(0, int(hi) - int(lo) + 1)
+    except ValueError:
+        return 0
+    return 0
+
+
+WIDE_RANGE = 65536               # wider than a /16 asks first (12-bans 3.17)
+
+
+def name_matches(pattern: str, name: str, exact: bool = False) -> bool:
     p, n = pattern.strip().lower(), (name or "").strip().lower()
     if not p or not n:
         return False
-    if p.endswith("*"):
+    if p.endswith("*") and not exact:
         return n.startswith(p[:-1]) if p[:-1] else False
     return p == n
 
@@ -145,7 +200,7 @@ def name_matches(pattern: str, name: str) -> bool:
 def entry_matches(entry: BanEntry, name: str, ip: str) -> bool:
     if entry.kind == KIND_IP:
         return ip_matches(entry.value, ip)
-    return name_matches(entry.value, name)
+    return name_matches(entry.value, name, getattr(entry, "exact", False))
 
 
 def find_match(entries: Iterable[BanEntry], name: str, ip: str, now: float) -> Optional[BanEntry]:
@@ -198,16 +253,43 @@ class BanList:
         self.entries[:] = [e for e in self.entries if not any(e is g for g in gone)]
         return gone
 
-    def purge_expired(self, now: float) -> int:
+    PURGE_GRACE_SECONDS = 86400
+
+    def purge_expired(self, now: float, grace: float = PURGE_GRACE_SECONDS) -> int:
+        """Take off bans that ended more than ``grace`` ago (an ended ban already
+        lets the player in; the day's grace stops a PC clock that jumps forward for
+        a moment deleting every timed ban for good, 12-bans 3.14)."""
         before = len(self.entries)
-        self.entries[:] = [e for e in self.entries if e.is_live(now)]
+        self.entries[:] = [e for e in self.entries if e.expires_at is None or now < e.expires_at + grace]
         return before - len(self.entries)
 
     def check(self, name: str, ip: str, now: float) -> Optional[BanEntry]:
-        """The ban entry this player trips, or None (whitelist wins)."""
-        if find_match(self.whitelist, name, ip, now) is not None:
+        """The ban entry this player trips, or None (whitelist wins).
+
+        A whitelisted ADDRESS beats everything.  A whitelisted NAME beats name bans,
+        ranges and connection-check rules, but never a ban on that exact address:
+        anyone can join under a regular's name (12-bans 3.2)."""
+        white = find_match(self.whitelist, name, ip, now)
+        if white is not None:
+            if white.kind == KIND_IP:
+                return None
+            for entry in self.entries:
+                if (entry.kind == KIND_IP and entry.is_live(now) and _IPV4.match(entry.value.strip())
+                        and ip_matches(entry.value, ip)):
+                    return entry
             return None
         return find_match(self.entries, name, ip, now)
+
+    def covering_whitelist(self, entry: BanEntry, now: float) -> Optional[BanEntry]:
+        """The whitelist entry that would stop this ban doing anything (12-bans 3.22)."""
+        if entry.kind == KIND_NAME:
+            if entry.value.strip().endswith("*") and not entry.exact:
+                return None                    # a wildcard: can't say for every name
+            return find_match(self.whitelist, entry.value, "", now)
+        if _IPV4.match(entry.value.strip()):
+            return next((w for w in self.whitelist if w.kind == KIND_IP and w.is_live(now)
+                         and ip_matches(w.value, entry.value.strip())), None)
+        return None
 
     def to_json(self) -> dict:
         return {"entries": [e.to_json() for e in self.entries],
@@ -259,28 +341,46 @@ class Enforcer:
     def __init__(self, cooldown: float = PUNT_COOLDOWN_SECONDS):
         self._cooldown = cooldown
         self._recent: dict[str, float] = {}
+        self.unsure: list = []           # names two players share this poll (addresses not acted on)
 
     def note_punted(self, name: str, ip: str, now: float) -> None:
         """A punt was just sent by hand (button / !ban) - do not double up this tick."""
         self._recent[f"{name.lower()}|{ip}"] = now
 
     def decide(self, bans: BanList, players: Iterable[dict], ips: dict, now: float) -> list:
-        """players = admin-port dicts (id, name); ips = name -> ip from the process."""
+        """players = admin-port dicts (id, name); ips = name -> ip from the process.
+
+        Two players with one name: the address is read by name, so whose address it is
+        can't be told.  A match by address is then never acted on (12-bans 3.10 punted
+        the other one); a match by name still removes both.  ``unsure`` lists them."""
         removals = []
         present = set()
+        players = list(players)
+        counts: dict = {}
+        for player in players:
+            key = str(player.get("name", "")).lower()
+            counts[key] = counts.get(key, 0) + 1
+        self.unsure = sorted({str(p.get("name", "")) for p in players
+                              if counts.get(str(p.get("name", "")).lower(), 0) > 1})
         for player in players:
             name = str(player.get("name", ""))
-            present.add(f"{name.lower()}|{ips.get(name, '') or ''}")
+            if counts.get(name.lower(), 0) > 1:
+                present.add(f"{name.lower()}||{player.get('id', '')}")
+            else:
+                present.add(f"{name.lower()}|{ips.get(name, '') or ''}")
         # forget anyone who has left (the punt worked) or whose cooldown ran out
         self._recent = {k: t for k, t in self._recent.items()
                         if k in present and now - t < self._cooldown}
         for player in players:
             name = str(player.get("name", ""))
             ip = str(ips.get(name, "") or "")
+            if counts.get(name.lower(), 0) > 1:
+                ip = ""                         # not known which of them has it
             entry = bans.check(name, ip, now)
             if entry is None:
                 continue
-            mark = f"{name.lower()}|{ip}"
+            mark = (f"{name.lower()}||{player.get('id', '')}" if counts.get(name.lower(), 0) > 1
+                    else f"{name.lower()}|{ip}")
             if mark in self._recent:
                 continue
             self._recent[mark] = now
@@ -305,23 +405,42 @@ _UNITS = {"m": 60, "h": 3600, "d": 86400, "w": 7 * 86400}
 
 def parse_expiry(text: str, now: float) -> Optional[float]:
     """'never'/'' -> None; '7d' / '12h' / '30m' / '2w' -> absolute time;
-    'YYYY-MM-DD' -> midnight that day (local)."""
+    'YYYY-MM-DD' -> midnight that day (local); 'YYYY-MM-DD HH:MM' -> that minute.
+    At most ten years ahead; a date in the past is refused (12-bans 3.5: 99999999d
+    was accepted and stopped WolfRAT starting)."""
     t = (text or "").strip().lower()
     if not t or t in ("never", "permanent", "perm", "-", "none"):
         return None
+    bad = ValueError(f"'{text}' is not an expiry - use 7d, 12h, 30m or a date like 2026-12-31")
     m = _DURATION.match(t)
     if m:
-        return now + int(m.group(1)) * _UNITS[m.group(2).lower()]
-    try:
-        return time.mktime(time.strptime(t[:10], "%Y-%m-%d"))
-    except ValueError:
-        raise ValueError(f"'{text}' is not an expiry - use 7d, 12h, 30m or a date like 2026-12-31")
+        if len(m.group(1)) > 7:
+            raise ValueError(f"'{text}' is too long - a ban can be at most 10 years, or 'never'")
+        seconds = int(m.group(1)) * _UNITS[m.group(2).lower()]
+        if seconds > MAX_EXPIRY_SECONDS:
+            raise ValueError(f"'{text}' is too long - a ban can be at most 10 years, or 'never'")
+        return now + seconds
+    when = None
+    for shape, size in (("%Y-%m-%d %H:%M", 16), ("%Y-%m-%d", 10)):
+        try:
+            when = time.mktime(time.strptime(t[:size], shape))
+            break
+        except (ValueError, OverflowError, OSError):
+            continue
+    if when is None:
+        raise bad
+    if not sane_time(when) or when - now > MAX_EXPIRY_SECONDS:
+        raise ValueError(f"'{text}' is too far ahead - a ban can be at most 10 years, or 'never'")
+    return when
 
 
 def format_expiry(expires_at: Optional[float]) -> str:
     if expires_at is None:
         return "never"
-    return time.strftime("%Y-%m-%d %H:%M", time.localtime(expires_at))
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(expires_at))
+    except (ValueError, OverflowError, OSError):
+        return "never"                 # a time the PC can't show is kept as a ban for good
 
 
 def _split_fields(line: str) -> list[str]:
@@ -334,50 +453,128 @@ def _split_fields(line: str) -> list[str]:
     return [line.strip()]
 
 
+def _entry_from(raw: str, value: str, reason: str, expiry_text: str, kind_text: str, *,
+                now: float, added_by: str, wide_ok: bool) -> ParsedLine:
+    """One value (already cut out of its line) into an entry, or the reason it can't be."""
+    if not value:
+        return ParsedLine(raw, None, "no name or address on this line")
+    kind_text = (kind_text or "").strip().lower()
+    if kind_text not in (KIND_NAME, KIND_IP) and looks_like_ip_pattern(value):
+        kind_text = KIND_IP
+    if kind_text == KIND_IP:
+        problem = ip_pattern_problem(value)
+        if problem:
+            return ParsedLine(raw, None, problem)
+        if not wide_ok and ip_pattern_size(value) > WIDE_RANGE:
+            return ParsedLine(raw, None, f"{value} covers {ip_pattern_size(value):,} addresses - add a range "
+                                         "that wide by hand on the Ban list page if you mean it")
+        kind = KIND_IP
+    else:
+        if len(value) > 32:
+            return ParsedLine(raw, None, "a name longer than 32 characters cannot be a JO name")
+        kind = KIND_NAME
+    try:
+        expires = parse_expiry(expiry_text, now)
+    except ValueError as exc:
+        return ParsedLine(raw, None, str(exc))
+    return ParsedLine(raw, BanEntry(kind, value, reason, added_by, now, expires))
+
+
+def parse_single(value: str, reason: str = "", expiry: str = "", *, now: float, added_by: str = "admin",
+                 wide_ok: bool = False) -> ParsedLine:
+    """What the owner typed in the Add box: ONE value, whatever it starts with.  A clan
+    tag like '[FMJ]Troll', '#1Sniper', '//Slash', a name starting with 'Ban ' or holding
+    '|' is a name, never a comment, a section or a banlist line (12-bans 3.12)."""
+    value = (value or "").strip()
+    return _entry_from(value, value, (reason or "").strip(), expiry, "", now=now, added_by=added_by,
+                       wide_ok=wide_ok)
+
+
+def _quoted_value(line: str):
+    """'"a | b" | reason | ...' -> ('a | b', ['reason', ...]); None when not quoted."""
+    if not line.startswith('"'):
+        return None
+    end = 1
+    out = []
+    while end < len(line):
+        ch = line[end]
+        if ch == '"':
+            if line[end + 1:end + 2] == '"':      # "" is a quote inside the value
+                out.append('"'); end += 2; continue
+            break
+        out.append(ch); end += 1
+    rest = line[end + 1:].strip()
+    if rest.startswith("|"):
+        rest = rest[1:]
+    fields = [part.strip() for part in rest.split("|")] if rest.strip() else []
+    return "".join(out), fields
+
+
 def parse_import(text: str, *, now: float, added_by: str = "import") -> list[ParsedLine]:
-    """One entry per line: ``value``, ``value | reason``, ``value | reason | expiry``.
-    Value = a name, an IP, ``198.51.*``, ``198.51.0.0/16`` or ``a.b.c.d-e.f.g.h``.
-    Blank lines, ``#``/``//``/``;`` comments and ``[sections]`` are ignored."""
+    """One entry per line: ``value``, ``value | reason``, ``value | reason | expiry``
+    (``| name`` or ``| ip`` after the expiry says which the value is).
+    Value = a name, an IP, ``198.51.*``, ``198.51.0.0/16`` or ``a.b.c.d-e.f.g.h``; a
+    value in double quotes is taken as it stands (WolfRAT's own export quotes any value
+    that would be read otherwise).  Blank lines, ``#``/``//``/``;`` comments and
+    ``[sections]`` are listed as skipped."""
     out = []
     for raw in text.splitlines():
         line = raw.strip()
-        if not line or line.startswith(("#", "//", ";", "[")):
+        if not line:
+            continue
+        quoted = _quoted_value(line)
+        if quoted is not None:
+            value, fields = quoted
+            out.append(_entry_from(raw, value, fields[0] if fields else "",
+                                   fields[1] if len(fields) > 1 else "",
+                                   fields[2] if len(fields) > 2 else "",
+                                   now=now, added_by=added_by, wide_ok=True))
+            continue
+        if line.startswith(("#", "//", ";", "[")):
+            if not line.startswith("# WolfRAT ban list"):
+                out.append(ParsedLine(raw, None, "a comment or [section] line"))
             continue
         if line.upper().startswith("BAN "):          # JO's own banlist.txt: BAN "pcid" "name"
-            quoted = re.findall(r'"([^"]*)"', line)
-            if len(quoted) >= 2 and quoted[1].strip():
-                line = quoted[1].strip()
+            quoted_names = re.findall(r'"([^"]*)"', line)
+            if len(quoted_names) >= 2 and quoted_names[1].strip():
+                line = quoted_names[1].strip()
+                out.append(_entry_from(raw, line, "", "", KIND_NAME, now=now, added_by=added_by,
+                                       wide_ok=True))
             else:
-                out.append(ParsedLine(raw, None, "JO banlist line without a name")); continue
+                out.append(ParsedLine(raw, None, "JO banlist line without a name"))
+            continue
         fields = _split_fields(line)
-        value = fields[0].strip().strip('"')
-        if not value:
-            out.append(ParsedLine(raw, None, "no name or address on this line")); continue
-        reason = fields[1].strip() if len(fields) > 1 else ""
-        expiry_text = fields[2].strip() if len(fields) > 2 else ""
-        if looks_like_ip_pattern(value):
-            problem = ip_pattern_problem(value)
-            if problem:
-                out.append(ParsedLine(raw, None, problem)); continue
-            kind = KIND_IP
-        else:
-            if len(value) > 32:
-                out.append(ParsedLine(raw, None, "a name longer than 32 characters cannot be a JO name")); continue
-            kind = KIND_NAME
-        try:
-            expires = parse_expiry(expiry_text, now)
-        except ValueError as exc:
-            out.append(ParsedLine(raw, None, str(exc))); continue
-        out.append(ParsedLine(raw, BanEntry(kind, value, reason, added_by, now, expires)))
+        out.append(_entry_from(raw, fields[0].strip().strip('"'),
+                               fields[1].strip() if len(fields) > 1 else "",
+                               fields[2].strip() if len(fields) > 2 else "",
+                               fields[3].strip() if len(fields) > 3 else "",
+                               now=now, added_by=added_by, wide_ok=True))
     return out
 
 
+def _needs_quotes(entry: BanEntry) -> bool:
+    v = entry.value
+    return (any(ch in v for ch in '|\t,="') or v != v.strip()
+            or v.startswith(("#", "//", ";", "[")) or v.upper().startswith("BAN ")
+            or (entry.kind == KIND_NAME and looks_like_ip_pattern(v)))
+
+
 def export_lines(entries: Iterable[BanEntry]) -> str:
-    """The same shape parse_import reads, so a file round-trips."""
-    rows = ["# WolfRAT ban list - one per line: value | reason | expiry (never, 7d, 12h or a date)"]
+    """The same shape parse_import reads, so a file round-trips: a value that would be
+    read as something else is quoted, the expiry keeps its time of day, and the kind is
+    written last (12-bans 3.12, 3.13)."""
+    rows = ["# WolfRAT ban list - one per line: value | reason | expiry (never, 7d, 12h or a date "
+            "and time) | name or ip"]
     for e in entries:
-        expiry = "never" if e.expires_at is None else time.strftime("%Y-%m-%d", time.localtime(e.expires_at))
-        rows.append(f"{e.value} | {e.reason.replace('|', '/')} | {expiry}")
+        if e.expires_at is None:
+            expiry = "never"
+        else:
+            try:
+                expiry = time.strftime("%Y-%m-%d %H:%M", time.localtime(e.expires_at))
+            except (ValueError, OverflowError, OSError):
+                expiry = "never"
+        value = ('"' + e.value.replace('"', '""') + '"') if _needs_quotes(e) else e.value
+        rows.append(f"{value} | {e.reason.replace('|', '/')} | {expiry} | {e.kind}")
     return "\n".join(rows) + "\n"
 
 

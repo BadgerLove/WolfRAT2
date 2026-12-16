@@ -69,7 +69,8 @@ def test_whitelist_beats_a_ban_and_expiry_ends_one():
     bans.add(name("Troll", expires_at=NOW + 60))
     assert bans.check("troll", "", NOW + 59) is not None
     assert bans.check("troll", "", NOW + 61) is None
-    assert bans.purge_expired(NOW + 61) == 1
+    assert bans.purge_expired(NOW + 61) == 0                 # ended, kept a day (12-bans 3.14)
+    assert bans.purge_expired(NOW + 60 + 86401) == 1
 
 
 def test_add_replaces_same_entry_and_keeps_its_hit_count():
@@ -145,7 +146,9 @@ def test_import_accepts_every_shape_we_promised():
     assert troll.reason == "griefing" and troll.expires_at == NOW + 7 * 86400 and troll.added_by == "test"
     assert good[5].entry.reason == "babstats style reason"
     assert good[7].entry.expires_at == time.mktime(time.strptime("2026-12-31", "%Y-%m-%d"))
-    assert len(bad) == 1 and bad[0].problem == "not a valid IP address"
+    # every skipped line is listed, comments and [sections] too (12-bans 3.12)
+    assert [r.problem for r in bad] == ["a comment or [section] line", "a comment or [section] line",
+                                        "not a valid IP address"]
 
 
 def test_bad_expiry_is_reported_not_guessed():

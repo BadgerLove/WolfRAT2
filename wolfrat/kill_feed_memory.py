@@ -60,6 +60,7 @@ from wolfrat.jo_players import (
     LocalServerPlayers,
 )
 from wolfrat.map_weapons import ROUND_OVER_FLAG
+from wolfrat import game_modes
 
 KILLS_OFFSET = STATS_OFFSET + 4 * 5      # raw[5] enemy kills  = the list's Kills
 DEATHS_OFFSET = STATS_OFFSET + 4 * 7     # raw[7] deaths       = the list's Deaths
@@ -123,6 +124,10 @@ class KillFeedMemory:
         self._deaths: dict = {}          # victim slot -> _Death, waiting for the killer's counter
         self._killed_by: dict = {}       # victim slot -> (killer name, seen) for the death event
         self._held: list = []            # kills waiting for their victim's death
+        # King of the Hill (two teams, Dale 2026-12-15; the engine scores a kill on your own
+        # side as an enemy kill there): killer slot -> [seen times] of team kills not yet
+        # taken back out of that killer's counter.
+        self._teamkills: dict = {}
         self._counting = False
         self._new_map = False
         self._round_over = False
@@ -133,6 +138,7 @@ class KillFeedMemory:
     # ---- control ---------------------------------------------------------------------
     def start(self, new_map: bool = False) -> None:
         self._seen, self._deaths, self._killed_by, self._held = {}, {}, {}, []
+        self._teamkills = {}
         self._counting = False
         self._new_map = new_map
 
@@ -225,6 +231,8 @@ class KillFeedMemory:
                 victim, death = mine[0]
                 del self._deaths[victim]
                 events.append(FeedEvent("kill", held.name, death.victim.strip(), death.clock, held.slot))
+            elif self._teamkills.get(held.slot):
+                self._teamkills[held.slot].pop(0)  # a KOTH team kill the counter took as a kill
             elif now - held.seen >= HOLD_SECONDS:
                 events.append(FeedEvent("kill", held.name, "", None, held.slot))
             else:
@@ -251,6 +259,9 @@ class KillFeedMemory:
                         if now - d.seen < DEATH_KEEP_SECONDS and v in rows}
         self._killed_by = {v: k for v, k in self._killed_by.items()
                            if now - k[1] <= DEATH_KEEP_SECONDS and v in rows}
+        self._teamkills = {k: [t for t in seen if now - t < DEATH_KEEP_SECONDS]
+                           for k, seen in self._teamkills.items() if k in rows}
+        self._teamkills = {k: seen for k, seen in self._teamkills.items() if seen}
         # In the order they happened; a kill and a death on the same frame: the kill
         # first.  A death with no clock (the slot's clock is back to 0: respawned or
         # revived since) goes FIRST: that player is alive again, so a kill of theirs
@@ -324,7 +335,7 @@ class KillFeedMemory:
         """Every player killed by an enemy player since the last poll: kept until
         the killer's counter shows the kill, and the killer's name for the death."""
         by_entity = {r.entity: slot for slot, r in rows.items() if r.entity}
-        game_type = None
+        game_type = teams = None
         for slot, row in rows.items():
             last = before.get(slot)
             if (not row.died_at or not row.entity or last is None or last.name != row.name
@@ -336,8 +347,11 @@ class KillFeedMemory:
                 continue                          # no player killed them, or a suicide
             if game_type is None:
                 game_type = _u32(mem, GAME_TYPE_VA)
-            if game_type & TEAMS and (mem.read(attacker + TEAM_OFFSET, 1)
-                                      == mem.read(row.entity + TEAM_OFFSET, 1)):
+                teams = game_modes.round_has_teams(game_type, mem, by_entity, TEAM_OFFSET)
+            if teams and (mem.read(attacker + TEAM_OFFSET, 1)
+                          == mem.read(row.entity + TEAM_OFFSET, 1)):
+                if game_modes.engine_has_no_teams(game_type):
+                    self._teamkills.setdefault(killer, []).append(now)
                 continue                          # a team kill
             killer_name = rows[killer].name.strip()
             self._deaths[slot] = _Death(row.died_at, killer, killer_name, row.name, now)

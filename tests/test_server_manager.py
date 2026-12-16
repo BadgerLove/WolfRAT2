@@ -1688,6 +1688,9 @@ class ServerManagerFacadeTests(unittest.TestCase):
                 AdminOperation.PLAYER_LIST,
                 AdminOperation.SET_SETTING,
                 AdminOperation.GET_GAMESETTINGS,
+                # Balance Teams says who moved once the moves are done
+                # (review 2026-12-15 04-players 64 / B17).
+                AdminOperation.CHAT_SEND,
             ],
             [spec.operation for spec in self.session.specs],
         )

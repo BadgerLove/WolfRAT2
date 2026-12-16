@@ -127,11 +127,14 @@ def test_one_pass_is_enough_to_stay_put_when_nothing_changed():
 
 def test_only_real_kills_in_the_records_are_duels():
     db = mmr_core.open_db(":memory:")
+    db.execute("INSERT INTO rounds (id, started, mission, game_type) VALUES (1, 0.0, 'TDM-Test.bms', 65536)")
     rows = [("kill", "alpha", "bravo"), ("kill", "alpha", "bravo"), ("kill", "bravo", "alpha"),
             ("teamkill", "alpha", "charlie"), ("suicide", None, "alpha"), ("ai", None, "bravo"),
             ("died", None, "bravo"), ("kill", "", "bravo"), ("kill", "alpha", "alpha")]
     for how, killer, victim in rows:
-        db.execute("INSERT INTO kills (t, how, killer_lower, victim_lower) VALUES (1.0, ?, ?, ?)", (how, killer, victim))
+        db.execute("INSERT INTO kills (round_id, t, how, killer_lower, victim_lower) VALUES (1, 1.0, ?, ?, ?)",
+                   (how, killer, victim))
+    db.execute("INSERT INTO kills (round_id, t, how, killer_lower, victim_lower) VALUES (NULL, 9.0, 'kill', 'bravo', 'alpha')")
 
     assert mr.load_duels(db) == {("alpha", "bravo"): 2, ("bravo", "alpha"): 1}
     ratings = Ratings.from_db(db)

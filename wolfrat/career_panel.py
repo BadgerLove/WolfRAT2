@@ -20,11 +20,13 @@ from PyQt6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QGroupBox, QH
 from wolfrat import safe_store
 from wolfrat import career
 from wolfrat.career import CareerStore, CareerTracker, Rank, build_ranks
+from wolfrat.kill_feed_memory import KillFeedMemory
 
 SETTINGS_FILE = "wolfrat_career.json"
 DATABASE_FILE = "wolfrat_career.db"
 FLUSH_MS = 10000
 LINKED_SECONDS = 5.0
+SETTLE_SECONDS = 180.0     # global stats: a finished round the hub has not counted by then never will be
 DEFAULTS = {"track": True, "stats": True, "rank": True, "announce": True, "announce_from": 6,
             "tone": True}
 
@@ -54,9 +56,26 @@ class RanksDialog(QDialog):
             row.addWidget(button)
         layout.addLayout(row)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        self.problem_lbl = QLabel()
+        self.problem_lbl.setWordWrap(True)
+        self.problem_lbl.setStyleSheet("color: #c03030;")
+        layout.addWidget(self.problem_lbl)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    def accept(self) -> None:
+        """Never close with a row that can't be read: it would be dropped without a word."""
+        bad = self.bad_rows()
+        if bad:
+            self.table.clearSelection()
+            for at in bad:
+                self.table.selectRow(at)
+            self.problem_lbl.setText(
+                "Row " + ", ".join(str(at + 1) for at in bad) + ": the XP must be a whole number "
+                "(for example 5000, 5,000 or 5k). Fix or remove the marked rows, then press OK.")
+            return
+        super().accept()
 
     def _fill(self, rows) -> None:
         self.table.setRowCount(0)
@@ -82,14 +101,71 @@ class RanksDialog(QDialog):
     def _defaults(self) -> None:
         self._fill(career.DEFAULT_RANKS)
 
+    @staticmethod
+    def parse_xp(text: str) -> Optional[int]:
+        """'5000', '5,000', '9 000', '5k', '1.5k', '2m' -> the number; anything else None."""
+        raw = str(text or "").replace(",", "").replace(" ", "").replace(" ", "").lower()
+        scale = 1
+        if raw.endswith("k"):
+            raw, scale = raw[:-1], 1000
+        elif raw.endswith("m"):
+            raw, scale = raw[:-1], 1000000
+        if not raw or not raw.isascii():
+            return None
+        try:
+            value = float(raw) * scale
+        except ValueError:
+            return None
+        if value < 0 or value != value or value > 10 ** 12 or (scale == 1 and not raw.isdigit()):
+            return None
+        return int(round(value))
+
+    def _row(self, at: int) -> tuple:
+        name = self.table.item(at, 0).text().strip() if self.table.item(at, 0) else ""
+        xp = self.parse_xp(self.table.item(at, 1).text() if self.table.item(at, 1) else "")
+        return name, xp
+
+    def bad_rows(self) -> list:
+        """Rows with a name but an XP that can't be read (an empty row is just left out)."""
+        bad = []
+        for at in range(self.table.rowCount()):
+            name, xp = self._row(at)
+            raw = self.table.item(at, 1).text().strip() if self.table.item(at, 1) else ""
+            if (name or raw) and (not name or xp is None):
+                bad.append(at)
+        return bad
+
     def rows(self) -> list:
         found = []
         for at in range(self.table.rowCount()):
-            name = self.table.item(at, 0).text().strip() if self.table.item(at, 0) else ""
-            xp = (self.table.item(at, 1).text() if self.table.item(at, 1) else "").replace(",", "").strip()
-            if name and xp.isdigit():
-                found.append((name, int(xp)))
+            name, xp = self._row(at)
+            if name and xp is not None:
+                found.append((name, xp))
         return found
+
+
+class _HandleReader:
+    """KillFeedMemory's reader, on a server handle somebody else holds (never released here)."""
+
+    def __init__(self, source: Callable[[], object]) -> None:
+        self._source = source
+        self.status = "Server's memory not read on this PC."
+
+    def handle(self):
+        try:
+            return self._source()
+        except Exception:
+            return None
+
+    @property
+    def pid(self):
+        mem = self.handle()
+        if mem is None:
+            return None
+        return getattr(mem, "pid", None) or id(mem)     # a new handle = a new count
+
+    def release(self, _why: str) -> None:
+        pass
 
 
 class CareerPanel(QGroupBox):
@@ -116,12 +192,18 @@ class CareerPanel(QGroupBox):
         # !kd, rank ups and the web admin read the hub's totals and ladder.  This PC's totals are
         # still counted, so unticking falls back at once.
         self.global_link = None
-        self._offsets: dict = {}          # name_lower -> (table version, XP beyond this PC's total)
+        # The server handle the Save player stats box reads with (main window wiring): the best
+        # streak comes from the kill feed in the order things happened (Dale 2026-12-15).
+        self.memory_source: Callable[[], object] = lambda: None
+        self.waiting_reason: Callable[[], str] = lambda: ""     # why there's no server (04 #17)
+        self._feed = KillFeedMemory(reader=_HandleReader(lambda: self.memory_source()))
+        self._offsets: dict = {}          # name_lower -> {version, hub XP, XP here the hub has not counted yet}
         self._announced: dict = {}        # name_lower -> highest rank announced (global mode, this run)
+        self._deferred: dict = {}         # name_lower -> rank reached in a round the hub will not count (yet)
         try:
             self.store = CareerStore(os.path.join(folder, DATABASE_FILE))
             self.tracker = CareerTracker(self.store, ranks=self.ranks, ranked_up=self._ranked_up,
-                                         xp_offset=self._xp_offset)
+                                         xp_offset=self._xp_offset, log=self._log)
         except Exception as exc:                 # a locked or broken file: the rest of WolfRAT still runs
             self._log(f"could not open {DATABASE_FILE}: {exc}")
         self._build()
@@ -173,20 +255,76 @@ class CareerPanel(QGroupBox):
         except Exception:
             return None
 
-    def _xp_offset(self, name: str) -> int:
-        """Global XP beyond this PC's total, worked out once per hub table (0 with the box off)."""
+    def _xp_offset(self, name: str, gained: int = 0, new_round: bool = False) -> int:
+        """Global XP beyond this PC's total (0 with the box off), so that this PC's XP + the offset = the
+        hub's XP + what this server has earned that the hub has not counted yet.
+
+        Review 2026-12-15, 04-players 37: the offset used to be worked out again from each new hub
+        table, and a table that did not hold the open round yet threw away the XP earned in it, so
+        most rank-ups were never seen on a busy hub.  Now the XP earned here is kept as 'not counted
+        yet' (the open round, and finished rounds) and taken off only as the hub's number grows; a
+        finished round the hub has still not counted SETTLE_SECONDS after everything reached it is
+        one it will not count (fewer than 4 players, co-op), and is dropped."""
         view = self._global()
         if view is None:
             return 0
         key = name.strip().lower()
-        known = self._offsets.get(key)
-        if known is not None and known[0] == view.version:
-            return known[1]
-        global_xp = view.xp(name)
+        now = time.monotonic()
+        hub_xp = view.xp(name) or 0
         local = self.store.peek(name) if self.store is not None else None
-        offset = 0 if global_xp is None else global_xp - (local.xp if local is not None else 0)
-        self._offsets[key] = (view.version, offset)
-        return offset
+        local_xp = local.xp if local is not None else 0
+        st = self._offsets.get(key)
+        if st is None:
+            st = self._offsets[key] = {"version": view.version, "hub": hub_xp, "open": 0, "done": []}
+        else:
+            if new_round and st["open"]:
+                st["done"].append([st["open"], now])
+                st["open"] = 0
+            if view.version != st["version"]:
+                growth = hub_xp - st["hub"]
+                st["version"], st["hub"] = view.version, hub_xp
+                for chunk in st["done"]:                   # the hub counts the oldest rounds first
+                    if growth <= 0:
+                        break
+                    take = min(max(chunk[0], 0), growth)
+                    chunk[0] -= take
+                    growth -= take
+                if growth > 0 and st["open"] > 0:          # a leaver's upload carries the open round so far
+                    st["open"] -= min(st["open"], growth)
+            settled = self._hub_settled()
+            st["done"] = [c for c in st["done"] if c[0] > 0 and not (settled and now - c[1] > SETTLE_SECONDS)]
+        pending = st["open"] + sum(c[0] for c in st["done"])
+        st["open"] += int(gained or 0)
+        self._release_deferred(key, local.name if local is not None else name, hub_xp, hub_xp + pending)
+        return hub_xp + pending - local_xp
+
+    def _hub_settled(self) -> bool:
+        link = getattr(self, "global_link", None)
+        try:
+            return bool(link is not None and link.settled())
+        except Exception:
+            return False
+
+    def _round_counts(self) -> Optional[bool]:
+        """Will the hub count the round being played (4 real players, not co-op)?  None = not known."""
+        link = getattr(self, "global_link", None)
+        try:
+            return link.round_counts() if link is not None else None
+        except Exception:
+            return None
+
+    def _release_deferred(self, key: str, name: str, hub_xp: int, estimate: int) -> None:
+        """A rank reached in a round the hub would not count: announce it once the round counts (a 4th
+        player came) or the hub's own number holds it; forget it when the XP turned out not to count."""
+        held = self._deferred.get(key)
+        if held is None:
+            return
+        if estimate < held.xp:
+            del self._deferred[key]
+            return
+        if hub_xp >= held.xp or self._round_counts() is True:
+            del self._deferred[key]
+            self._ranked_up(name, held)
 
     def peek(self, name: str):
         """A player's totals for showing (web admin): the hub's with global stats on, else this PC's."""
@@ -200,7 +338,27 @@ class CareerPanel(QGroupBox):
         if not self.tracking:
             return
         self._observed_at = time.monotonic()
+        slots = list(slots)
+        rebased = frozenset(rebased)
+        for slot in slots:
+            if slot.key in rebased:              # old score written back: not kills made now
+                try:
+                    self._feed.restored(slot.name, slot.kills, slot.deaths)
+                except Exception:
+                    pass
         self.tracker.observe(slots, rebased)
+        try:
+            events = self._feed.poll()
+        except Exception as exc:                 # the streak never stops the totals
+            events = None
+            self._log(f"kill feed for the best streak failed: {exc}")
+        if events:
+            self.tracker.feed(events)
+
+    def switched_off(self, command: str) -> bool:
+        """The owner has stats tracking on and this command's box unticked: the command is
+        off, and nothing else (the old !kd line) answers in its place (04-players #10)."""
+        return self.tracking and not self._settings.get(command.lstrip("!"), False)
 
     def tone_wanted(self) -> bool:
         """Rank-up lines should go out with the sound for the promoted player."""
@@ -242,6 +400,16 @@ class CareerPanel(QGroupBox):
             key = name.strip().lower()
             if rank.number <= self._announced.get(key, 0):
                 return
+            if self._round_counts() is False:
+                # the hub will not count this round as it stands (fewer than 4 players, co-op): the line
+                # waits until it does, so a rank is never announced that !rank then does not show
+                held = self._deferred.get(key)
+                if held is None or rank.number > held.number:
+                    self._deferred[key] = rank
+                    self._log(f"{name} reached rank {rank.number} {rank.name} here; announced once the hub "
+                              f"counts the round")
+                return
+            self._deferred.pop(key, None)
             self._announced[key] = rank.number
         self._log(f"{name} reached rank {rank.number} {rank.name}")
         if self._settings["announce"] and self._settings["rank"] and rank.number >= int(self._settings["announce_from"]):
@@ -260,7 +428,10 @@ class CareerPanel(QGroupBox):
             "Adds up every player's kills, deaths, headshots, knife kills, medic revives and heals,\n"
             "zone takeovers, best kill streak, time played and XP, round after round.\n"
             "XP is the game's own exp points, the number on the end-of-round board.\n"
-            "Needs the server running on this PC.")
+            "Needs the server running on this PC.\n"
+            "Not the same as 'Enable stats tracking' on the Sprees tab: that one keeps the\n"
+            "older kills / deaths numbers, used by !kd (and !stats) only when this box has\n"
+            "nothing to read, for example on a WolfRAT that is not on the server's PC.")
         layout.addWidget(self.track_box)
         self.stats_box = self._tick_box(
             "!stats command", "stats",
@@ -335,7 +506,12 @@ class CareerPanel(QGroupBox):
         players = self.store.count()
         table = f"{players} player{'' if players == 1 else 's'} in the table, {len(self._ranks)} ranks."
         if not self.linked():
-            return f"Waiting - needs the server running on this PC. {table}"
+            from wolfrat.keep_stats import waiting_text
+            try:
+                why = self.waiting_reason()
+            except Exception:
+                why = ""
+            return f"{waiting_text(why)} {table}"
         count = self.tracker.tracking
         return f"On - counting {count} player{'' if count == 1 else 's'}. {table}"
 

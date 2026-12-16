@@ -83,6 +83,7 @@ class RoundTests(unittest.TestCase):
         s = Sim()
         s.look([], over=1)
         s.look([player(1, 'Ann', 1), player(2, 'Bob', 2)])
+        s.t += 9.0                                          # three deaths take a real player a few seconds
         s.look([player(1, 'Ann', 1, kills=7, deaths=3, xp=40, shots=90), player(2, 'Bob', 2)])
         s.look([player(2, 'Bob', 2)])                       # Ann drops
         s.look([player(3, 'Ann', 1, joined=2000), player(2, 'Bob', 2)])                                   # back, empty

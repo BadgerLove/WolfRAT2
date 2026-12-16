@@ -50,6 +50,20 @@ class Rig:
     def move(self, name, team):
         next(p for p in self.players if p["name"] == name)["team"] = str(team)
 
+    def land(self, actions, restore=True):
+        """The moves land: the next poll's player list shows them, which is when "Moved to" and
+        the private lines come out and a swap counts (review 2026-12-15 B5).  With ``restore``
+        the teams then go back as they were, so the test keeps its line-up."""
+        before = {p["name"]: p["team"] for p in self.players}
+        for action in actions:
+            if isinstance(action, Move):
+                self.move(action.player["name"], action.to_team)
+        confirmed = self.tick(5)
+        if restore:
+            for player in self.players:
+                player["team"] = before[player["name"]]
+        return confirmed
+
     def moved(self, actions):
         return {a.player["name"]: a.to_team for a in actions if isinstance(a, Move)}
 
@@ -119,9 +133,11 @@ def test_level_numbers_and_a_big_score_warns_then_swaps_one_each_way():
     moved = rig.moved(done)
     assert len(moved) == 2 and sorted(moved.values()) == [1, 2]
     assert moved["Hal"] == 1 and (moved.get("Ace") == 2 or moved.get("Bob") == 2)
-    assert [line for line in says(done) if line.startswith("Moved to Rebels: ")]
-    assert "Moved to Joint Ops: Hal" in says(done)
-    assert rig.balancer.state == "cooldown"
+    assert says(done) == [] and rig.balancer._swaps == 0             # nothing said or counted yet (B5)
+    said = says(rig.land(done, restore=False))
+    assert [line for line in said if line.startswith("Moved to Rebels: ")]
+    assert "Moved to Joint Ops: Hal" in said
+    assert rig.balancer.state == "cooldown" and rig.balancer._swaps == 1
 
 
 def test_under_the_trigger_nothing_happens_and_the_figure_can_be_changed():
@@ -196,7 +212,9 @@ MILD_TWO = {"Eve": 1010, "Fay": 990, "Gus": 980, "Hal": 950}             # avera
 
 def test_only_one_rating_swap_a_round_and_again_in_the_next_round():
     rig = Rig(MILD_ONE, MILD_TWO)
-    assert moves(rig.to_deadline())                                      # swapped (the test leaves the teams as they were)
+    done = rig.to_deadline()
+    assert moves(done)
+    rig.land(done)                                                       # swapped (the test then puts the teams back)
     for _ in range(40):
         assert rig.tick(30) == []
     assert rig.balancer.held == "one rating swap already made this round"
@@ -207,11 +225,15 @@ def test_only_one_rating_swap_a_round_and_again_in_the_next_round():
 
 
 def test_one_correction_is_allowed_when_the_score_goes_past_100_after_a_swap():
-    rig = Rig(STRONG, WEAK)                                              # score 105 (and the test leaves the teams as they were)
-    assert len(moves(rig.to_deadline())) == 2
+    rig = Rig(STRONG, WEAK)                                              # score 105 (and the test puts the teams back)
+    done = rig.to_deadline()
+    assert len(moves(done)) == 2
+    rig.land(done)
     assert rig.tick(ab.COOLDOWN_SECONDS) == []                           # cooled down, seen again: settling
     assert says(rig.tick(ab.SETTLE_SECONDS)) == ab.skill_warning_lines()
-    assert len(moves(rig.tick(ab.COUNTDOWN_SECONDS))) == 2               # the correction
+    done = rig.tick(ab.COUNTDOWN_SECONDS)
+    assert len(moves(done)) == 2                                         # the correction
+    rig.land(done)
 
     for _ in range(40):
         assert rig.tick(30) == []
@@ -467,13 +489,19 @@ def test_nobody_is_moved_twice_in_a_round_and_the_next_round_starts_afresh():
     one = {"A": 1150, "B": 1050, "C": 1000, "D": 1000, "E": 1000}        # 5 v 3 (the test leaves the teams as they were)
     two = {"F": 1000, "G": 1000, "H": 1000}
     rig = Rig(one, two)
-    first = list(rig.moved(rig.to_deadline()))
+    done = rig.to_deadline()
+    first = list(rig.moved(done))
+    rig.land(done)
     assert rig.tick(ab.COOLDOWN_SECONDS) == []
     rig.tick(ab.SETTLE_SECONDS)
-    second = list(rig.moved(rig.tick(ab.COUNTDOWN_SECONDS)))
+    done = rig.tick(ab.COUNTDOWN_SECONDS)
+    second = list(rig.moved(done))
+    rig.land(done)
     assert rig.tick(ab.COOLDOWN_SECONDS) == []
     rig.tick(ab.SETTLE_SECONDS)
-    third = list(rig.moved(rig.tick(ab.COUNTDOWN_SECONDS)))
+    done = rig.tick(ab.COUNTDOWN_SECONDS)
+    third = list(rig.moved(done))
+    rig.land(done)
 
     assert len({first[0], second[0], third[0]}) == 3 and "A" not in (first + second + third)
 
@@ -530,7 +558,9 @@ def tells(actions):
 def test_each_moved_player_is_told_why_in_a_private_coloured_line():
     rig = Rig(STRONG, WEAK)
     rig.balancer.score_kept = lambda: True
-    told = tells(rig.to_deadline())
+    done = rig.to_deadline()
+    assert tells(done) == {}                                             # told once the move shows (B5)
+    told = tells(rig.land(done))
 
     assert told == {
         "Bob": "<cffff00>Auto-balance: <c00ff00>you were moved to Rebels <cc0c0c0>to even the teams on skill."
@@ -540,7 +570,7 @@ def test_each_moved_player_is_told_why_in_a_private_coloured_line():
     assert all(len(text) <= 118 for text in told.values())
 
     count = Rig({"A": 1150, "B": 1050, "C": 1000, "D": 950, "E": 900}, {"F": 1000, "G": 1000, "H": 1000})
-    told = tells(count.to_deadline())
+    told = tells(count.land(count.to_deadline()))
     assert len(told) == 1
     assert list(told.values())[0].endswith("<cc0c0c0>to even the numbers.")           # score not kept: not promised
 
@@ -548,7 +578,7 @@ def test_each_moved_player_is_told_why_in_a_private_coloured_line():
 def test_the_lines_for_everybody_are_in_colour_when_wolfrat_picks():
     rig = Rig(STRONG, WEAK)
     warning = rig.to_warning()
-    done = rig.tick(ab.COUNTDOWN_SECONDS)
+    done = rig.land(rig.tick(ab.COUNTDOWN_SECONDS))
 
     assert [a.colour for a in warning] == [ab.NOTICE_COLOUR, ab.NOTICE_COLOUR]
     assert [(a.text, a.colour) for a in done if isinstance(a, Say)] == [
@@ -563,7 +593,7 @@ def test_a_name_with_colour_codes_is_shown_plain_and_told_by_its_real_name():
     assert ab.shown("<cFF69B4>Rr</>") == "Rr" and ab.shown("a<b>c") == "a(b)c" and ab.shown("Plain") == "Plain"
     one = {"Ace": 1130, "<cFF69B4>Rr</>": 1090, "Cal": 1040, "Dee": 1000}
     rig = Rig(one, WEAK)
-    done = rig.to_deadline()
+    done = rig.land(rig.to_deadline())
 
     assert "Moved to Rebels: Rr" in says(done)
     assert "<cFF69B4>Rr</>" in tells(done)                               # the helper finds the slot by the real name
@@ -584,7 +614,9 @@ def test_with_rating_balance_off_it_asks_for_volunteers_and_picks_at_random_as_b
     done = rig.tick(ab.COUNTDOWN_SECONDS)
 
     assert rig.moved(done) == {"A": 2}                                   # the volunteer goes, top player or not
-    assert done[1:] == [Say("Moved to Rebels: A")] and tells(done) == {}
+    assert done[1:] == []                                                # said once the move shows (B5)
+    confirmed = rig.land(done)
+    assert confirmed == [Say("Moved to Rebels: A")] and tells(confirmed) == {}
 
 
 def test_with_no_ratings_it_is_the_old_way_too():
@@ -607,7 +639,8 @@ def test_a_head_count_balance_moves_whoever_leaves_it_fairest():
     done = rig.tick(ab.COUNTDOWN_SECONDS)
 
     # after one move it is 4 v 4: moving C (1000) leaves 1012.5 v 1000 = 12.5; moving B leaves 1000 v 1012.5
-    assert list(rig.moved(done)) in (["C"], ["B"]) and "Moved to Rebels: " in says(done)[0]
+    assert list(rig.moved(done)) in (["C"], ["B"])
+    assert "Moved to Rebels: " in says(rig.land(done))[0]
 
 
 def test_a_very_full_server_still_picks(monkeypatch):
@@ -642,7 +675,7 @@ def test_the_collector_gives_the_round_and_the_balance_rating(tmp_path):
 
     assert collector._open()
     assert collector.round_now() is None                                 # no round kept yet
-    assert collector.balance_rating("Alpha") == 950.0
+    assert collector.balance_rating("Alpha") is None                   # no duel recorded = no ratings (04-players 19)
     collector.step(clock.now, {'next_full': 0.0, 'game': 0})
     clock.now += 12
 
@@ -672,8 +705,7 @@ class PanelRig:
         self.panel = self.build()
 
     def build(self):
-        panel = AutoBalancePanel(self.folder, say=self.said.append,
-                                 move=lambda p, team: self.moved.append((p["name"], team)),
+        panel = AutoBalancePanel(self.folder, say=self.said.append, move=self.server_move,
                                  set_jo_balance=lambda on: None, clock=self.clock, rng=random.Random(5))
         panel.game_type_source = lambda: AAS
         panel.current_map_source = lambda: "AAS-Doslin.bms"
@@ -681,6 +713,11 @@ class PanelRig:
         panel.round_source = lambda: self.round
         panel.minutes_left_source = lambda: 20
         return panel
+
+    def server_move(self, player, team):
+        """The server makes the move: the next poll's player list shows it (review 2026-12-15 B5)."""
+        self.moved.append((player["name"], team))
+        next(p for p in self.players if p["name"] == player["name"])["team"] = str(team)
 
     def poll(self, seconds=5):
         self.clock.now += seconds
@@ -809,7 +846,9 @@ def test_panel_runs_a_rating_swap_from_polls_and_says_where_the_score_stands(tmp
     rig.poll(ab.COUNTDOWN_SECONDS)
 
     assert sorted(team for _name, team in rig.moved) == [1, 2] and ("Hal", 1) in rig.moved
-    assert panel.status_text().startswith("Just balanced (Joint Ops 4 v Rebels 4)")
+    assert panel.status_text().startswith("Moving players - waiting for the server to show the move")
+    rig.poll()                                                           # the list shows the swap
+    assert panel.status_text().startswith("Just balanced: 2 moved (Joint Ops 4 v Rebels 4)")
 
 
 def test_panel_sends_the_private_line_and_the_coloured_lines_through_the_helper(tmp_path):
@@ -824,6 +863,7 @@ def test_panel_sends_the_private_line_and_the_coloured_lines_through_the_helper(
     rig.poll()
     rig.poll(ab.SETTLE_SECONDS)
     rig.poll(ab.COUNTDOWN_SECONDS)
+    rig.poll()                                                           # said once the list shows the swap
 
     assert rig.said == []                                                # nothing the plain way
     assert [text for _anchor, text in public] == [
@@ -846,6 +886,7 @@ def test_panel_falls_back_to_the_plain_lines_when_the_helper_is_not_there(tmp_pa
     rig.poll()
     rig.poll(ab.SETTLE_SECONDS)
     rig.poll(ab.COUNTDOWN_SECONDS)
+    rig.poll()                                                           # said once the list shows the swap
 
     assert tried[:3] == ["Ace", "Bob", "Cal"]                            # three names tried, then the plain way
     assert rig.said == ab.skill_warning_lines() + ["Moved to Rebels: Bob", "Moved to Joint Ops: Hal"]
@@ -883,8 +924,9 @@ def test_panel_status_without_ratings_and_when_level(tmp_path):
     panel.mode_combo.setCurrentIndex(panel.mode_combo.findData(ab.MODE_WOLFRAT))
     panel.rating_source = lambda _name: None
     rig.poll()
-    assert panel.status_text() == ("Watching: Joint Ops 4 v Rebels 4. Rating: no ratings here "
-                                   "(needs the match records, WolfRAT on the server's PC).")
+    assert panel.status_text() == ("Watching: Joint Ops 4 v Rebels 4. Rating: no ratings here yet "
+                                   "(needs the match records on the server's PC and players with duels "
+                                   "in them) - players can volunteer with !1, the rest are picked at random.")
 
     level = PanelRig(tmp_path, one={"A": 1000, "B": 1010}, two={"C": 1010, "D": 1000})
     level.panel.mode_combo.setCurrentIndex(level.panel.mode_combo.findData(ab.MODE_WOLFRAT))
