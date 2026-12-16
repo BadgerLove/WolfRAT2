@@ -75,8 +75,8 @@ _HELP = (
     "connection the tab stays greyed out."
     "<br><br><b>Good to know</b>"
     "<br>• Weather fades in and out over the fade time - it is not instant."
-    "<br>• A map change resets the sky; WolfRAT puts your weather back within "
-    "a few seconds for as long as it is active."
+    "<br>• A map change resets the sky; WolfRAT puts your weather back about 20 "
+    "seconds after the map has loaded, for as long as it is active."
     "<br>• Fog can only come closer than the map's own view distance, never "
     "further."
     "<br>• <b>Wind</b> is how fast the clouds race across the sky. The game has no wind "
@@ -227,6 +227,7 @@ class WeatherTab(QWidget):
         self.pages.currentChanged.connect(self._page_shown)
         self.wildlife_page = WildlifePage(self._settings.get("wildlife"))
         self.wildlife_page.changed.connect(self._wildlife_changed)
+        self._wildlife_last = self.wildlife_page.config()     # what the log compares with
         self.pages.addTab(self.wildlife_page, "🦈 Wildlife")
 
         # Some servers sit on a 1024x768 desktop: each column scrolls on its
@@ -790,13 +791,27 @@ class WeatherTab(QWidget):
         self.wildlife_page.set_status(status.text)
 
     def _wildlife_changed(self):
-        self._save()
+        """The page's switches or its attack distance (sent once the slider is
+        let go).  The log says what changed (14-weather 9: a slider move said
+        'Hunting sharks switched off' at every metre)."""
         config = self.wildlife_page.config()
+        before = self._wildlife_last
+        self._wildlife_last = dict(config)
+        self._save()
         self._sharks.reset()
         self._sharks_logged = 0
-        self.log("Hunting sharks switched " + ("on" if config["enabled"] else "off")
-                 + f" (attack distance {config['attack_m']} m)"
-                 + (", AI ignores sharks." if config["ai_ignore"] else "."))
+        lines = []
+        if bool(before.get("enabled")) != config["enabled"]:
+            lines.append("Hunting sharks switched " + ("on" if config["enabled"] else "off")
+                         + f" (attack distance {config['attack_m']} m).")
+        elif before.get("attack_m") != config["attack_m"]:
+            lines.append(f"Shark attack distance now {config['attack_m']} m"
+                         + ("." if config["enabled"] else " (hunting is off)."))
+        if bool(before.get("ai_ignore")) != config["ai_ignore"]:
+            lines.append("AI ignores sharks." if config["ai_ignore"]
+                         else "AI may target sharks again.")
+        for line in lines or ["Wildlife settings saved."]:
+            self.log(line)
         self._poll()
 
     # ------------------------------------------------------------- dynamic

@@ -406,3 +406,87 @@ def test_the_weather_tab_is_wired_to_say_public_with_a_colour():
     start = text.index("self.weather_tab = WeatherTab(")
     block = text[start:start + 600]
     assert "say_public(" in block and "tone=chat_out.INFO" in block and "exempt=True" in block
+
+
+# ---- 14 #9: the Wildlife attack-distance slider -------------------------------
+
+def _wildlife_tab(qtbot, tmp_path):
+    from tests.test_weather import FakeServer
+    from tests.test_weather_tab import make
+    from tests.test_wildlife import _table_with_no_sharks
+    server = _table_with_no_sharks(FakeServer())
+    tab, said, attaches = make(qtbot, tmp_path, server)
+    return tab, server, said
+
+
+def test_a_slider_drag_saves_logs_and_polls_once_on_release(qtbot, tmp_path):
+    tab, server, _ = _wildlife_tab(qtbot, tmp_path)
+    polls, saves = [], []
+    real_poll, real_save = tab._poll, tab._save
+    tab._poll = lambda: (polls.append(1), real_poll())
+    tab._save = lambda *a: (saves.append(1), real_save())
+    before = tab.log_list.count()
+    slider = tab.wildlife_page.attack_slider
+    slider.setSliderDown(True)                               # the owner holds the handle
+    for value in range(11, 26):
+        slider.setValue(value)
+    assert (polls, saves) == ([], [])
+    slider.setSliderDown(False)                              # Qt sends sliderReleased
+    lines = [tab.log_list.item(i).text() for i in range(before, tab.log_list.count())]
+    assert len(polls) == 1 and len(saves) == 1
+    assert len(lines) == 1 and "Shark attack distance now 25 m" in lines[0]
+    assert "switched off" not in lines[0]
+    saved = json.loads((tmp_path / "wolfrat_weather.json").read_text(encoding="utf-8"))
+    assert saved["wildlife"]["attack_m"] == 25
+
+
+def test_arrow_keys_on_the_slider_send_one_change_after_they_stop(qtbot, tmp_path):
+    tab, server, _ = _wildlife_tab(qtbot, tmp_path)
+    before = tab.log_list.count()
+    slider = tab.wildlife_page.attack_slider
+    for value in (11, 12, 13):
+        slider.setValue(value)
+    assert tab.log_list.count() == before
+    qtbot.waitUntil(lambda: tab.log_list.count() == before + 1, timeout=3000)
+    assert "attack distance now 13 m" in tab.log_list.item(before).text()
+
+
+def test_switching_hunting_on_still_says_switched_on(qtbot, tmp_path):
+    tab, server, _ = _wildlife_tab(qtbot, tmp_path)
+    before = tab.log_list.count()
+    tab.wildlife_page.enabled_cb.setChecked(True)
+    lines = [tab.log_list.item(i).text() for i in range(before, tab.log_list.count())]
+    assert any("Hunting sharks switched on (attack distance 10 m)" in line for line in lines)
+
+
+# ---- Wildlife on a retail / non-TAC server ----------------------------------
+
+def test_wildlife_on_a_retail_server_writes_nothing_and_says_tac_only(qtbot, tmp_path):
+    """Same exe build, no shark on the map (retail / another mod): the banner
+    says TAC mod only, the status says no sharks, nothing is written - with
+    hunting AND 'AI ignores sharks' switched on - and nothing raises."""
+    from wolfrat import wildlife as wl
+    tab, server, said = _wildlife_tab(qtbot, tmp_path)
+    page = tab.wildlife_page
+    page.enabled_cb.setChecked(True)
+    page.ai_ignore_cb.setChecked(True)
+    server.writes.clear()
+    for _ in range(3):
+        tab._poll()
+    assert "TAC mod only" in page.banner_lbl.text()
+    assert page.status_lbl.text().startswith("No sharks")
+    from wolfrat import weather as w
+    # the only write is the weather's own lightning add-on ping (G250), never a shark,
+    # its AI or the berserk code
+    assert set(server.writes) <= {w.ADDON_REQUEST}
+    assert wl.KIN_LEG not in server.writes and wl.KIN_CAVE not in server.writes
+    assert said == []
+
+
+# ---- 14 #10: help text ------------------------------------------------------
+
+def test_help_says_about_20_seconds_after_the_map_has_loaded():
+    from wolfrat import weather_tab
+    assert "within a few seconds" not in weather_tab._HELP
+    assert "about 20 seconds after the map has loaded" in weather_tab._HELP.replace("20 \"\n", "20 ")
+    assert weather_tab.WeatherTab.SETTLE_SECONDS == 20
