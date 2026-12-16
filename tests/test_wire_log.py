@@ -263,3 +263,23 @@ def test_game_settings_ignore_the_minutes_left(monkeypatch, tmp_path):
     text = path.read_text("utf-8")
     assert text.count("AutoBalanceOnRecycle") == 2
     assert "22/45" in text
+
+
+def test_from_source_the_log_follows_the_data_folder(monkeypatch, tmp_path):
+    """review-1215 fault 30: it went to the folder Python was started in."""
+    started_in = tmp_path / "somewhere"
+    data = tmp_path / "data"
+    started_in.mkdir()
+    monkeypatch.chdir(started_in)
+    monkeypatch.setattr(protocol.sys, "frozen", False, raising=False)
+    monkeypatch.setattr(protocol, "_wire_dir", None)
+    monkeypatch.setattr(protocol, "_wire_file", None)
+    monkeypatch.setattr(protocol, "_wire_day", None)
+    monkeypatch.setattr(protocol, "_wire_last", None)
+    monkeypatch.setattr(protocol, "_wire_repeats", 0)
+    assert protocol._wire_log_dir() == str(started_in / "logs")
+    protocol.set_wire_dir(data)
+    assert protocol._wire_log_dir() == str(data / "logs")
+    protocol.wire_log("=== started ===")
+    assert any((data / "logs").glob("wolfrat_wire_*.log"))
+    assert not (started_in / "logs").exists()

@@ -38,3 +38,27 @@ def _fresh_safe_store():
     safe_store.reset()
     yield
     safe_store.reset()
+
+
+@pytest.fixture(autouse=True)
+def _no_link_timers_left():
+    """3. A ServerManager a test connected starts its poll and its stale-link
+    watchdog (threading.Timer, every 5 s).  Left running they fire inside a
+    later test - one that swaps protocol's clock, say (test_wire_log) - so
+    every such timer a test leaves behind is stopped when it ends
+    (review-1215 second review)."""
+    import threading
+    yield
+    for thread in threading.enumerate():
+        if not isinstance(thread, threading.Timer):
+            continue
+        function = thread.function
+        owner = getattr(function, "__self__", None)
+        name = getattr(function, "__qualname__", "")
+        if name.endswith("ServerManager._stale_watchdog_tick") or "ServerManager._schedule_poll" in name:
+            if owner is not None and hasattr(owner, "stop_polling"):
+                try:
+                    owner.stop_polling()
+                except Exception:
+                    pass
+            thread.cancel()

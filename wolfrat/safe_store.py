@@ -43,6 +43,7 @@ the caller.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import threading
@@ -95,10 +96,14 @@ class _State:
     pending: Optional[tuple] = None  # (data, kwargs) waiting for the owner's notice
     errors: set = field(default_factory=set)
     other_kept: bool = False
+    # A hash of the bytes last read / written: a change of the same size in
+    # the same clock tick leaves the stamp as it was (review-1215 verify N-S12).
+    digest: Optional[str] = None
 
 
 _lock = threading.RLock()
 _states: dict = {}
+_path_locks: dict = {}           # one save at a time per file (verify C12)
 _problems: list = []
 _listeners: list = []
 _shown = False
@@ -214,6 +219,30 @@ def _key(path) -> str:
     return os.path.normcase(os.path.abspath(str(path)))
 
 
+def _path_lock(key: str):
+    with _lock:
+        lock = _path_locks.get(key)
+        if lock is None:
+            lock = _path_locks[key] = threading.RLock()
+        return lock
+
+
+def _digest(raw: bytes) -> str:
+    return hashlib.sha1(raw).hexdigest()
+
+
+def _disk_changed(path: str, state: "_State", now_stamp) -> bool:
+    """The file is not what WolfRAT last read or wrote."""
+    if not state.known:
+        return False
+    if now_stamp != state.stamp:
+        return True
+    if now_stamp is None or state.digest is None:
+        return False
+    raw, error = _read(path)
+    return raw is not None and error is None and _digest(raw) != state.digest
+
+
 def _stamp(path: str) -> Optional[tuple]:
     try:
         st = os.stat(path)
@@ -298,12 +327,22 @@ def load(path, *, label: str, expect=dict, default=None,
                 if expect is None or isinstance(data, expect):
                     if check is not None:
                         data = _checked(check, data)
-                    _report(Problem(label, path, "restored",
-                                    f"{label} ({os.path.basename(path)}) was missing; WolfRAT read the "
-                                    f"last good copy ({os.path.basename(path)}.bak) instead."))
                     with _lock:
-                        _states[key] = _State(stamp=None, known=True, text=None,
-                                              base=copy.deepcopy(data))
+                        old = _states.get(key)
+                        aside = old is not None and old.held in (_UNSEEN, _LOCKED)
+                        if aside:
+                            # Set aside earlier this run (it is missing because
+                            # WolfRAT moved it): keep the hold and say nothing
+                            # new (review-1215 verify C11).
+                            old.base = copy.deepcopy(data)
+                        else:
+                            _states[key] = _State(stamp=None, known=True, text=None,
+                                                  base=copy.deepcopy(data))
+                    if not aside:
+                        _report(Problem(label, path, "restored",
+                                        f"{label} ({os.path.basename(path)}) was missing; WolfRAT "
+                                        f"read the last good copy ({os.path.basename(path)}.bak) "
+                                        f"instead."))
                     return Loaded(data, OK)
             except Exception:
                 pass
@@ -343,7 +382,7 @@ def load(path, *, label: str, expect=dict, default=None,
     if reason is None:
         with _lock:
             _states[key] = _State(stamp=_stamp(path), known=True, text=text,
-                                  base=copy.deepcopy(data))
+                                  base=copy.deepcopy(data), digest=_digest(raw))
         return Loaded(data, OK)
     return _damaged(path, label, reason, default, expect, check)
 
@@ -411,6 +450,20 @@ def set_aside(path, *, label: str, reason: str, default=None) -> Loaded:
 _NO_BAK = object()
 
 
+def keep_copy(path, tag: str = "damaged") -> Optional[str]:
+    """Copy the file as it is now to ``<name>.<tag>-<date>`` (never over an
+    older copy) and leave it in place: for a page that drops only the bad
+    entries of a file.  The copy's path, or None if it could not be made."""
+    path = str(path)
+    kept = _free_name(path, tag)
+    try:
+        import shutil
+        shutil.copy2(path, kept)
+    except OSError:
+        return None
+    return kept
+
+
 def load_data(path, **kwargs):
     """Like :func:`load`, the data only."""
     return load(path, **kwargs).data
@@ -435,7 +488,7 @@ def changed_on_disk(path) -> bool:
         state = _states.get(_key(path))
         if state is None or not state.known:
             return False
-        return _stamp(path) != state.stamp
+        return _disk_changed(path, state, _stamp(path))
 
 
 # --------------------------------------------------------------------- save
@@ -450,6 +503,12 @@ def save(path, data, *, label: str, indent: Optional[int] = 2,
     WolfRAT last read / wrote it; its result is written, and ``adopt(result)``
     lets the caller take the other copy's changes into memory."""
     path = str(path)
+    with _path_lock(_key(path)):
+        return _save(path, data, label=label, indent=indent, merge=merge, adopt=adopt,
+                     ensure_ascii=ensure_ascii, backup=backup)
+
+
+def _save(path, data, *, label, indent, merge, adopt, ensure_ascii, backup) -> bool:
     key = _key(path)
     kwargs = dict(label=label, indent=indent, merge=merge, adopt=adopt,
                   ensure_ascii=ensure_ascii, backup=backup)
@@ -473,7 +532,7 @@ def save(path, data, *, label: str, indent: Optional[int] = 2,
         _error_once(state, label, f"could not be saved ({exc})")
         return False
     now_stamp = _stamp(path)
-    disk_changed = state.known and now_stamp != state.stamp
+    disk_changed = _disk_changed(path, state, now_stamp)
     if not disk_changed and text == state.text and now_stamp is not None:
         return True                                   # nothing changed
     if disk_changed and now_stamp is not None:
@@ -486,6 +545,7 @@ def save(path, data, *, label: str, indent: Optional[int] = 2,
             state.known = True
             state.text = text
             state.stamp = _stamp(path)
+            state.digest = _digest(text.encode("utf-8"))
             state.base = copy.deepcopy(data)
             state.errors.clear()
     return ok
@@ -554,18 +614,25 @@ def _write(path: str, text: str, label: str, state: _State, *, backup: bool) -> 
         _keep_bak(path)
     if not _retry(lambda: os.replace(tmp, path)):
         _remove(tmp)
+        if backup:
+            # The .bak may be a hard link of the file that is still in place:
+            # make it a copy of its own, or a writer that changes the file in
+            # place would change the .bak too (review-1215 verify N-S10).
+            _keep_bak(path, link=False)
         _error_once(state, label, "could not be saved (the file is busy: another program has it open)")
         return False
     return True
 
 
-def _keep_bak(path: str) -> None:
+def _keep_bak(path: str, *, link: bool = True) -> None:
     """``<path>.bak`` = the file as it is now (the last good one), with no
     moment where ``path`` itself is missing: a hard link, else a copy."""
     bak = path + ".bak"
     part = bak + ".tmp"
     _remove(part)
     try:
+        if not link:
+            raise OSError("a copy of its own")
         os.link(path, part)
     except OSError:
         try:
@@ -604,14 +671,17 @@ def _remove(path: str) -> None:
 def save_text(path, text: str, *, label: str) -> bool:
     """A plain text file (not JSON), written the same safe way."""
     path = str(path)
-    with _lock:
-        state = _states.setdefault(_key(path), _State())
-    if state.held:
-        return False
-    ok = _write(path, text, label, state, backup=False)
-    if ok:
-        state.known, state.text, state.stamp = True, None, _stamp(path)
-    return ok
+    with _path_lock(_key(path)):
+        with _lock:
+            state = _states.setdefault(_key(path), _State())
+        if state.held:
+            return False
+        ok = _write(path, text, label, state, backup=False)
+        if ok:
+            with _lock:
+                state.known, state.text, state.stamp = True, None, _stamp(path)
+                state.digest = _digest(text.encode("utf-8"))
+        return ok
 
 
 # --------------------------------------------------------------------- merging

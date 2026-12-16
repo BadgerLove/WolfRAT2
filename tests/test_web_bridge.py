@@ -79,12 +79,17 @@ class FakeLog:
 
 class FakeMods:
     """The Mods tab's _submit_mod_action, run at once (the real one queues
-    the callbacks back to the Qt thread through QtAdminDispatcher)."""
+    the callbacks back to the Qt thread through QtAdminDispatcher).
+
+    It applies the real Manual mode hold (the real one calls
+    submit_admin(automatic=True)), so a test of a phone action in Manual mode
+    proves the action is not held (review-1215 verify N-B1, N-B2)."""
 
     def __init__(self, fail=None):
         self.fail = fail
         self.submitted = []
         self.said = []
+        self.held = []
         self.mod_log = FakeLog()
         self._vote_active = False
         self._skip_active = False
@@ -93,6 +98,11 @@ class FakeMods:
                            on_success=None, on_failure=None, policy=None, event=None):
         self.submitted.append({"context": context, "announcement": announcement,
                                "log_message": log_message, "event": event})
+        if manual_mode.held(context):          # as submit_admin(automatic=True)
+            self.held.append(context)
+            if on_failure is not None:
+                on_failure("held: Manual mode")
+            return None
         result = operation()
         if self.fail:
             on_failure(self.fail)
@@ -102,6 +112,50 @@ class FakeMods:
         on_success(result.result())
         if announcement:
             self.said.append(announcement)
+
+
+class _AtOnce:
+    """QtAdminDispatcher's submit, answered at once on this thread."""
+
+    def submit(self, operation, *, context, policy=None, on_success=None, on_failure=None):
+        try:
+            result = operation().result()
+        except Exception as error:
+            if on_failure is not None:
+                on_failure(str(error))
+            return
+        if on_success is not None:
+            on_success(result)
+
+
+class RealMods(FakeMods):
+    """The Mods tab's REAL _submit_mod_action and submit_admin (with its
+    Manual mode hold); only the dispatcher answers at once and the
+    announcement is recorded (with whether it went out by hand)."""
+
+    def __init__(self):
+        super().__init__()
+        from wolfrat import app
+        self._real = app.ModsTab._submit_mod_action
+        self._admin_futures = _AtOnce()
+        self.on_admin_event = None
+        self.said_by_hand = []
+
+    def _submit_mod_action(self, operation, **kwargs):
+        self.submitted.append({key: kwargs.get(key) for key in
+                               ("context", "announcement", "log_message", "event")})
+        return self._real(self, operation, **kwargs)
+
+    def _send_mod_chat(self, message, context):
+        self.said.append(message)
+        self.said_by_hand.append(manual_mode.acting_by_hand())
+
+
+def in_manual_mode():
+    manual_mode.state.begin_connect("77.68.4.198", 4000)
+    manual_mode.state.resolve(False)
+    manual_mode.state.choose(manual_mode.MANUAL)
+    assert manual_mode.quiet()
 
 
 def make_bridge(qtbot=None, **parts):
@@ -218,6 +272,50 @@ def test_the_phones_kick_ban_and_warn_carry_the_alert(qtbot, tmp_path):
         ("ban", "Alice", "Web Admin (Pixel)"),
         ("warn", "Alice", "Web Admin"),
     ]
+
+
+def test_the_phones_kick_ban_and_warn_work_in_manual_mode(qtbot, tmp_path):
+    """review-1215 verify N-B1: the phone is the owner acting by hand.  Through
+    the Mods tab's real _submit_mod_action and submit_admin's real hold."""
+    from tests.test_bans_tab import Rig
+    rig = Rig(tmp_path)
+    rig.poll(("Alice", "198.51.100.92"))
+    in_manual_mode()
+    mods = RealMods()
+    bridge, window, _web = make_bridge(mods_tab=mods, bans_tab=rig.tab)
+
+    kicked = run(bridge, "kick", {"entry": ALICE, "reason": "camping"})
+    banned = run(bridge, "ban", {"entry": ALICE, "reason": "cheating", "expiry": ""})
+    warned = run(bridge, "warn", {"entry": ALICE, "reason": "language"})
+
+    assert kicked["ok"] and banned["ok"] and warned["ok"], (kicked, banned, warned)
+    assert window.server.calls == [("punt", ALICE, "camping"), ("punt", ALICE, "cheating"),
+                                   ("warn", ALICE, "language")]
+    assert mods.said == ["Alice was kicked by an admin", "Alice was banned by an admin"]
+    assert mods.said_by_hand == [True, True]      # the announcement is the admin's too
+    assert not any("held" in line for line in mods.mod_log.lines)
+
+
+def test_the_real_mods_path_still_holds_what_wolfrat_does_by_itself(qtbot):
+    """The other side of N-B1: outside the phone (a player's !kick, an
+    automatic action) the same path is held in Manual mode."""
+    in_manual_mode()
+    mods = RealMods()
+    server = FakeServer()
+    why = []
+    mods._submit_mod_action(lambda: server.punt_player(ALICE, "x"), context="Kick Alice",
+                            announcement="Alice was kicked", on_failure=why.append)
+    assert why == ["held: Manual mode"]
+    assert server.calls == [] and mods.said == []
+
+
+def test_the_fake_mods_tab_holds_like_the_real_one(qtbot):
+    """So the other phone tests in Manual mode prove something."""
+    in_manual_mode()
+    mods = FakeMods()
+    why = []
+    mods._submit_mod_action(lambda: _done(), context="Automatic", on_failure=why.append)
+    assert why == ["held: Manual mode"] and mods.held == ["Automatic"]
 
 
 def test_private_message_through_the_helper(qtbot):

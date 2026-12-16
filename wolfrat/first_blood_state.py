@@ -165,13 +165,13 @@ class FirstBloodStore:
             return MapRecord(
                 map=str(data.get("map", "")),
                 start=float(start) if start is not None else None,
-                announced=bool(data.get("announced", False)),
+                announced=data.get("announced", False) is True,      # "false" typed by hand is not true (verify C14)
                 player=str(data.get("player", "")),
                 restored=[str(n) for n in (data.get("restored") or [])][:64],
                 pid=int(pid) if pid is not None else None,
                 updated=float(data.get("updated", 0.0) or 0.0),
             )
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
 
     def _save(self) -> None:

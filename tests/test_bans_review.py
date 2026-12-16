@@ -122,6 +122,7 @@ def test_a_clock_jump_never_wipes_timed_bans(tmp_path):
     rig = Rig(tmp_path)
     rig.tab.bans.add(BanEntry(KIND_NAME, "Troll", added_at=NOW, expires_at=NOW + 30 * 86400))
     rig.tab._clock_seen = (rig.now, time.monotonic())
+    rig.tab._purge_paused_until = 0.0                # past the first half hour after start
     rig.now = NOW + 400 * 86400                                   # the clock jumps
     rig.tab._housekeeping()
     rig.now = NOW + 60                                           # and comes back

@@ -443,6 +443,23 @@ def test_it_goes_back_in_manual_mode_too(rig):
     rig.server.load(NEXT, 10, 10)
     rig.poll()
     assert rig.sets() == ["10", "30"]                    # it finishes what the admin pressed
+    assert rig.mods.held == []                           # (FakeMods applies the real hold)
+
+
+def test_press_and_put_back_in_manual_mode_through_the_real_mods_path(rig):
+    """review-1215 verify N-B1 / N-B2: the Mods tab's real _submit_mod_action
+    and submit_admin's real hold; the phone's press and the put-back both go."""
+    from tests.test_web_bridge import RealMods, in_manual_mode
+    rig.mods = RealMods()
+    rig.bridge, rig.web = rig.start()
+    in_manual_mode()
+    result = rig.press(10)
+    assert result["ok"] is True, result
+    assert rig.mods.said == ["10 minutes left on this map"]
+    rig.server.load(NEXT, 10, 10)
+    rig.poll()
+    assert rig.sets() == ["10", "30"] and rig.pending() is None
+    assert not any("could not put" in line for line in rig.mods.mod_log.lines)
 
 
 def test_it_waits_for_the_link_and_a_clock_reading(rig):

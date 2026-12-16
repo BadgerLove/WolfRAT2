@@ -723,16 +723,36 @@ class PlayerTuner:
         got = safe_store.load(self.path, label=LABEL, check=players_table)
         if got.status == safe_store.MISSING:
             return
+        data = got.data
         if got.status != safe_store.OK:
-            self.players = {}
             self.problem = got.message
             self._log("Auto-tune per player: " + self.problem)
-            return
-        data = got.data
+            # safe_store read the last good copy (.bak) when it could: use it,
+            # as the message says (review-1215 verify N-S9).  Else: nothing.
+            if not (isinstance(data, dict) and isinstance(data.get("players"), dict)):
+                self.players = {}
+                return
         try:
             file_ver = data.get("version", 1)
-            self.players = {str(n): PlayerEntry.from_json(str(n), d)
-                            for n, d in data["players"].items()}
+            self.players, bad = {}, []
+            for n, d in data["players"].items():
+                # One bad entry is dropped, not the whole file (verify C15).
+                try:
+                    self.players[str(n)] = PlayerEntry.from_json(str(n), d)
+                except ValueError as exc:
+                    bad.append(str(exc))
+            if bad:
+                self._dirty = True
+                kept = safe_store.keep_copy(self.path) if got.status == safe_store.OK else None
+                where = (f" The file as it was is kept as {os.path.basename(kept)}."
+                         if kept else "")
+                self.problem = (
+                    f"{len(bad)} player entr{'y' if len(bad) == 1 else 'ies'} could not be "
+                    f"read and {'was' if len(bad) == 1 else 'were'} left out "
+                    f"({'; '.join(bad[:3])}{' ...' if len(bad) > 3 else ''}). The other "
+                    f"players are kept.{where}")
+                self._log("Auto-tune per player: " + self.problem)
+                safe_store.report_value(LABEL, self.path, f"{LABEL}: {self.problem}")
             if isinstance(file_ver, int) and file_ver < 2:
                 # One-time v1 -> v2 clean-up: drop offsets learned from burst spikes
                 # where the candidate offset won < 55% of disagreements overall.

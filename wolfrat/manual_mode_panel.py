@@ -18,15 +18,21 @@ ASK = "ask"        # the panel's button while the question is unanswered
 # helper (manual_mode.held).
 STAYS_ON = ("the chat log, the player list, the map list, kills, deaths and XP, and every "
             "button you press yourself (kick, ban, swap, warn, chat, change map, settings, "
-            "weapons, Start Vote Now, Try it now) and every command typed on the phone page.")
+            "weapons, Start Vote Now, Try it now, Send now) and everything you do on the phone "
+            "page: its Kick, Ban, Warn and Time left buttons and the commands you type there "
+            "(a !vote or !skip started from the phone still needs the players' !yes, which "
+            "Manual mode does not count).")
 GOES_QUIET = ("public and private welcome lines, the where-from line, timed messages, killing "
               "sprees, first blood, lead and zone announcements, rank-up lines and the rank-up "
               "sound, replies to chat commands (!kd, !switch, !vote, !skip, !mycmd and the "
               "moderator commands), a player !vote or !skip that is already running, the bad "
               "word filter, anti-spam, auto-balance, automatic map votes (one already running "
               "stops too), Map Weapons, moderator entrances, connection checks, the ban list's "
-              "automatic kicks, idle kick, the shorter end-of-map scoreboard and match records "
-              "for the player rating (a round being played is kept open, not cut in two).")
+              "automatic kicks, idle kick, the shorter end-of-map scoreboard, match records "
+              "for the player rating (a round being played is kept open, not cut in two), "
+              "giving back a rejoining player's stats (Restore disconnected stats), and "
+              "sending to and reading from the global stats hub (rounds wait and go "
+              "afterwards, nothing is lost).")
 MEMORY_ON = ("On the server's own PC these keep running in Manual mode on purpose: changing "
              "weather, the sky, sharks, lag compensation and live patches. They are off unless "
              "you ticked them; untick them on their tabs if you want them off.")

@@ -339,11 +339,15 @@ class PrivateWelcomePanel(QWidget):
             if not self.send_private(name, line):
                 # The real reason (09 #5 / #14): it used to blame 'not on the
                 # same PC' for every cause, even on the server's own PC.
+                # Held for Manual mode says so (review-1215 verify N-S8).
                 why = ""
-                try:
-                    why = str(self.why_not_sent() or "")
-                except Exception:
-                    why = ""
+                if manual_mode.quiet() and not manual_mode.acting_by_hand():
+                    why = "held, this WolfRAT is in Manual mode"
+                else:
+                    try:
+                        why = str(self.why_not_sent() or "")
+                    except Exception:
+                        why = ""
                 self._log(f"Private welcome not sent to {name}: "
                           + (why or "the private-line helper did not take the line") + ".")
                 return False
@@ -353,8 +357,13 @@ class PrivateWelcomePanel(QWidget):
         return True
 
     def _try_now(self):
+        """The owner's click: never held in Manual mode (review-1215 verify N-S8)."""
         name = self.try_combo.currentText().strip()
-        if name and self._send_to(name):
+        if not name:
+            return
+        with manual_mode.by_hand():
+            sent = self._send_to(name)
+        if sent:
             self._show_state()
 
 

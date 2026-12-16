@@ -79,8 +79,11 @@ def check_download(*, head: bytes, got: int, content_length: int = 0,
             "for example a hotel or public Wi-Fi sign-in page). "
             f"{nothing} Try again on another connection.")
     if expected_size is not None and got != expected_size:
+        have, want = _mb(got), _mb(expected_size)
+        if have == want:                 # a near miss: the bytes say it (verify C17)
+            have, want = f"{got:,} bytes", f"{expected_size:,} bytes"
         raise BadDownload(
-            f"The download is the wrong size ({_mb(got)}, the update is {_mb(expected_size)}). "
+            f"The download is the wrong size ({have}, the update is {want}). "
             f"{nothing} Try the update again.")
     if got < MIN_EXE_BYTES:
         raise BadDownload(

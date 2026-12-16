@@ -188,13 +188,27 @@ def ip_pattern_size(pattern: str) -> int:
 WIDE_RANGE = 65536               # wider than a /16 asks first (12-bans 3.17)
 
 
+_OLD_MARK = "�"     # what WolfRAT up to 2.10.44 saved for a letter outside plain English
+
+
+def _same_letters(saved: str, name: str) -> bool:
+    """``saved == name``, except that a mark saved by an older WolfRAT stands
+    for any one letter outside plain English: that WolfRAT read every such
+    byte as the mark, this one reads the letter itself (review-1215 verify
+    N-S3: an accented name ban no longer matched).  Only ever bans more."""
+    if _OLD_MARK not in saved:
+        return saved == name
+    return len(saved) == len(name) and all(
+        a == b or (a == _OLD_MARK and b >= "\x80") for a, b in zip(saved, name))
+
+
 def name_matches(pattern: str, name: str, exact: bool = False) -> bool:
     p, n = pattern.strip().lower(), (name or "").strip().lower()
     if not p or not n:
         return False
     if p.endswith("*") and not exact:
-        return n.startswith(p[:-1]) if p[:-1] else False
-    return p == n
+        return _same_letters(p[:-1], n[:len(p) - 1]) if p[:-1] else False
+    return _same_letters(p, n)
 
 
 def entry_matches(entry: BanEntry, name: str, ip: str) -> bool:
@@ -342,17 +356,26 @@ class Enforcer:
         self._cooldown = cooldown
         self._recent: dict[str, float] = {}
         self.unsure: list = []           # names two players share this poll (addresses not acted on)
+        self.held: list = []             # (name, address, entry): an address ban not acted on (unsure)
 
     def note_punted(self, name: str, ip: str, now: float) -> None:
         """A punt was just sent by hand (button / !ban) - do not double up this tick."""
         self._recent[f"{name.lower()}|{ip}"] = now
 
-    def decide(self, bans: BanList, players: Iterable[dict], ips: dict, now: float) -> list:
+    def decide(self, bans: BanList, players: Iterable[dict], ips: dict, now: float,
+               ips_by_id: Optional[dict] = None) -> list:
         """players = admin-port dicts (id, name); ips = name -> ip from the process.
 
         Two players with one name: the address is read by name, so whose address it is
-        can't be told.  A match by address is then never acted on (12-bans 3.10 punted
-        the other one); a match by name still removes both.  ``unsure`` lists them."""
+        can't be told by name.  ``ips_by_id`` (player id -> address, only for ids whose
+        memory slot was proved to be that player, see bans_tab._ips_by_id) settles it;
+        without it a match by address is never acted on (12-bans 3.10 punted the other
+        one); a match by name still removes both.  ``unsure`` lists the names left
+        unsettled, ``held`` the (name, address, entry) of a ban not acted on for that
+        reason, so the owner can be told (verify round 2: a banned player taking the
+        name of someone online)."""
+        ips_by_id = ips_by_id or {}
+        self.held = []
         removals = []
         present = set()
         players = list(players)
@@ -361,7 +384,8 @@ class Enforcer:
             key = str(player.get("name", "")).lower()
             counts[key] = counts.get(key, 0) + 1
         self.unsure = sorted({str(p.get("name", "")) for p in players
-                              if counts.get(str(p.get("name", "")).lower(), 0) > 1})
+                              if counts.get(str(p.get("name", "")).lower(), 0) > 1
+                              and str(p.get("id", "")) not in ips_by_id})
         for player in players:
             name = str(player.get("name", ""))
             if counts.get(name.lower(), 0) > 1:
@@ -375,7 +399,7 @@ class Enforcer:
             name = str(player.get("name", ""))
             ip = str(ips.get(name, "") or "")
             if counts.get(name.lower(), 0) > 1:
-                ip = ""                         # not known which of them has it
+                ip = str(ips_by_id.get(str(player.get("id", "")), "") or "")   # "" = not known which
             entry = bans.check(name, ip, now)
             if entry is None:
                 continue

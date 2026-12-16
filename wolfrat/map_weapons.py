@@ -458,7 +458,7 @@ class MapWeaponsKeeper:
             return None
         if time.time() - float(when) > self.STATE_SECONDS:
             return None
-        return name, bool(data.get("manual", False))
+        return name, data.get("manual", False) is True     # not bool("false") (verify C14)
 
     def _store_state(self) -> None:
         with self._state_lock:
@@ -664,10 +664,20 @@ class MapWeaponsKeeper:
             request, self._request = self._request, None
             return request
 
+    @staticmethod
+    def _by_hand(request: tuple) -> bool:
+        """Apply now and Every weapon Yes are the owner's clicks."""
+        return request[0] == ALL_YES or request[1] == "Apply now"
+
     def _run(self) -> None:
         while not self._closed:
             request = self._take()
             while request is not None and not self._closed:
+                # A job queued just before the switch to Manual mode is not
+                # sent after it (review-1215 verify C4).
+                if not self._by_hand(request) and manual_mode.quiet():
+                    manual_mode.skip("Map Weapons")
+                    break
                 self.applying = request[0]
                 try:
                     request = self.apply(*request)

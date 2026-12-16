@@ -77,10 +77,17 @@ def test_wrapped_tail_has_no_speaker_of_its_own():
     assert cs.is_continuation("  Dale: !next")
 
 
-def test_accented_names_match_however_they_were_decoded():
-    # admin port: ASCII with a replacement mark; memory: Latin-1 (pattern 10)
-    assert cs.split_speaker("Z�nek: !stats", ["Zének"]) == ("Zének", "!stats")
-    assert cs.split_speaker("Zének: !stats", ["Z�nek"]) == ("Z�nek", "!stats")
+def test_accented_names_are_compared_exactly():
+    # review-1215 verify N-B3: both the admin port and memory read Latin-1
+    # (pattern 10), so a look-alike is a different player.
+    assert cs.split_speaker("José: !stats", ["José"]) == ("José", "!stats")
+    assert cs.split_speaker("Josè: !kick Ham x", ["José", "Ham"])[0] is None
+    assert cs.split_speaker("Jos?: !kick Ham x", ["José", "Ham"])[0] is None
+    assert cs.split_speaker("José: hi", ["Jos?", "Ham"])[0] is None
+    # both on the server: each line is its own speaker's
+    players = ["José", "Ham", "Josè"]
+    assert cs.split_speaker("Josè: !kick Ham x", players) == ("Josè", "!kick Ham x")
+    assert cs.split_speaker("José: !kick Ham x", players) == ("José", "!kick Ham x")
 
 
 # ---- the server manager ---------------------------------------------------------
@@ -131,6 +138,129 @@ def test_reconnect_to_the_same_server_answers_the_first_lines_of_the_new_map():
     manager._chat_connected_to("10.0.0.1", 4010)         # map change: the link drops and comes back
     manager._apply_chat(("Dale: !stats",))               # the server cleared its chat on the new map
     assert new_texts(handed) == ["Ham: before", "Dale: !stats"]
+
+
+class _FakeTime:
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+    def __getattr__(self, name):
+        import time
+        return getattr(time, name)
+
+
+def test_a_reconnect_after_a_long_outage_does_not_run_what_was_typed_meanwhile(monkeypatch):
+    """review-1215 verify N-S4: a map change keeps the overlap (above), a
+    ten-minute outage does not."""
+    from wolfrat import protocol
+    clock = _FakeTime()
+    monkeypatch.setattr(protocol, "_time", clock)
+    manager, handed = manager_with(NAMES, prime=False)
+    manager._chat_connected_to("10.0.0.1", 4010)
+    manager._apply_chat(("Ham: old",))
+    manager._apply_chat(("Ham: old", "Ham: here"))
+    clock.now += 600
+    manager._chat_connected_to("10.0.0.1", 4010)
+    manager._apply_chat(("Ham: old", "Ham: here", "Dale: !kick Griefer"))
+    assert new_texts(handed) == ["Ham: here"]
+    manager._apply_chat(("Ham: old", "Ham: here", "Dale: !kick Griefer", "Dale: !stats"))
+    assert new_texts(handed) == ["Ham: here", "Dale: !stats"]
+
+
+def test_a_short_map_change_still_answers_what_was_typed(monkeypatch):
+    from wolfrat import protocol
+    clock = _FakeTime()
+    monkeypatch.setattr(protocol, "_time", clock)
+    manager, handed = manager_with(NAMES, prime=False)
+    manager._chat_connected_to("10.0.0.1", 4010)
+    manager._apply_chat(("Ham: old",))
+    clock.now += 30                                      # JO loading the next map
+    manager._chat_connected_to("10.0.0.1", 4010)
+    manager._apply_chat(("Dale: !stats",))
+    assert new_texts(handed) == ["Dale: !stats"]
+
+
+def test_every_wrapped_piece_joins_the_head():
+    """review-1215 verify N-S6: the third piece used to join the second."""
+    manager, handed = manager_with(NAMES)
+    manager._apply_chat(("Griefer: aaa bbb", "  ccc ddd", "  eee BADWORD"))
+    messages = [m for batch in handed for m in batch]
+    assert messages[0]["speaker"] == "Griefer"
+    assert messages[0]["said"] == "aaa bbb ccc ddd eee BADWORD"
+    assert [m.get("continued") for m in messages[1:]] == [True, True]
+
+
+def test_an_older_window_after_a_newer_one_replays_nothing():
+    """review-1215 verify N-S13: the memory / CHAT GET hand-over can apply an
+    older window after a newer one; it used to hand out all 40 lines again."""
+    manager, handed = manager_with(NAMES)
+    chat = [f"Ham: line {i}" for i in range(44)] + ["Dale: !kick Griefer", "Ham: after"]
+    manager._apply_chat(tuple(chat[0:40]))
+    manager._apply_chat(tuple(chat[5:45]))
+    before = new_texts(handed)
+    assert before[-1] == "Dale: !kick Griefer"
+    manager._apply_chat(tuple(chat[0:40]))               # the older read, applied late
+    assert new_texts(handed) == before
+    manager._apply_chat(tuple(chat[6:46]))
+    assert new_texts(handed) == before + ["Ham: after"]
+
+
+def test_after_a_map_change_a_line_said_before_is_still_new():
+    """The N-S13 check must not eat a short new window of repeated lines once
+    the server's chat starts again on a new map."""
+    manager, handed = manager_with(NAMES, prime=False)
+    manager._chat_connected_to("10.0.0.1", 4010)
+    manager._apply_chat(("Ham: !1", "Dale: hi"))
+    manager._apply_chat(("Ham: !1", "Dale: hi", "Griefer: x"))
+    manager._chat_connected_to("10.0.0.1", 4010)          # map change
+    manager._apply_chat(("Ham: !1",))
+    assert new_texts(handed) == ["Griefer: x", "Ham: !1"]
+
+
+def test_a_colon_further_in_than_any_name_holds_nothing():
+    """verify C7: a name is at most 31 characters."""
+    assert cs.looks_spoken("x" * 31 + ": hi")
+    assert not cs.looks_spoken("The next map starts in 10 seconds, see you there: GL")
+
+
+def test_chat_bot_acts_on_the_exact_speaker_only(qtbot, tmp_path, monkeypatch):
+    """review-1215 verify N-S7: 'dale' swearing never gets 'Dale' warned, and
+    while two names differ only by case nobody is."""
+    from wolfrat.app import ChatBotTab
+    targets = []
+    monkeypatch.setattr(app_module, "submit_admin",
+                        lambda owner, op, *a, **k: targets.append(op()))
+
+    class BotServer:
+        def __init__(self):
+            self.players = [{"name": n, "id": i, "team": 1, "revision": 7} for i, n in
+                            enumerate(("Dale", "dale", "Ham"), 3)]
+            self.missions, self.mission_entries, self.chat_messages = [], [], []
+
+        def warn_player(self, player, message=""):
+            return player.name
+
+        def punt_player(self, player, message=""):
+            return player.name
+
+        def __getattr__(self, name):
+            return lambda *a, **k: None
+
+    server = BotServer()
+    tab = ChatBotTab(server, DesktopRuntime.isolated(tmp_path))
+    qtbot.addWidget(tab)
+    tab.bad_words = {"badword": "Warn"}
+    tab.update_chat([])
+    tab.update_chat([{"id": 1, "text": "dale: badword", "speaker": "dale", "said": "badword"}])
+    assert targets == []                             # two names alike: nobody
+    server.players = server.players[1:]               # 'Dale' left
+    tab.update_chat([{"id": 2, "text": "dale: badword", "speaker": "dale", "said": "badword"}])
+    assert targets == ["dale"]
+    assert app_module.speaker_is({"name": "Ham"}, "Ham", [{"name": "Ham"}])
+    assert not app_module.speaker_is({"name": "Ham"}, "ham", [{"name": "Ham"}])
 
 
 def test_connecting_to_another_server_starts_over():
@@ -351,6 +481,18 @@ def test_one_player_cannot_vote_as_many(voting):
     server._apply_chat(("Griefer: a: !2", "Griefer: b: !2", "Nobody-Here: !2",
                         "Alice: " + "W" * 50, "  Bob: !3", "Griefer: !2", "Griefer: !1"))
     assert tab._votes == {"griefer": 2}
+
+
+def test_a_players_wrapped_tail_does_not_stop_this_wolfrats_map_vote(voting):
+    """review-1215 verify N-S5: only an unnamed line of its own counts as
+    another WolfRAT's 'Map Voting Started!'."""
+    server, tab = voting
+    assert tab._vote_stage == "idle"
+    server._apply_chat(("Griefer: " + "x" * 48, "  Map Voting Started! lol"))
+    assert tab._vote_stage == "idle"
+    server._apply_chat(("Griefer: " + "x" * 48, "  Map Voting Started! lol",
+                        "Map Voting Started! Type !1 - !3"))
+    assert tab._vote_stage == "done"                 # the real line still counts
 
 
 def test_votes_typed_before_the_vote_do_not_count(voting):

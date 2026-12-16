@@ -589,12 +589,14 @@ def _setting_value(key: str, value: Any) -> str:
         text = str(value)
         if len(text) > 16:
             raise ValueError(f"{key} cannot exceed 16 characters")
-        _validate_argument(text, allow_empty=True)
         if not text.isascii():
             # Unchanged rule: players type the password on their own code
             # page, so only plain letters are sure to match (unverified for
-            # accents, so not allowed).
+            # accents, so not allowed).  Checked first: the general check's
+            # message says such characters are changed, and a password is
+            # refused, never changed (review-1215 verify C10).
             raise ValueError(f"{key} can only hold plain letters, numbers and punctuation")
+        _validate_argument(text, allow_empty=True)
         if any(ch.isspace() for ch in text):
             raise ValueError(f"{key} cannot contain whitespace")
         return text

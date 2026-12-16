@@ -87,8 +87,12 @@ MAX_RANK_NAME = 24
 
 
 def chat_safe(text: str) -> str:
-    """Chat is ASCII only (protocol._split_chat_message refuses anything else)."""
-    return " ".join(str(text).encode("ascii", "replace").decode("ascii").split())
+    """Text for a chat line: what the game has a letter for goes as it is
+    (Zének, Général), typed typography becomes its plain form, and the
+    rest '?' (wire_text.fold, review 2026-12-15 pattern 10; verify C6: this
+    used to turn every accent into '?')."""
+    from wolfrat import wire_text
+    return " ".join(wire_text.fold(str(text)).split())
 
 
 def build_ranks(rows: Iterable = DEFAULT_RANKS) -> tuple:

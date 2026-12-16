@@ -48,7 +48,10 @@ class AutoBalancePanel(QWidget):
         # No ``place`` = the feature cannot run (nobody is ever moved the ordinary way for it).
         self._place, self._log = place, log
         cfg = self._load()
-        self.mode = cfg.get("mode", MODE_OFF) if cfg.get("mode") in MODE_LABELS else MODE_OFF
+        # pick: a hand-edited list / table there is not a mode, and must not
+        # stop the panel (review-1215 verify N-S11).
+        self.mode = safe_store.pick(cfg, "mode", MODE_OFF, str, choices=list(MODE_LABELS),
+                                    label=self._LABEL)
         # What "!autobalance on" goes back to: the kind of balance the owner last had on.
         last = cfg.get("last_on")
         self.last_on = last if last in (MODE_JOINTOPS, MODE_WOLFRAT) else MODE_WOLFRAT
@@ -60,7 +63,7 @@ class AutoBalancePanel(QWidget):
         self._place_wanted = cfg.get("place", True) is not False
         try:
             trigger = int(cfg.get("trigger", DEFAULT_TRIGGER))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):      # 'Infinity' / 1e999: N-S11
             trigger = DEFAULT_TRIGGER
         self.balancer.trigger = min(max(trigger, TRIGGER_RANGE[0]), TRIGGER_RANGE[1])
         # Balance by rating: set by the main window (the Match records box, the server's GameTime).

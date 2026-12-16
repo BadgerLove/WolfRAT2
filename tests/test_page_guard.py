@@ -59,7 +59,24 @@ def _build(tmp_path, files=None):
 
 def _close(window):
     window.shutdown()
+    window.close()
     window.deleteLater()
+
+
+@pytest.fixture(autouse=True)
+def _no_windows_left(qapp):
+    """Close and really delete every window and notice a test opened: left
+    open they starve the next test file's event loop (review-1215 verify C16:
+    test_crash_report's stall test failed after this file, 18 windows left)."""
+    from PyQt6.QtCore import QCoreApplication, QEvent
+    before = set(map(id, qapp.topLevelWidgets()))
+    yield
+    for widget in qapp.topLevelWidgets():
+        if id(widget) not in before:
+            widget.close()
+            widget.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete.value)
+    qapp.processEvents()
 
 
 @pytest.mark.parametrize("case", sorted(BAD_FILES))

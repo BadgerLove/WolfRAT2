@@ -198,8 +198,12 @@ class PhoneBridge(QObject):
         }
         handler = handlers.get(action)
         try:
-            result = (_fail(f"Unknown action: {action}", 400) if handler is None
-                      else handler(payload, answer))
+            # The phone is the owner acting by hand: never held in Manual mode
+            # (review-1215 verify N-B1).  The Mods tab's _submit_mod_action
+            # reads this at once, and carries it on to the announcement.
+            with manual_mode.by_hand():
+                result = (_fail(f"Unknown action: {action}", 400) if handler is None
+                          else handler(payload, answer))
         except Exception as error:         # the phone gets the reason, WolfRAT carries on
             wire_log(f"[WEB] {action} from the phone failed: {error}")
             result = _fail(str(error))
@@ -656,14 +660,17 @@ class PhoneBridge(QObject):
 
         self._time_busy_until = self._monotonic() + TIME_BUSY_SECONDS
         try:
-            mods._submit_mod_action(
-                lambda: self._server.set_setting("gameTime", str(original)),
-                context="Put the round length back",
-                log_message=f"[{_now()}] WolfRAT put the round length back to "
-                            f"{_minutes(original)} (the phone's {_minutes(was)} was for one map)",
-                on_success=sent,
-                on_failure=failed,
-            )
+            # Finishes what the admin pressed on the phone: by hand, so it is
+            # not held in Manual mode (review-1215 verify N-B2).
+            with manual_mode.by_hand():
+                mods._submit_mod_action(
+                    lambda: self._server.set_setting("gameTime", str(original)),
+                    context="Put the round length back",
+                    log_message=f"[{_now()}] WolfRAT put the round length back to "
+                                f"{_minutes(original)} (the phone's {_minutes(was)} was for one map)",
+                    on_success=sent,
+                    on_failure=failed,
+                )
         except Exception:
             self._time_busy_until = 0.0
             raise

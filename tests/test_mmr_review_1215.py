@@ -333,19 +333,29 @@ def test_only_a_broken_file_counts_as_damage():
     assert not mc.is_damaged(OSError("file is not a database"))
 
 
-# ---- fault 58 (R12): a scrambling key too short to hide anything is replaced --------------------------
+# ---- fault 58 (R12), as decided at the second review (Wendy): an existing scrambling key is ----------
+# ---- NEVER replaced, short or not: a new one would change every scrambled address -------------------
 
-def test_an_empty_salt_file_is_replaced_and_the_owner_told(tmp_path):
-    open(tmp_path / mc.SALT_FILE, "wb").close()
+@pytest.mark.parametrize("old", [b"", b"0123456789"])
+def test_an_existing_salt_is_never_replaced(tmp_path, old):
+    (tmp_path / mc.SALT_FILE).write_bytes(old)
     collector = mc.MatchCollector(str(tmp_path), players=FakePlayers(FakeServer()))
 
     assert collector._open()
     salt = collector._reader.salt
     collector._close()
 
-    assert len(salt) >= mc.MIN_SALT
-    assert os.path.exists(str(tmp_path / mc.SALT_FILE) + ".short")
-    assert "scrambles" in collector.notice
+    assert salt == old and (tmp_path / mc.SALT_FILE).read_bytes() == old
+    assert not os.path.exists(str(tmp_path / mc.SALT_FILE) + ".short")
+    assert not collector.notice
+
+
+def test_a_new_install_gets_a_long_salt(tmp_path):
+    collector = mc.MatchCollector(str(tmp_path), players=FakePlayers(FakeServer()))
+    assert collector._open()
+    salt = collector._reader.salt
+    collector._close()
+    assert len(salt) == 32 and salt == (tmp_path / mc.SALT_FILE).read_bytes()
 
 
 # ---- fault 3 (R1): two people on together are never one player through a third name ------------------

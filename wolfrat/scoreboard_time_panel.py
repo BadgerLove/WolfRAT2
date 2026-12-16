@@ -48,7 +48,7 @@ class ScoreboardTimePanel(QGroupBox):
         self.timer.enabled = saved.get("enabled") is True
         try:
             seconds = int(saved.get("seconds", DEFAULT_SECONDS))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):      # 'Infinity' / 1e999 (verify N-S11)
             seconds = DEFAULT_SECONDS
         self.timer.seconds = min(MAX_SECONDS, max(MIN_SECONDS, seconds))
         self._memory = None

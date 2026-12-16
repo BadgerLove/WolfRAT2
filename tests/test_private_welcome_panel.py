@@ -235,3 +235,26 @@ def test_the_old_welcome_notice_is_the_first_thing_on_the_page(qtbot, tmp_path):
     group_layout = panel.enabled_cb.parentWidget().layout()
     assert group_layout.itemAt(0).widget() is panel.old_lbl
     assert "still in the server's script" in panel.old_lbl.text()
+
+
+def test_send_now_is_the_owners_click_and_works_in_manual_mode(qtbot, tmp_path, monkeypatch):
+    """review-1215 verify N-S8: the real Manual mode hold (as app._helper_line),
+    by hand for "Send now", held for the automatic welcome, and the log says so."""
+    monkeypatch.undo()                                       # the real manual_mode.skip
+    manual_mode.state.reset()
+    manual_mode.state.begin_connect("77.68.4.198", 4000)
+    manual_mode.state.resolve(False)
+    manual_mode.state.choose(manual_mode.MANUAL)
+    try:
+        settings = pw.Settings(True, ["Hi {player}", "", ""], 5)
+        panel, _path, logs, sent = make(qtbot, tmp_path, settings=settings)
+        panel.send_private = (lambda name, text: not manual_mode.held("Private welcome")
+                              and (sent.append((name, text)) or True))
+        panel.players_updated(players("Ann"))
+        panel.try_combo.setCurrentText("Ann")
+        panel._try_now()
+        assert sent == [("Ann", "Hi Ann")]
+        assert panel._send_to("Ann") is False                # not by hand: held
+        assert "held, this WolfRAT is in Manual mode" in logs[-1]
+    finally:
+        manual_mode.state.reset()
