@@ -114,3 +114,39 @@ def test_a_line_whose_only_code_colours_nothing_is_not_coloured():
     assert chat_out.has_colour("<c00ff00>Welcome")
     assert chat_out.coloured("Welcome<c00ff00>", chat_out.INFO).startswith("<c")
     assert chat_out.coloured("Welcome<c00ff00>", chat_out.INFO) != "Welcome<c00ff00>"
+
+
+# ---- C4: a Map Weapons job queued just before Manual mode is not sent after it ----------
+
+def _drain(keeper):
+    import threading
+    keeper._closed = False
+    worker = threading.Thread(target=keeper._run, daemon=True)
+    worker.start()
+    time.sleep(0.3)
+    keeper.close()
+    worker.join(5)
+    assert not worker.is_alive()
+
+
+def test_map_weapons_worker_checks_manual_mode_before_sending(tmp_path, monkeypatch):
+    from tests.test_map_weapons import FakeServer, keeper, western_rule
+    from wolfrat import manual_mode
+    from wolfrat import map_weapons as mw
+    monkeypatch.setattr(mw, "RETRY_SECONDS", 0)
+    monkeypatch.setattr(mw, "RECHECK_SECONDS", 0)
+    manual_mode.state.reset()
+    try:
+        server = FakeServer()
+        k = keeper(tmp_path, server, rules=[western_rule()])
+        k._ask("TD-Western.bms", "new map")              # queued while Full ...
+        manual_mode.state.begin_connect("77.68.4.198", 4000)
+        manual_mode.state.resolve(False)
+        manual_mode.state.choose(manual_mode.MANUAL)     # ... then Manual mode
+        _drain(k)
+        assert server.commands == []
+        k._ask("TD-Western.bms", "Apply now")            # the owner's click still goes
+        _drain(k)
+        assert server.commands
+    finally:
+        manual_mode.state.reset()
