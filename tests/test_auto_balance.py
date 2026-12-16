@@ -37,6 +37,12 @@ def moves(actions):
     return [a.player["name"] for a in actions if isinstance(a, Move)]
 
 
+def applied(players, actions):
+    """The player list as the server shows it once the Move actions have landed."""
+    to = {a.player["id"]: a.to_team for a in actions if isinstance(a, Move)}
+    return [dict(p, team=str(to[p["id"]])) if p["id"] in to else p for p in players]
+
+
 def to_countdown(balancer, clock, players):
     assert balancer.tick(players, True) == []             # gap seen: settling
     clock.now += ab.SETTLE_SECONDS
@@ -95,8 +101,10 @@ def test_warns_after_the_gap_holds_then_moves_a_volunteer():
     clock.now += 5
     actions = b.tick(players, True)
     assert moves(actions) == ["Blue3"]
-    assert says(actions) == ["Moved to Rebels: Blue3"]
+    assert says(actions) == []                            # said once the server shows the move (B5)
     assert [a.to_team for a in actions if isinstance(a, Move)] == [2]
+    clock.now += 5
+    assert says(b.tick(applied(players, actions), True)) == ["Moved to Rebels: Blue3"]
 
 
 def test_no_volunteers_means_random_players_from_the_bigger_team():
@@ -169,13 +177,38 @@ def test_cooldown_after_a_balance():
     players = roster(6, 4)
     to_countdown(b, clock, players)
     clock.now += ab.COUNTDOWN_SECONDS
-    assert moves(b.tick(players, True))
-    for _ in range(int(ab.COOLDOWN_SECONDS / 5) - 1):
+    actions = b.tick(players, True)
+    assert moves(actions)
+    clock.now += 5
+    assert says(b.tick(applied(players, actions), True))  # the move shows: said
+    players = roster(6, 4)                                # ... and somebody switched back at once
+    for _ in range(int(ab.COOLDOWN_SECONDS / 5) - 2):
         clock.now += 5
-        assert b.tick(players, True) == []                # swaps still landing: stay quiet
+        assert b.tick(players, True) == []                # cooling down: stay quiet
     clock.now += 10
     b.tick(players, True)
     assert b.state == "settling"
+
+
+def test_a_move_the_server_never_shows_is_tried_once_more_then_given_up_and_nothing_is_said():
+    """Review 2026-12-15 B5: no 'Moved to' for a move that did not happen; one more try, then
+    the balance looks again at once instead of sitting out the two-minute pause."""
+    clock = Clock()
+    b = Balancer(clock=clock, rng=random.Random(2))
+    players = roster(6, 4)
+    to_countdown(b, clock, players)
+    clock.now += ab.COUNTDOWN_SECONDS
+    first = moves(b.tick(players, True))
+    assert len(first) == 1
+    clock.now += ab.CONFIRM_SECONDS
+    again = b.tick(players, True)
+    assert moves(again) == first and says(again) == []     # tried once more, still not said
+    assert any("trying once more" in a.text for a in again if isinstance(a, ab.Note))
+    clock.now += ab.CONFIRM_SECONDS
+    given_up = b.tick(players, True)
+    assert says(given_up) == [] and moves(given_up) == []
+    assert any("failed" in a.text for a in given_up if isinstance(a, ab.Note))
+    assert b.state == "settling"                          # looked again at once: still 6 v 4
 
 
 def test_switching_freely_is_allowed_it_just_counts():
@@ -263,6 +296,8 @@ def test_panel_runs_the_whole_thing_from_polls_and_chat(tmp_path):
     assert rig.said[-1] == "Blue4 volunteered to join Rebels"   # old line ignored, Red0 ignored
     rig.poll(players, ab.COUNTDOWN_SECONDS)
     assert rig.moved == [("Blue4", 2)]
+    assert rig.said[-1] == "Blue4 volunteered to join Rebels"  # not said before the server shows it
+    rig.poll([dict(p, team="2") if p["name"] == "Blue4" else p for p in players])
     assert rig.said[-1] == "Moved to Rebels: Blue4"
 
 

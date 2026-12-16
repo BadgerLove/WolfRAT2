@@ -249,6 +249,7 @@ def store(tmp_path):
     from types import SimpleNamespace
     from wolfrat import app
     instance = app.StatsStore(SimpleNamespace(path=lambda name: tmp_path / name))
+    instance._clock = __import__("itertools").count(0, 60).__next__   # a minute between list reads
     yield instance
     instance.close()
 

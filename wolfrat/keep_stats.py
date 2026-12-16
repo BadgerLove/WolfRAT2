@@ -103,6 +103,7 @@ class Slot:
 class Saved:
     counters: tuple
     hill: int
+    ip: int = 0                          # the address the player left from (0 = not known)
 
     @property
     def kills(self) -> int:
@@ -143,6 +144,10 @@ class StatsKeeper:
         self.hand_over_hung = True               # Back while the old copy hangs
         self.linked = False
         self.watch: Optional[Callable[[list, frozenset], None]] = None   # career.CareerTracker.observe
+        # Manual mode (04-players #12): while it is quiet this copy writes nothing into the
+        # server (another WolfRAT looks after it, or the owner switched to Manual): it only
+        # watches, so the stats box keeps counting.
+        self.quiet: Callable[[], bool] = lambda: False
         self._handle = None
         self._tracked: dict = {}
         self._saved: dict = {}
@@ -173,7 +178,11 @@ class StatsKeeper:
     def tick(self, mem, reader=None) -> None:
         """``reader`` is a handle that can at least read: all the watcher needs when
         saving is off or the handle isn't writable."""
-        if not self.active:
+        try:
+            quiet = bool(self.quiet())
+        except Exception:
+            quiet = False
+        if not self.active or quiet:
             self.forget()
             self._watch_only(reader if reader is not None else mem)
             return
@@ -267,6 +276,10 @@ class StatsKeeper:
                     slot = self._keep_through_team_change(mem, slot, self._tracked[slot.key])
                 slot = self._check_guard(mem, slot, now)
                 saved = self._saved.get(slot.name) if self.enabled else None
+                if saved is not None and saved.ip and slot.ip and saved.ip != slot.ip:
+                    # 04-players #13: the same name from another address is somebody else;
+                    # the score stays kept for the player who left.
+                    saved = None
                 if saved is not None and slot.state in IN_MATCH:
                     slot = self._put_back(mem, slot, saved)
                     self._rebased.add(slot.key)
@@ -361,7 +374,7 @@ class StatsKeeper:
         if _over_limit(last.counters, limit):
             self._log(f"{last.name} left over the friendly-kill or suicide limit: stats not saved")
             return
-        self._saved[last.name] = Saved(last.counters, last.hill)
+        self._saved[last.name] = Saved(last.counters, last.hill, last.ip)
         self._log(f"{last.name} left: saved {last.kills} kills, {last.deaths} deaths")
 
     def _check_guard(self, mem, slot: Slot, now: float) -> Slot:
@@ -410,11 +423,24 @@ def _wiped(before: tuple, after: tuple) -> bool:
     return _tally(before) == 0 and _has_stats(before, 0) and not _has_stats(after, 0)
 
 
-def status_text(keeper: StatsKeeper) -> str:
+def waiting_text(reason: str = "") -> str:
+    """'Waiting - ...' with the real reason when there is one (04-players #17)."""
+    reason = str(reason or "").strip()
+    return f"Waiting - {reason}" if reason else "Waiting - needs the server running on this PC."
+
+
+def status_text(keeper: StatsKeeper, waiting: str = "") -> str:
     if not keeper.active:
         return "Off - a player who leaves and rejoins, or changes team, starts from zero."
+    try:
+        quiet = bool(keeper.quiet())
+    except Exception:
+        quiet = False
+    if quiet:
+        return ("Held - Manual mode: this WolfRAT writes nothing into the server, so no stats "
+                "are given back here.")
     if not keeper.linked:
-        return "Waiting - needs the server running on this PC."
+        return waiting_text(waiting)
     saved = keeper.saved
     count = keeper.tracking
     parts = []
@@ -431,4 +457,4 @@ def status_text(keeper: StatsKeeper) -> str:
     return text
 
 
-__all__ = ["Saved", "Slot", "StatsKeeper", "status_text"]
+__all__ = ["Saved", "Slot", "StatsKeeper", "status_text", "waiting_text"]

@@ -3,8 +3,9 @@ the game, they revive the dead. If they are good they change the game" and "I wo
 start using these stats, the capture points and the medics ... we can watch and learn as it
 goes").
 
-**What is counted**, from the match records, in team game types only and never on a map the
-owner has left out of the rating:
+**What is counted**, from the match records, in team game types only (King of the Hill
+included, Dale 2026-12-15), never in co-op or on Redneck Christmas (out of the MMR, as on the
+hub) and never on a map the owner has left out of the rating:
 * revives - record dword 9, NUMMEDICSAVES (GameEvent_RevivePlayer @0x517CD0);
 * zone captures - record dword 39, NUMLFPTAKEOVERS: the takeover Advance and Secure pays 15 XP
   for and shows on its board.  (Not dword 16, NUMPSPTAKEOVERS, a spawn point takeover: that is
@@ -42,6 +43,7 @@ from __future__ import annotations
 import json
 from typing import Mapping, Optional
 
+from wolfrat import game_modes
 from wolfrat.mmr_rating import maps_clause
 
 REVIVE_POINTS = 4.0        # for each revive an hour above (below) the server's average
@@ -49,20 +51,29 @@ CAPTURE_POINTS = 4.0       # for each zone capture an hour above (below) it
 LIMIT = 60.0               # the most team play can add or take off
 STEADY_SECONDS = 3600.0    # this much average play is mixed in before a player's own counts
 REVIVES_INDEX, CAPTURES_INDEX = 8, 38      # record dwords 9 and 39 in counters_json
-TEAM_GAME = 0x10000
+TEAM_GAME = game_modes.TEAM_BIT
 
-SPANS_SQL = ("SELECT s.name_lower, s.seconds, s.counters_json FROM round_spans s"
-             " JOIN rounds r ON r.id = s.round_id"
-             " WHERE s.team IN (1, 2) AND (r.game_type & %d) <> 0%%s" % TEAM_GAME)
+# Team game rounds (game_modes.has_teams: the 0x10000 bit, and King of the Hill, a two-team
+# battle on our servers (Dale 2026-12-15), when players were on both sides) that count for the
+# MMR (game_modes.MMR_ROUND_SQL: no deathmatch, no co-op, no Redneck Christmas).  The MMR SQL
+# holds a literal '%', so the parts are joined, never '%'-formatted.
+_BOTH_SIDES_SQL = ("(r.game_type NOT IN (%s) OR EXISTS (SELECT 1 FROM round_spans t WHERE t.round_id = r.id"
+                   " AND t.team = 2))" % ", ".join(str(int(g)) for g in sorted(game_modes.TWO_TEAM_EXTRA)))
+SPANS_HEAD = ("SELECT s.name_lower, s.seconds, s.counters_json FROM round_spans s"
+              " JOIN rounds r ON r.id = s.round_id"
+              " WHERE s.team IN (1, 2) AND " + game_modes.TEAM_GAME_SQL + " AND " + _BOTH_SIDES_SQL
+              + " AND " + game_modes.MMR_ROUND_SQL)
+SPANS_SQL = SPANS_HEAD.replace("%", "%%") + "%s"      # 'SPANS_SQL % clause', for older callers
 
 
 def load(db, main: Optional[Mapping] = None, maps_out=()) -> dict:
-    """{player: [seconds, revives, captures]} over the team game rounds in the records, a
-    player's linked names added together (``main``: name -> the player's main name)."""
+    """{player: [seconds, revives, captures]} over the team game rounds in the records that
+    count for the MMR, a player's linked names added together (``main``: name -> the player's
+    main name)."""
     main = main or {}
-    clause, values = maps_clause(maps_out)
+    clause, values = maps_clause(maps_out, db=db)
     out: dict = {}
-    for name, seconds, counters in db.execute(SPANS_SQL % clause, values):
+    for name, seconds, counters in db.execute(SPANS_HEAD + clause, values):
         try:
             row = json.loads(counters) if counters else ()
             revives, captures = int(row[REVIVES_INDEX]), int(row[CAPTURES_INDEX])

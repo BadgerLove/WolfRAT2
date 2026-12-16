@@ -67,6 +67,12 @@ class LinkedNamesDialog(QDialog):
         row.addStretch(1)
         layout.addLayout(row)
 
+        layout.addWidget(QLabel("Not sure - a name that could belong to either of two people, so it is linked "
+                                "to neither (pick it to link it below):"))
+        self.unsure_list = QListWidget()
+        self.unsure_list.itemSelectionChanged.connect(self._unsure_picked)
+        layout.addWidget(self.unsure_list, 1)
+
         layout.addWidget(QLabel("Link two names yourself (an alt the network does not show):"))
         row = QHBoxLayout()
         self.first_combo, self.second_combo = QComboBox(), QComboBox()
@@ -104,8 +110,14 @@ class LinkedNamesDialog(QDialog):
             return
         self._shown = links
         ratings = self._collector.ratings
+        # What the owner had picked, picked again after the redraw (04-players fault 57).
+        picked = self._picked_name()
+        picked_name = picked[0] if picked else None
+        apart_item = self.apart_list.currentItem()
+        picked_apart = apart_item.data(ROLE) if apart_item is not None else None
         self.tree.clear()
         self.apart_list.clear()
+        self.unsure_list.clear()
         self.history_list.clear()
         central = self._central()
         history = getattr(self._collector, "link_history", None)
@@ -132,6 +144,12 @@ class LinkedNamesDialog(QDialog):
             self._apart_row(a, b, "separated by you")
         for a, b in links.together_seen:
             self._apart_row(a, b, "same network, but they have played at the same time")
+        for name, heads in getattr(links, "unsure", ()) or ():
+            item = QListWidgetItem("%s   -   could be %s" % (
+                self._show_name(name), " or ".join(self._show_name(head) for head in heads) or "?"))
+            item.setData(ROLE, name)
+            self.unsure_list.addItem(item)
+        self._pick_again(picked_name, picked_apart)
         names = sorted(self._collector.names, key=lambda n: self._show_name(n).lower())
         for combo in (self.first_combo, self.second_combo):
             typed = combo.currentText()
@@ -147,6 +165,35 @@ class LinkedNamesDialog(QDialog):
             text += (" These are the global TAC hub's links, the same on every server using it: links are "
                      "managed centrally by the hub owner, so nothing can be changed here.")
         self.note_lbl.setText(text)
+        self._sync()
+
+    def _pick_again(self, name, apart) -> None:
+        if name is not None:
+            for i in range(self.tree.topLevelItemCount()):
+                top = self.tree.topLevelItem(i)
+                for j in range(top.childCount()):
+                    child = top.child(j)
+                    data = child.data(0, ROLE)
+                    if data and data[0] == name:
+                        self.tree.setCurrentItem(child)
+                        return self._pick_apart(apart)
+        self._pick_apart(apart)
+
+    def _pick_apart(self, apart) -> None:
+        if apart is None:
+            return
+        for i in range(self.apart_list.count()):
+            item = self.apart_list.item(i)
+            if tuple(item.data(ROLE)) == tuple(apart):
+                self.apart_list.setCurrentItem(item)
+                return
+
+    def _unsure_picked(self) -> None:
+        """A 'not sure' name picked: put it in the first box of 'Link two names yourself'."""
+        item = self.unsure_list.currentItem()
+        if item is None or self._central():
+            return
+        self.first_combo.setEditText(self._show_name(item.data(ROLE)))
         self._sync()
 
     def _central(self) -> bool:

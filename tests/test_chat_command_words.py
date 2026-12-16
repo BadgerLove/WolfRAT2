@@ -180,8 +180,11 @@ def test_a_player_name_of_several_words_stays_whole(rig, where):
     rig.tab.career_panel = SimpleNamespace(
         reply=lambda command, target, limit: asked.append((command, target)) or ["a line"])
     typed(rig, where, "!stats Old Man River")
+    rig.tab._stats_last.clear()                  # !stats / !rank / !kd: one per player each 10 s
     typed(rig, where, "!rank Old Man River")
+    rig.tab._stats_last.clear()
     typed(rig, where, "!kd Old Man River")
+    rig.tab._stats_last.clear()
     assert asked == [("!stats", "Old Man River"), ("!rank", "Old Man River"),
                      ("!stats", "Old Man River")]
     rig.tab.career_panel = None

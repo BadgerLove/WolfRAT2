@@ -46,6 +46,16 @@ COUNTED = {
 }
 IN_MATCH = (6, 7)                        # the scoreboard's own test (slot state 6/7)
 LONGEST_GAP_SECONDS = 5.0                # a longer gap between looks is not play time
+# The spawn death loop (vault Systems/Spawn Death Loop.md; 12-13: Brak +636, FMJ-BadgerLove
+# +413 false deaths, the counter climbing 46 a second).  Nobody really dies more than once in
+# two seconds (a death, then the respawn): a look that shows more deaths than that since the
+# last one adds none of them, and the log says so.
+SECONDS_PER_DEATH = 2.0
+
+
+def max_deaths(gap_seconds: float) -> int:
+    """The most deaths that can really happen in ``gap_seconds`` (the real time between two looks)."""
+    return 1 + int(max(gap_seconds, 0.0) / SECONDS_PER_DEATH)
 MAX_CHAT_TOKENS = 23                     # admin_commands.MAX_CHAT_TOKENS: more words than this and the line is split
 
 
@@ -276,16 +286,24 @@ class CareerTracker:
     def __init__(self, store: CareerStore, clock: Callable[[], float] = time.monotonic,
                  ranks: Callable[[], Sequence[Rank]] = lambda: build_ranks(),
                  ranked_up: Callable[[str, Rank], None] = lambda _name, _rank: None,
-                 xp_offset: Callable[[str], int] = lambda _name: 0) -> None:
+                 xp_offset: Callable[..., int] = lambda _name, **_info: 0,
+                 log: Callable[[str], None] = lambda _text: None) -> None:
         self.store = store
         self._clock = clock
         self._ranks = ranks
         self._ranked_up = ranked_up
         # With the global TAC stats on (global_stats.py): XP the player has beyond this PC's total,
-        # so a rank up is the GLOBAL XP crossing a rank through play on this server.
+        # so a rank up is the GLOBAL XP crossing a rank through play on this server.  It is told the XP
+        # about to be added and whether the slot's counters were just wiped (a new round), so it can keep
+        # this server's not-yet-counted XP across new hub tables (review 2026-12-15, 04-players 37).
         self._xp_offset = xp_offset
+        self._log = log
         self._last: dict = {}            # slot key -> counters at the last look
-        self._streak: dict = {}
+        # Best streak (Dale 2026-12-15): kills in a row without dying in one round, from the
+        # kill feed in the order things happened (``feed``), never from the counters: a look
+        # that shows a kill AND a death can't say which came first.  name_lower -> run.
+        self._runs: dict = {}
+        self._dropped: dict = {}         # slot key -> [deaths left out, last log time] (death loop)
         self._looked_at: Optional[float] = None
         self.seen = False                # has a server ever been read this session
 
@@ -295,7 +313,8 @@ class CareerTracker:
 
     def observe(self, slots: Iterable, rebased: Iterable = ()) -> None:
         now = self._clock()
-        gap = 0.0 if self._looked_at is None else min(max(now - self._looked_at, 0.0), LONGEST_GAP_SECONDS)
+        real_gap = None if self._looked_at is None else max(now - self._looked_at, 0.0)
+        gap = 0.0 if real_gap is None else min(real_gap, LONGEST_GAP_SECONDS)
         self._looked_at = now
         self.seen = True
         rebased = set(rebased)
@@ -306,17 +325,40 @@ class CareerTracker:
             last = self._last.get(slot.key)
             self._last[slot.key] = slot.counters
             if last is None or slot.key in rebased:      # first look, or old stats just written back
-                self._streak.setdefault(slot.key, 0)
                 continue
-            self._credit(slot, last, gap, ranks)
+            self._credit(slot, last, gap, ranks, real_gap)
         gone = [key for key in self._last if key not in live]
         for key in gone:
             del self._last[key]
-            self._streak.pop(key, None)
+            self._dropped.pop(key, None)
         if gone:
             self.store.release(slot.name for slot in live.values())
 
-    def _credit(self, slot, last: Sequence[int], gap: float, ranks: Sequence[Rank]) -> None:
+    def feed(self, events: Iterable) -> None:
+        """Kill-feed events in the order they happened (kill_feed_memory.FeedEvent: kind
+        "kill" / "death" / "reset", ``name``).  A kill adds one to the killer's run, any death
+        ends the dead player's run, a round end ends every run; the longest run is kept."""
+        for event in events or ():
+            kind = getattr(event, "kind", "")
+            if kind == "reset":
+                self._runs = {}
+                continue
+            name = str(getattr(event, "name", "") or "").strip()
+            if not name:
+                continue
+            key = name.lower()
+            if kind == "death":
+                self._runs.pop(key, None)
+            elif kind == "kill":
+                run = self._runs.get(key, 0) + 1
+                self._runs[key] = run
+                career = self.store.hold(name)
+                if run > career.best_streak:
+                    career.best_streak = run
+                    self.store.touched(name)
+
+    def _credit(self, slot, last: Sequence[int], gap: float, ranks: Sequence[Rank],
+                real_gap: Optional[float] = None) -> None:
         now = slot.counters
         wiped = _tally(now) < _tally(last)               # a team change, a Zero Score or a new round
         gained = {}
@@ -325,20 +367,28 @@ class CareerTracker:
             gained[column] = now[field - 1] - before
             if column != "xp" and gained[column] < 0:
                 gained[column] = 0
+        took = real_gap if real_gap is not None else gap
+        if gained["deaths"] > max_deaths(took):
+            dropped = self._dropped.setdefault(slot.key, [0, None])
+            dropped[0] += gained["deaths"]
+            clock = self._clock()
+            if dropped[1] is None or clock - dropped[1] >= 60.0:     # one line a minute per player
+                dropped[1] = clock
+                self._log(f"{slot.name}: the server's death counter jumped by {gained['deaths']} in "
+                          f"{took:.1f} s (spawn death loop?) - not added to the career stats "
+                          f"({dropped[0]} left out so far)")
+            gained["deaths"] = 0
         playing = slot.state in IN_MATCH
         if not any(gained.values()) and not (playing and gap):
             return
         career = self.store.hold(slot.name)
         try:
-            offset = int(self._xp_offset(slot.name) or 0)
+            offset = int(self._xp_offset(slot.name, gained=gained["xp"], new_round=wiped) or 0)
         except Exception:
             offset = 0
         rank_before = rank_for(career.xp + offset, ranks)
         for column, amount in gained.items():
             setattr(career, column, max(0, getattr(career, column) + amount))
-        streak = 0 if (wiped or gained["deaths"]) else self._streak.get(slot.key, 0) + gained["kills"]
-        self._streak[slot.key] = streak
-        career.best_streak = max(career.best_streak, streak)
         if playing:
             career.seconds += gap
         career.last_seen = _stamp()

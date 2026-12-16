@@ -774,16 +774,22 @@ def say_public(
     return True
 
 
-def submit_team_workflow(owner, operation, on_success, context, *, automatic=False):
+def submit_team_workflow(owner, operation, on_success, context, on_failure=None, *, automatic=False):
     """Submit one facade-owned multi-player workflow.  ``automatic``: as
     submit_admin (held in Manual mode unless done by hand)."""
 
     if automatic and manual_mode.held(context):
+        if on_failure is not None:
+            try:
+                on_failure("held: Manual mode")
+            except Exception as error:      # the hold must never break the caller
+                wire_log(f"[MANUAL MODE] {context}: on_failure raised {error}")
         return None
     return _admin_dispatcher(owner).submit_workflow(
         operation,
         context=context,
         on_success=on_success,
+        on_failure=on_failure,
     )
 
 
@@ -1837,12 +1843,9 @@ class PlayerTableModel(QAbstractTableModel):
         old = self._players
         new = players
 
-        # If row count changed, do a full reset (unavoidable)
+        # If row count changed, do a full reset (unavoidable; no wire-log line: it
+        # happened on every join and leave, 04-players #53)
         if len(old) != len(new):
-            wire_log(
-                f"PlayerTable: FULL RESET "
-                f"(row count {len(old)} -> {len(new)})"
-            )
             self.beginResetModel()
             self._players = new
             self.endResetModel()
@@ -1881,6 +1884,20 @@ class PlayerTableModel(QAbstractTableModel):
         if col == 6:
             return str(p.get('ping', '-'))
         return None
+
+    NUMERIC_COLUMNS = (0, 4, 5, 6)
+
+    def sort_key(self, column):
+        """A key for sorting player dicts by a column (numbers as numbers)."""
+        def key(p):
+            value = self._cell_value(p, column) or ""
+            if column in self.NUMERIC_COLUMNS:
+                try:
+                    return (0, float(value), "")
+                except ValueError:
+                    return (1, 0.0, value.lower())
+            return (0, 0.0, value.lower())
+        return key
 
     def get_player_at(self, row):
         """Get player dict at given row."""
@@ -1926,6 +1943,14 @@ class PlayersTab(QWidget):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSortingEnabled(False)
+        # Click a column title to sort by it (again: the other way round).  The list is
+        # sorted here on every refresh, so the kept pick still follows the player
+        # (04-players #53).
+        self._sort = None                        # (column, descending) or None = the server's order
+        self._last_players = []
+        header = self.table.horizontalHeader()
+        header.setSectionsClickable(True)
+        header.sectionClicked.connect(self._sort_by)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         layout.addWidget(self.table, 1)          # the list takes whatever room is left
         # The owner's pick is kept by WHO it is (slot + name) across the 5 s
@@ -2069,13 +2094,17 @@ class PlayersTab(QWidget):
             )
 
         elif action == "punt":
+            # 04-players #8: the reason typed for a kick is said with it and logged (the
+            # game's PLAYER PUNT carries no text to the player).
+            kicked = one_chat_line(f"{display} has been kicked: {msg}", f"{display} has been kicked") \
+                if msg else f"{display} has been kicked"
             self._admin_futures.submit(
                 lambda: self.server.punt_player(
                     player_target, msg or "Kicked by admin"
                 ),
-                on_success=lambda _result: self._announce_admin_action(
-                    f"{display} has been kicked",
-                    f"kick announcement for {display}",
+                on_success=lambda _result: (
+                    self.server._log(f"Kicked {display}" + (f": {msg}" if msg else "")),
+                    self._announce_admin_action(kicked, f"kick announcement for {display}"),
                 ),
                 context=f"Kick {display}",
             )
@@ -2168,18 +2197,23 @@ class PlayersTab(QWidget):
         submit_team_workflow(
             self,
             self.server.mix_teams,
-            self._log_team_results,
+            lambda results: self._team_moves_done("Balance Teams", results),
             "Balance teams",
+            on_failure=lambda message: self._team_moves_failed("Balance Teams", message),
         )
 
     def _shuffle_teams(self):
         """Randomly shuffle all players across both teams."""
         if self._refuse_team_moves_on_coop("Mix Teams"):
             return
-        players = self.server.players
+        # Only players on a side count (a spectator is on no team), and with too few the
+        # owner is told here, not the game's chat (review 2026-12-15 B17).
+        players = [p for p in (self.server.players or [])
+                   if str(p.get('id', '')) != '0' and str(p.get('team', '')) in ('1', '2')]
         if len(players) < 2:
-            say_public(self, "Need at least 2 players to mix!", tone=chat_out.ADMIN,
-                       context="Send team mix requirement", by_hand=True)
+            QMessageBox.information(
+                self, "Mix Teams",
+                "Need at least 2 players on Joint Ops and Rebels to mix the teams.")
             return
 
         reply = QMessageBox.question(
@@ -2194,27 +2228,68 @@ class PlayersTab(QWidget):
         submit_team_workflow(
             self,
             self.server.shuffle_teams,
-            self._log_team_results,
+            lambda results: self._team_moves_done("Mix Teams", results),
             "Mix teams",
+            on_failure=lambda message: self._team_moves_failed("Mix Teams", message),
         )
 
     def _log_team_results(self, results):
         for line in results:
             self.server._log(line)
 
+    def _team_moves_done(self, title, results):
+        """Balance / Mix finished (review 2026-12-15 B11, B17): logged as before; the
+        automatic balance is told who was moved, so it does not move them again or warn
+        straight after; when nothing was moved the owner is told why."""
+        self._log_team_results(results)
+        moved = [line[len("Swapping "):] for line in results if line.startswith("Swapping ")]
+        if moved:
+            panel = self.findChild(AutoBalancePanel)
+            if panel is not None:
+                panel.manual_moved(moved)
+        elif results:
+            QMessageBox.information(self, title, str(results[0]))
+
+    def _team_moves_failed(self, title, message):
+        QMessageBox.information(self, title, f"The teams were not changed: {message}")
+
+    def _balance_summary(self, players):
+        """(text, uneven) for the line above Balance Teams / Mix Teams (review 2026-12-15 B15):
+        uneven = the numbers differ by 2 or more (kills alone never make a game 'unbalanced');
+        an empty server, co-op, a game without teams and a four-team game say so."""
+        from wolfrat import game_modes
+        on = [p for p in players if str(p.get('id', '')) != '0']
+        if not on:
+            return "No players", False
+        count = f"{len(on)} player{'s' if len(on) != 1 else ''}"
+        panel = self.findChild(AutoBalancePanel)
+        game_type, team_game = None, True
+        if panel is not None:
+            try:
+                game_type = panel.game_type_source()
+                team_game = (game_modes.has_teams(game_type) if game_type is not None
+                             else panel._team_game())
+            except Exception:
+                game_type, team_game = None, True
+        if game_type is not None and coop_guard.is_coop(game_type):
+            return f"Co-op map: {count} against the bots", False
+        if not team_game:
+            return f"Not a team game: {count}", False
+        sides = {t: [p for p in on if str(p.get('team', '')) == t] for t in '1234'}
+        kills = {t: sum(int(p.get('kills', '0')) for p in sides[t]) for t in '1234'}
+        text = (f"Joint Ops: {len(sides['1'])} players ({kills['1']} kills)  |  "
+                f"Rebels: {len(sides['2'])} players ({kills['2']} kills)")
+        if sides['3'] or sides['4']:
+            return (text + f"  |  Team 3: {len(sides['3'])}  |  Team 4: {len(sides['4'])}"
+                    "  (four teams: not balanced)"), False
+        return text, abs(len(sides['1']) - len(sides['2'])) > 1
+
     def update_players(self, players: list):
         # Update team balance display
         try:
-            team_a = [p for p in players if p.get('team') == '1']
-            team_b = [p for p in players if p.get('team') == '2']
-            score_a = sum(int(p.get('kills', '0')) for p in team_a)
-            score_b = sum(int(p.get('kills', '0')) for p in team_b)
-            diff = abs(score_a - score_b)
-            count_diff = abs(len(team_a) - len(team_b))
-
-            balance_text = f"Joint Ops: {len(team_a)} players ({score_a} kills)  |  Rebels: {len(team_b)} players ({score_b} kills)"
-            if count_diff > 1 or diff > 10:
-                balance_text += "  ⚠ UNBALANCED"
+            balance_text, uneven = self._balance_summary(players)
+            if uneven:
+                balance_text += "  ⚠ UNEVEN NUMBERS"
                 self.balance_label.setStyleSheet("font-size: 11pt; color: #ff6040; font-weight: bold;")
             else:
                 self.balance_label.setStyleSheet("font-size: 11pt; color: #a89830;")
@@ -2224,7 +2299,28 @@ class PlayersTab(QWidget):
 
         # Update model - view repaints automatically, zero flicker.  The
         # owner's pick follows the player, or is cleared when he has gone.
-        self._kept.rebuild(players, lambda: self.model.update_players(players))
+        self._last_players = list(players)
+        shown = self._sorted(players)
+        self._kept.rebuild(shown, lambda: self.model.update_players(shown))
+
+    def _sorted(self, players):
+        if self._sort is None:
+            return list(players)
+        column, descending = self._sort
+        return sorted(players, key=self.model.sort_key(column), reverse=descending)
+
+    def _sort_by(self, column):
+        """A column title was clicked: sort by it; the same one again turns it round."""
+        if self._sort is not None and self._sort[0] == column:
+            self._sort = (column, not self._sort[1])
+        else:
+            self._sort = (column, column in PlayerTableModel.NUMERIC_COLUMNS and column != 0)
+        header = self.table.horizontalHeader()
+        header.setSortIndicatorShown(True)
+        header.setSortIndicator(column, Qt.SortOrder.DescendingOrder if self._sort[1]
+                                else Qt.SortOrder.AscendingOrder)
+        shown = self._sorted(self._last_players)
+        self._kept.rebuild(shown, lambda: self.model.update_players(shown))
 
 
 class MissionsTab(QWidget):
@@ -6387,6 +6483,8 @@ class StatsStore:
     def __init__(self, runtime: DesktopRuntime | None = None):
         self.runtime = runtime or DesktopRuntime.production()
         self._db = None
+        self._looked_at = {}   # name_lower -> monotonic time of the last update (death-loop guard)
+        self._clock = time.monotonic
         self._init_db()
 
     def _db_path(self):
@@ -6428,7 +6526,7 @@ class StatsStore:
                 self._db.commit()
                 self._init_db()  # recreate with new schema
         except Exception as e:
-            print(f"[StatsStore] DB init error: {e}")
+            wire_log(f"[KD] could not open wolfrat_stats.db: {e}")
 
     def update_player(self, name, kills, deaths, streak=0):
         """Upsert a player's stats. Accumulates across map changes."""
@@ -6444,13 +6542,27 @@ class StatsStore:
                 (name_key,)
             ).fetchone()
 
+            looked = self._clock()
+            gap = looked - self._looked_at.get(name_key, looked - 3600.0)
+            self._looked_at[name_key] = looked
             if existing:
                 old_k, old_d, old_bk, old_bd = existing
-                if kills < old_k - old_bk:
-                    # Map reset detected - old total becomes new baseline
-                    wire_log(f"[KD] Map reset detected for {name}: server K={kills} < stored K={old_k}, setting baseline to {old_k}")
+                # A new map is the server's kills OR deaths going down (04-players #16: a map
+                # ended on 0 kills lost its deaths when only kills were watched).
+                if kills < old_k - old_bk or deaths < old_d - old_bd:
+                    wire_log(f"[KD] Map reset detected for {name}: server K={kills} D={deaths}, "
+                             f"stored K={old_k} D={old_d} - setting the baseline to them")
                     old_bk = old_k
                     old_bd = old_d
+                else:
+                    # The spawn death loop (04-players #1): a jump in deaths the time since the
+                    # last look can't hold is never added; the baseline takes it up.
+                    from wolfrat.career import max_deaths
+                    gained = deaths - (old_d - old_bd)
+                    if gained > max_deaths(gap):
+                        wire_log(f"[KD] {name}: deaths jumped by {gained} in {gap:.0f} s "
+                                 f"(spawn death loop?) - not added")
+                        old_bd -= gained
                 # Accumulated = baseline + current server stats
                 total_k = old_bk + kills
                 total_d = old_bd + deaths
@@ -6477,7 +6589,7 @@ class StatsStore:
                   name, total_k, total_d, kd, streak, now, old_bk, old_bd))
             self._db.commit()
         except Exception as e:
-            print(f"[StatsStore] Update error: {e}")
+            wire_log(f"[KD] could not save {name}'s kills / deaths: {e}")
 
     def note_restored(self, name, kills, deaths):
         """A rejoining player's score just went back (keep_stats).  Their rejoin at
@@ -6496,7 +6608,7 @@ class StatsStore:
                     (existing[0] - kills, existing[1] - deaths, name_key))
                 self._db.commit()
         except Exception as e:
-            print(f"[StatsStore] Restore error: {e}")
+            wire_log(f"[KD] could not move {name}'s baseline after a restore: {e}")
 
     def get_player(self, name):
         """Look up a player by name (case-insensitive). Returns dict or None."""
@@ -6514,7 +6626,7 @@ class StatsStore:
                     'kd': row[3], 'best_streak': row[4], 'last_seen': row[5]
                 }
         except Exception as e:
-            print(f"[StatsStore] Lookup error: {e}")
+            wire_log(f"[KD] could not look up {name}: {e}")
         return None
 
     def get_top_players(self, limit=10):
@@ -8804,6 +8916,7 @@ class ModsTab(QWidget):
         self._mycomp_last = {}  # lowercase player name -> time of their last !mycomp
         self._mycmd_last = {}  # lowercase player name -> time of their last !mycmd
         self._mmr_last = {}    # lowercase player name -> time of their last !mmr
+        self._stats_last = {}  # lowercase player name -> time of their last !stats / !rank / !kd (04 #11)
         self.match_records_panel = None   # set by the main window: the ratings behind !mmr
         # !mycmd: (name, line) -> True when the line went to that player only
         # (MainWindow points it at the rank-sound helper), and the player
@@ -9031,6 +9144,14 @@ class ModsTab(QWidget):
             return {'ok': False, 'command': cmd, 'error': ' '.join(refusals)}
         return {'ok': True, 'command': cmd}
 
+    def _clear_mod_log(self):
+        """Clear Log asks first; the dated file keeps every line either way (11-mods 3.9)."""
+        if table_selection.confirm(
+                self, "Clear Mod activity",
+                "Clear the Mod activity list on screen? Every line stays in the dated "
+                "file in WolfRAT's logs folder."):
+            QListWidget.clear(self.mod_log)
+
     def _submit_mod_action(
         self,
         operation,
@@ -9042,9 +9163,11 @@ class ModsTab(QWidget):
         on_failure=None,
         policy=CompletionPolicy.VERIFIED,
         event=None,
+        failure_message=None,
     ):
         """``event`` = (kind, name, who) for a kick / ban / warn: told to
-        ``on_admin_event`` once the server took it.
+        ``on_admin_event`` once the server took it.  ``failure_message``: the Mod
+        activity line when the server refused it (with the moderator's name, 11-mods 3.9).
 
         Automatic (a player's chat command): held in Manual mode.  Typed on
         the phone (inside manual_mode.by_hand()): never held, and its
@@ -9069,12 +9192,19 @@ class ModsTab(QWidget):
                 except Exception as error:      # never break the action for the alerts
                     wire_log(f"[MODS] alert for {context} failed: {error}")
 
+        failed = on_failure
+        if failure_message:
+            def failed(message, _then=on_failure):
+                self.mod_log.addItem(f"{failure_message}: {message}")
+                if _then is not None:
+                    _then(message)
+
         return submit_admin(
             self,
             operation,
             accepted,
             context,
-            on_failure,
+            failed,
             policy=policy,
             automatic=True,
         )
@@ -9155,6 +9285,15 @@ class ModsTab(QWidget):
         for line in results:
             self.server._log(line)
         self.mod_log.addItem(log_message)
+        # The automatic balance is told who moved, as after the Players tab buttons
+        # (04-players B11 / #35), so it does not move them again straight after.
+        moved = [line[len("Swapping "):] for line in results if str(line).startswith("Swapping ")]
+        panel = getattr(self, 'auto_balance_panel', None)
+        if moved and panel is not None:
+            try:
+                panel.manual_moved(moved)
+            except Exception as error:          # never break the command for this
+                wire_log(f"[MODS] could not tell the auto-balance who moved: {error}")
 
     def _config_path(self):
         return str(self.runtime.path("wolfrat_mods.json"))
@@ -9284,7 +9423,8 @@ class ModsTab(QWidget):
 
         log_page = QWidget()
         log_layout = QVBoxLayout(log_page)
-        self.mod_log = QListWidget()
+        from wolfrat.mod_activity import ModActivityLog
+        self.mod_log = ModActivityLog()      # also kept in logs\wolfrat_mod_activity_<date>.log (11-mods 3.9)
         self.mod_log.setStyleSheet("""
             QListWidget {
                 background-color: #0a0a00;
@@ -9296,7 +9436,7 @@ class ModsTab(QWidget):
         log_layout.addWidget(self.mod_log)
 
         clear_btn = QPushButton("Clear Log")
-        clear_btn.clicked.connect(self.mod_log.clear)
+        clear_btn.clicked.connect(self._clear_mod_log)
         log_layout.addWidget(clear_btn)
         right_tabs.addTab(log_page, "Mod activity")
 
@@ -9332,6 +9472,8 @@ class ModsTab(QWidget):
             ("!lightning", "A flash of lightning and thunder (needs the lightning add-on)", False),
             ("!weather on [rare|normal|frequent|always|custom]", "Let the weather change on its own - and how often. !weather on custom 5 20 = a front every 5-20 min", False),
             ("!weather off", "Stop the changing weather; the sky goes back to the map's own. !weather status says which it is", False),
+            ("!sky <name> [minutes]", "A sky colour or scene (Weather tab > Sky): !sky toxic 10 for ten minutes, "
+             "!sky off = the map's own sky, !sky demo = every sky 8 s each, !sky list = the names", False),
         )),
         ("Teams (mods)", (
             ("!swap <player>", "Move a player to the other team (swaps, then kills)", False),
@@ -9359,7 +9501,7 @@ class ModsTab(QWidget):
             ("!unmod <player>", "Take a moderator's rank away", False),
         )),
         ("Everyone", (
-            ("!1  !2  !3", "Vote in the end-of-map vote", False),
+            ("!1  !2  !3  !4  !5", "Vote in the end-of-map vote (as many numbers as the vote offers maps)", False),
             ("!vote <name>", "Start a vote for a map", False),
             ("!skip", "Vote to skip the current map", False),
             ("!yes", "Vote yes on the current vote", False),
@@ -9721,9 +9863,24 @@ class ModsTab(QWidget):
         # !stats answer too; with nothing to read (WolfRAT not on the server's PC)
         # !stats and !kd fall back to the old kills/deaths line below.
         if cmd in ('!stats', '!rank', '!kd'):
+            # One answer per player every 10 s, as !mmr (04-players #11: ten !stats in a
+            # row filled public chat with 20 lines).  The phone is the owner: no wait.
+            if sender != WEB_ADMIN:
+                now_s = time.time()
+                if now_s - self._stats_last.get(sender, 0) < mmr_reply.COOLDOWN:
+                    wire_log(f"[MODS] {cmd}: {sender} on cooldown")
+                    return
+                self._stats_last[sender] = now_s
             career_panel = getattr(self, 'career_panel', None)
             target_name = ' '.join(args) if args else sender
             lines = None
+            switched_off = getattr(career_panel, 'switched_off', None)
+            if cmd == '!stats' and switched_off is not None and switched_off('!stats'):
+                # 04-players #10: the owner unticked '!stats command'; never answer it
+                # from the old kills / deaths store instead.
+                wire_log("[MODS] !stats: switched off on the Players tab")
+                tell_phone("!stats is switched off (Players tab > Stats).")
+                return
             if career_panel is not None:
                 lines = career_panel.reply('!rank' if cmd == '!rank' else '!stats', target_name, chat_limit())
             if lines is not None:
@@ -10174,8 +10331,11 @@ class ModsTab(QWidget):
         # If it's a ! command but not recognized, tell them
         valid_commands = self._mod_commands()
         if cmd not in valid_commands:
+            # A fixed line: never repeat what the player typed (11-mods 3.11: the server
+            # itself said "Unknown command: !visit-cheats.example.com" to everybody).
             self._reply_privately(
-                sender, whisper.UNKNOWN, f"Unknown command: {cmd}", "Send unknown command response"
+                sender, whisper.UNKNOWN, "Unknown command. Type !mycmd to see yours.",
+                "Send unknown command response"
             )
             return
 
@@ -10226,6 +10386,65 @@ class ModsTab(QWidget):
         # Resolve to the mod's original-case name for display
         display_name = self.mods.get(sender, sender) if sender != 'web_admin' else 'Web Admin'
 
+        def pick_target(verb):
+            """(player, reason) for !warn / !kick / !ban / !swap / !kill, or None after
+            saying why not (11-mods 3.4, 3.5):
+            - the name is the longest run of first words that is a player's whole name
+              ('!kick Big Mod spam' = Big Mod, reason spam), else what the first word
+              means by mod_grant.match_name, the matcher !mod uses;
+            - two players fit: 'Which one: ...', nothing done;
+            - a part of a name needs 3 letters or more (one letter banned the mod himself);
+            - nobody acts on a moderator whose rank holds commands they don't have
+              (the rule !unmod already had); the phone is the owner: no limit."""
+            if not words:
+                self.mod_log.addItem(f"[{now}] {display_name} tried to {verb} but player not found")
+                no_player()
+                return None
+            online = [p.get('name', '') for p in (self.server.players or ())]
+            folded = {mod_grant._folded(n): n for n in online if n}
+            plain = {}
+            for n in online:
+                if n:
+                    plain.setdefault(mod_grant._plain(n), []).append(n)
+            name, used = None, 0
+            for count in range(len(words), 0, -1):
+                typed = ' '.join(words[:count])
+                hit = folded.get(mod_grant._folded(typed))
+                if hit is None and len(plain.get(mod_grant._plain(typed), ())) == 1 \
+                        and mod_grant._plain(typed):
+                    hit = plain[mod_grant._plain(typed)][0]
+                if hit is not None:
+                    name, used = hit, count
+                    break
+            if name is None:
+                match = mod_grant.match_name(words[0], online)
+                if match.choices:
+                    self.mod_log.addItem(f"[{now}] {display_name} tried to {verb} '{words[0]}' - "
+                                         f"fits {', '.join(match.choices[:6])}")
+                    refuse(mod_grant.choices_line(match.choices), f"Send {verb} choices")
+                    return None
+                if match.name is not None and len(mod_grant._plain(words[0])) < 3:
+                    refuse("Type at least 3 letters of the player's name.", f"Send {verb} usage")
+                    return None
+                name, used = match.name, 1
+            if name is None:
+                self.mod_log.addItem(f"[{now}] {display_name} tried to {verb} but player not found")
+                no_player()
+                return None
+            target = next((p for p in self.server.players if p.get('name', '') == name), None)
+            if target is None:
+                no_player()
+                return None
+            problem = mod_grant.take_problem(self.roster, None if sender == WEB_ADMIN else sender, name)
+            if problem:
+                self.mod_log.addItem(f"[{now}] {display_name} tried to {verb} {name} - {problem}")
+                refuse(one_chat_line(problem, "That player is above your rank."), f"Refuse {verb}")
+                return None
+            # The reason as typed (its own spacing kept): what follows the name's words.
+            rest = message.split(None, 1)[1] if len(message.split(None, 1)) > 1 else ''
+            pieces = rest.split(None, used)
+            return target, (pieces[used].strip() if len(pieces) > used else '')
+
         if cmd in ('!mod', '!unmod'):
             self._grant_command(cmd, words, sender, refuse)
             return
@@ -10267,19 +10486,23 @@ class ModsTab(QWidget):
             return
 
         if cmd == '!warn':
-            target = find_player(args[0]) if args else None
-            wire_log(f"[MODS] !warn: target={target.get('name') if target else None} args={args}")
+            picked = pick_target("warn")
+            if picked is None:
+                return
+            target, reason = picked
+            wire_log(f"[MODS] !warn: target={target.get('name')} words={words}")
             if target:
                 target_entry = player_entry_from_legacy(target)
-                reason = args[1] if len(args) > 1 else "You have been warned"
+                reason = reason or "You have been warned"
                 self._submit_mod_action(
                     lambda: self.server.warn_player(
                         target_entry, reason
                     ),
                     context=f"Warn {target['name']}",
                     log_message=(
-                        f"[{now}] {sender} warned {target['name']}: {reason}"
+                        f"[{now}] {display_name} warned {target['name']}: {reason}"
                     ),
+                    failure_message=f"[{now}] {display_name}'s warning to {target['name']} failed",
                     event=("warn", target['name'], display_name),
                 )
             else:
@@ -10287,10 +10510,13 @@ class ModsTab(QWidget):
                 no_player()
 
         elif cmd == '!kick':
-            target = find_player(args[0]) if args else None
+            picked = pick_target("kick")
+            if picked is None:
+                return
+            target, reason = picked
             if target:
                 target_entry = player_entry_from_legacy(target)
-                reason = args[1] if len(args) > 1 else "Kicked by mod"
+                reason = reason or "Kicked by mod"
                 self._submit_mod_action(
                     lambda: self.server.punt_player(
                         target_entry, reason
@@ -10298,8 +10524,9 @@ class ModsTab(QWidget):
                     context=f"Kick {target['name']}",
                     announcement=f"{target['name']} was kicked by a mod",
                     log_message=(
-                        f"[{now}] {sender} kicked {target['name']}: {reason}"
+                        f"[{now}] {display_name} kicked {target['name']}: {reason}"
                     ),
+                    failure_message=f"[{now}] {display_name}'s kick of {target['name']} failed",
                     event=("kick", target['name'], display_name),
                 )
             else:
@@ -10307,14 +10534,20 @@ class ModsTab(QWidget):
                 no_player()
 
         elif cmd == '!ban':
-            target = find_player(args[0]) if args else None
+            picked = pick_target("ban")
+            if picked is None:
+                return
+            target, reason = picked
             if target:
                 target_entry = player_entry_from_legacy(target)
-                reason = " ".join(args[1:]).strip() or "Banned by mod"
+                reason = reason or "Banned by mod"
                 bans_tab = getattr(self.server, '_bans_tab', None)
                 if bans_tab is not None:
                     # Name + IP onto WolfRAT's list; the punt below removes them now.
                     bans_tab.ban_now(target['name'], reason=reason, added_by=display_name, kind="both")
+                    # 11-mods 3.9: the ban stands from here, whatever the kick does: log it now.
+                    self.mod_log.addItem(
+                        f"[{now}] {display_name} banned {target['name']} (on the ban list): {reason}")
                 self._submit_mod_action(
                     lambda: self.server.punt_player(
                         target_entry, reason
@@ -10322,8 +10555,10 @@ class ModsTab(QWidget):
                     context=f"Ban {target['name']}",
                     announcement=f"{target['name']} was banned by a mod",
                     log_message=(
-                        f"[{now}] {sender} banned {target['name']}: {reason}"
+                        None if bans_tab is not None else
+                        f"[{now}] {display_name} banned {target['name']}: {reason}"
                     ),
+                    failure_message=f"[{now}] {display_name}'s kick of banned {target['name']} failed",
                     event=("ban", target['name'], display_name),
                 )
             else:
@@ -10349,7 +10584,10 @@ class ModsTab(QWidget):
                 self.mod_log.addItem(f"[{now}] {sender} unbanned {value}")
 
         elif cmd == '!swap':
-            target = find_player(args[0]) if args else None
+            picked = pick_target("swap")
+            if picked is None:
+                return
+            target = picked[0]
             if target and coop_swaps_blocked(self.server):
                 refuse(coop_guard.REFUSAL, "Send co-op swap refusal")
                 self.mod_log.addItem(f"[{now}] {sender} tried to swap {target['name']} - refused, co-op map")
@@ -10362,15 +10600,19 @@ class ModsTab(QWidget):
                     context=f"Swap {target['name']}",
                     announcement=f"{target['name']} was swapped by a mod",
                     log_message=(
-                        f"[{now}] {sender} swapped {target['name']}"
+                        f"[{now}] {display_name} swapped {target['name']}"
                     ),
+                    failure_message=f"[{now}] {display_name}'s swap of {target['name']} failed",
                 )
             else:
                 self.mod_log.addItem(f"[{now}] {sender} tried to swap but player not found")
                 no_player()
 
         elif cmd == '!kill':
-            target = find_player(args[0]) if args else None
+            picked = pick_target("kill")
+            if picked is None:
+                return
+            target = picked[0]
             if target:
                 target_entry = player_entry_from_legacy(target)
                 self._submit_mod_action(
@@ -10378,8 +10620,9 @@ class ModsTab(QWidget):
                     context=f"Kill {target['name']}",
                     announcement=f"{target['name']} was killed by a mod",
                     log_message=(
-                        f"[{now}] {sender} killed {target['name']}"
+                        f"[{now}] {display_name} killed {target['name']}"
                     ),
+                    failure_message=f"[{now}] {display_name}'s kill of {target['name']} failed",
                 )
             else:
                 self.mod_log.addItem(f"[{now}] {sender} tried to kill but player not found")
@@ -10413,8 +10656,6 @@ class ModsTab(QWidget):
             )
 
         elif cmd == '!mixteams':
-            if sender not in self.mods and sender != 'web_admin':
-                return
             if coop_swaps_blocked(self.server):
                 refuse(coop_guard.REFUSAL, "Send co-op swap refusal")
                 self.mod_log.addItem(f"[{now}] {sender} tried to mix teams - refused, co-op map")
@@ -10430,8 +10671,6 @@ class ModsTab(QWidget):
             )
 
         elif cmd == '!balanceteams':
-            if sender not in self.mods and sender != 'web_admin':
-                return
             if coop_swaps_blocked(self.server):
                 refuse(coop_guard.REFUSAL, "Send co-op swap refusal")
                 self.mod_log.addItem(f"[{now}] {sender} tried to balance teams - refused, co-op map")
@@ -10461,8 +10700,6 @@ class ModsTab(QWidget):
                 refuse(line, "Send balance state")
 
         elif cmd == '!time':
-            if sender not in self.mods and sender != 'web_admin':
-                return
             wanted = self._time_of_day(args[0] if args else '')
             if wanted is None:
                 refuse(
@@ -10500,10 +10737,9 @@ class ModsTab(QWidget):
                 self._send_mod_chat(reply, "Send weather reply")
 
         elif cmd == '!gametime':
-            if sender not in self.mods and sender != 'web_admin':
-                return
+            # (the one mod check at the top has already run for every command here)
             raw = args[0] if args else ''
-            if not raw.isdigit() or not raw:
+            if not raw or not raw.isascii() or not raw.isdigit():   # '²' is a digit to isdigit (11-mods 3.13)
                 refuse(
                     "Usage: !gametime <1-240> minutes",
                     "Send game time usage",
@@ -10674,12 +10910,6 @@ class ModsTab(QWidget):
                         f"[{now}] {sender} removed {name} from rotation"
                     ),
                 )
-            elif name and filename and source == 'available':
-                refuse(
-                    f"{name} is not in the rotation",
-                    "Send mission rotation response",
-                )
-                self.mod_log.addItem(f"[{now}] {sender} tried !remove but {name} not in rotation")
             else:
                 map_not_found(map_name)
                 self.mod_log.addItem(f"[{now}] {sender} tried !remove but '{map_name}' not found")
@@ -14212,6 +14442,7 @@ class MainWindow(QMainWindow):
             return getattr(panel, method)(*args) if panel is not None else None
 
         self.auto_balance_panel.rating_source = lambda name: _balance_records("balance_rating", name)
+        self.auto_balance_panel.has_ratings_source = lambda: bool(_balance_records("has_ratings"))
         self.auto_balance_panel.round_source = lambda: _balance_records("round_now")
         self.auto_balance_panel.round_state_source = lambda: _balance_records("round_state")
         self.auto_balance_panel.arrived_source = lambda name: _balance_records("arrived", name)
@@ -14365,12 +14596,16 @@ class MainWindow(QMainWindow):
             _collector.database_path,
             log=_global_log,
             server_pid=_server_pid,
+            quiet=manual_mode.quiet,
+            open_round=lambda: getattr(getattr(_collector, "_tracker", None), "round", None),
         )
         _collector.global_link = self.global_stats_panel.link
         self.career_panel.global_link = self.global_stats_panel.link
         self.players_tab.stats_layout.addWidget(self.global_stats_panel)
         self.players_tab.stats_layout.addStretch(1)
         self.keep_stats_panel.set_watcher(self.career_panel.observe)
+        self.career_panel.memory_source = lambda: getattr(self.keep_stats_panel, "_reader", None)
+        self.career_panel.waiting_reason = lambda: getattr(self.keep_stats_panel, "waiting_reason", "")
         self.mods_tab.career_panel = self.career_panel
 
         # Wire up cross-tab references
@@ -15102,6 +15337,8 @@ class MainWindow(QMainWindow):
             ("web server", self.web_server.stop),
             ("stats database", self.stats_store.close),
             ("career database", self.career_panel.shutdown),
+            # the player history's 'last seen' times (written every 5 min, 12-bans 3.8)
+            ("bans and player history", self.bans_tab.shutdown),
             # what auto-tune per player has learned (saved at most once a minute)
             ("lag comp auto-tune", self.lag_comp_panel.shutdown),
             # its worker thread (17-core fault 22: close() had no caller)
