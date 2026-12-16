@@ -20,8 +20,9 @@ Engine sources (WolfRAT vault ``Jointops.exe.kong.c``):
   an empty key, so the game itself never bans an empty PCID.  No duplicate
   check.
 * The join check (``Server_ValidatePlayerJoinRequest`` @0x512100,
-  L262644-262661): every joiner whose PCID is on the list is refused (code
-  29), compared case-insensitively.  So ONE banned PCID shared by many players
+  L262645-262661): every joiner whose PCID is on the list is refused (code
+  29), compared case-insensitively (``LinkedList_FindByName`` @0x4DBBD0,
+  L214862).  So ONE banned PCID shared by many players
   would lock all of them out: that is what the check below prevents.
 * The ban list lives in memory, loaded from ``banlist.txt`` at level start only
   on NovaWorld (``BanList_InitFromMission`` @0x5098F0, L254943) and written
@@ -42,7 +43,7 @@ server's memory on this PC (``jo_players``), read the moment of the ban:
    character, not only zeros / dashes, at most 128 characters;
 6. no other player on the server now has the same PCID;
 7. WolfRAT has never seen that PCID under another name (on NovaWorld the name
-   comes from the same account, L262617-262627, so a second name means the ID
+   comes from the same account, L262626-262643, so a second name means the ID
    is shared);
 8. ``banlist.txt`` beside the server's exe has no line with that PCID and a
    different name.
