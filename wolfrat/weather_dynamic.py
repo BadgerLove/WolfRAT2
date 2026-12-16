@@ -189,7 +189,9 @@ class DynamicConfig:
 # Map names: "cod kill house" finds "TD-COD4_KillHouse.bms"
 # ---------------------------------------------------------------------------
 
-_EXTENSION = re.compile(r"\.(bms|npj|mis)$", re.IGNORECASE)
+# .npz too: the admin port's mission lists carry .BMS / .NPJ / .NPZ (admin_commands
+# parsers); without it a .npz map was taken for a typed name (round 2, verify M2).
+_EXTENSION = re.compile(r"\.(bms|npj|npz|mis)$", re.IGNORECASE)
 _MODE_PREFIX = re.compile(r"^[a-z]{1,4}\s*[-_]\s*")
 
 

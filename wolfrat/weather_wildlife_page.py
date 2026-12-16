@@ -8,7 +8,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from wolfrat import wildlife
+from wolfrat import safe_store, wildlife
 
 
 def scroll_column() -> tuple:
@@ -77,15 +77,20 @@ class WildlifePage(QWidget):
 
     def __init__(self, config: dict | None = None):
         super().__init__()
-        config = config or {}
+        # One value at a time with its own default (round 2, verify 14 #2:
+        # "attack_m": null stopped the whole Weather tab building).
+        config = config if isinstance(config, dict) else {}
+        label = "Weather settings (wolfrat_weather.json), wildlife"
+        enabled = safe_store.pick(config, "enabled", False, bool, label=label)
+        attack_m = safe_store.pick(config, "attack_m", wildlife.DEFAULT_ATTACK_M, int,
+                                   lo=wildlife.MIN_ATTACK_M, hi=wildlife.MAX_ATTACK_M, label=label)
+        ai_ignore = safe_store.pick(config, "ai_ignore", False, bool, label=label)
         self._slider_timer = QTimer(self)
         self._slider_timer.setSingleShot(True)
         self._slider_timer.setInterval(self.SLIDER_SETTLE_MS)
         self._slider_timer.timeout.connect(self._emit)
         self._loading = True
-        self._build(bool(config.get("enabled", False)),
-                    int(config.get("attack_m", wildlife.DEFAULT_ATTACK_M)),
-                    bool(config.get("ai_ignore", False)))
+        self._build(enabled, int(attack_m), ai_ignore)
         self._loading = False
 
     # ------------------------------------------------------------------ UI

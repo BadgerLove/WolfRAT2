@@ -183,6 +183,8 @@ class WeatherTab(QWidget):
         self._weather_unknown = False          # "unknown after a restart" on the Manual page
 
         self._build_ui()
+        for text in getattr(self, "_sub_page_problems", []):
+            self.log(text)                       # said on the tab, once
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._poll)
         self._timer.start(self.POLL_MS)
@@ -204,27 +206,40 @@ class WeatherTab(QWidget):
         outer.addWidget(self.pages, 1)
         manual_page = QWidget()
         self.pages.addTab(manual_page, "Manual")
-        self.dynamic_page = DynamicPage(
-            weather_dynamic.DynamicConfig.from_json(self._settings.get("dynamic")),
-            button_cls=self._button_cls,
-            map_list=self._map_list,
-            timelines=self._settings.get("timelines"),
-        )
+        # Each sub-page is built with a fallback (round 2, verify 14 #2): one
+        # that can't read its settings starts with its defaults and says so,
+        # instead of taking the whole tab - and the chat helper, private
+        # welcome, keep stats, lag comp and live patches that run through it -
+        # down.  The owner's file is left as it is.
+        self.dynamic_page = self._sub_page(
+            "Dynamic",
+            lambda: DynamicPage(
+                weather_dynamic.DynamicConfig.from_json(self._settings.get("dynamic")),
+                button_cls=self._button_cls, map_list=self._map_list,
+                timelines=self._settings.get("timelines")),
+            lambda: DynamicPage(weather_dynamic.DynamicConfig(), button_cls=self._button_cls,
+                                map_list=self._map_list, timelines={}))
         self.dynamic_page.load_seen(self._settings.get("seen_maps"))
         self.dynamic_page.changed.connect(self._dynamic_changed)
         self.pages.addTab(self.dynamic_page, "Dynamic")
         self._dynamic_was_on = self.dynamic_page.config().enabled
         # Sky colours (Dale 2026-10-09): after Dynamic, before Wildlife
-        self.sky_page = SkyPage(
-            self.runtime.path("wolfrat_sky.json"),
-            log=lambda text: self.log(text),
-            send_chat=self._send_chat,
-            flash=lambda far=False: self._flash("Sky", far),
-            poll_now=self.poll_now,
-            map_list=self._map_list,
-            server_dir=self._server_dir,
-            button_cls=self._button_cls,
-        )
+        def sky(path):
+            return SkyPage(
+                path,
+                log=lambda text: self.log(text),
+                send_chat=self._send_chat,
+                flash=lambda far=False: self._flash("Sky", far),
+                poll_now=self.poll_now,
+                map_list=self._map_list,
+                server_dir=self._server_dir,
+                button_cls=self._button_cls,
+            )
+        # A Sky page that can't read wolfrat_sky.json works on a separate file of
+        # defaults, so the owner's file is never written over.
+        self.sky_page = self._sub_page(
+            "Sky", lambda: sky(self.runtime.path("wolfrat_sky.json")),
+            lambda: sky(self.runtime.path("wolfrat_sky.defaults.json")))
         self.pages.addTab(self.sky_page, "🎨 Sky")
         # timed steps live on the Dynamic page; their sky colours come from the Sky page
         self.dynamic_page.sky_choices = lambda: [(s.key, s.label) for s in self.sky_page.scenes()]
@@ -235,7 +250,9 @@ class WeatherTab(QWidget):
         self.sky_page.waiting_for_restart = self._resume_pending
         self.sky_page.map_loads = lambda: self._map_watch.loads
         self.pages.currentChanged.connect(self._page_shown)
-        self.wildlife_page = WildlifePage(self._settings.get("wildlife"))
+        self.wildlife_page = self._sub_page(
+            "Wildlife", lambda: WildlifePage(self._settings.get("wildlife")),
+            lambda: WildlifePage({}))
         self.wildlife_page.changed.connect(self._wildlife_changed)
         self._wildlife_last = self.wildlife_page.config()     # what the log compares with
         self.pages.addTab(self.wildlife_page, "🦈 Wildlife")
@@ -447,6 +464,20 @@ class WeatherTab(QWidget):
         self.wildlife_page.set_available(available)
 
     # ------------------------------------------------------------ plumbing
+    def _sub_page(self, name, build, fallback):
+        try:
+            return build()
+        except Exception as exc:
+            text = (f"The {name} page could not read its settings ({exc.__class__.__name__}: {exc}). "
+                    "It starts with its defaults; your settings file is left as it is.")
+            self._sub_page_problems = getattr(self, "_sub_page_problems", []) + [text]
+            try:
+                from wolfrat.protocol import wire_log
+                wire_log(f"[WEATHER] {text}")
+            except Exception:
+                pass
+            return fallback()
+
     def log(self, message: str):
         self.log_list.addItem(f"[{time.strftime('%H:%M:%S')}] {message}")
         self.log_list.scrollToBottom()
@@ -487,11 +518,22 @@ class WeatherTab(QWidget):
                 until = (saved.get("weather") or {}).get("until")
                 left = None if not isinstance(until, (int, float)) else until - time.time()
                 if left is not None and left <= 0:
+                    cleared = False
                     if self._writable:
-                        self._schedule.clear(controller)
-                    lines.append("Weather: the held weather ran out while WolfRAT was off - "
-                                 "cleared.")
-                    self._announce("The weather is clearing.")
+                        try:
+                            self._schedule.clear(controller)
+                            cleared = True
+                        except Exception as exc:
+                            lines.append(f"Weather: could not clear the held weather ({exc}).")
+                    if cleared:
+                        lines.append("Weather: the held weather ran out while WolfRAT was off - "
+                                     "cleared.")
+                        self._announce("The weather is clearing.")
+                    else:
+                        # Reading only (Windows refused the write handle): nothing
+                        # was cleared, so nothing is said (round 2, verify #7).
+                        lines.append("Weather: the held weather ran out while WolfRAT was off, "
+                                     "but WolfRAT can only read the server now - not cleared.")
                 else:
                     self._schedule.resume(held, left)
                     lines.append(f"Weather: picked up {held.describe()} after the restart "
