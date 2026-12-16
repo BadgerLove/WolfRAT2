@@ -15324,6 +15324,10 @@ def main(argv=None, runtime: DesktopRuntime | None = None):
         print(f"WolfRAT startup error: {error}")
         return 2
     runtime = runtime or launch.runtime
+    # From source the wire log goes to the data folder, not wherever Python
+    # was started (review-1215 fault 30).  The exe keeps its own folder.
+    from wolfrat.protocol import set_wire_dir
+    set_wire_dir(runtime.data_dir)
     wire_log("=== WolfRAT 2.10.44 STARTED ===")
 
     # Every unexpected error: appended to wolfrat_crash.log (UTF-8, dated, with

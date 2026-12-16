@@ -106,9 +106,26 @@ _wire_repeats = 0         # how many times _wire_last repeated since
 _wire_repeat_time = ""    # time of the latest repeat
 
 
+_wire_dir = None          # set_wire_dir: WolfRAT's data folder when run from source
+
+
+def set_wire_dir(folder) -> None:
+    """Where the wire log goes when WolfRAT runs from source: its data folder
+    (review-1215 fault 30: it went to whatever folder Python was started in,
+    and --data-dir did not move it).  The exe keeps its own folder."""
+    global _wire_dir, _wire_file
+    folder = str(folder) if folder else None
+    with _wire_lock:
+        if folder != _wire_dir:
+            _wire_dir = folder
+            _wire_file = None             # the next line starts this run's file there
+
+
 def _wire_base_dir():
     if getattr(sys, 'frozen', False):
         return os.path.dirname(sys.executable)
+    if _wire_dir:
+        return _wire_dir
     return os.getcwd()
 
 
@@ -196,8 +213,9 @@ def wire_log(message: str) -> None:
     _LOGGER.debug("%s", message)
 
 
-# Startup marker: the first line of this run's file.
-wire_log("=== protocol.py module loaded ===")
+# No line is written on import any more: main() first says where the log goes
+# (set_wire_dir), then writes the run's first line, "=== WolfRAT ... STARTED ==="
+# (review-1215 fault 30).
 
 
 class _ProtocolView:

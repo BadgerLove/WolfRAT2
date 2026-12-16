@@ -71,3 +71,16 @@ def test_map_weapons_manual_false_as_text_is_false(tmp_path):
     keeper = types.SimpleNamespace(_state_path=str(path), STATE_LABEL="state",
                                    STATE_SECONDS=MapWeaponsKeeper.STATE_SECONDS)
     assert MapWeaponsKeeper._load_state(keeper, time.time) == ("A.bms", False)
+
+
+# ---- C17: a near-miss download size reads as two different numbers -------------------
+
+def test_a_near_miss_size_is_said_in_bytes():
+    from wolfrat import update_swap
+    with pytest.raises(update_swap.BadDownload) as caught:
+        update_swap.check_download(head=b"MZ" + b"\0" * 62, got=6_000_100,
+                                   expected_size=6_000_000)
+    assert "6,000,100 bytes, the update is 6,000,000 bytes" in str(caught.value)
+    with pytest.raises(update_swap.BadDownload) as caught:
+        update_swap.check_download(head=b"MZ", got=5_000_000, expected_size=6_000_000)
+    assert "(5.0 MB, the update is 6.0 MB)" in str(caught.value)
