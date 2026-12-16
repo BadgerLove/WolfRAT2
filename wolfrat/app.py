@@ -1628,9 +1628,9 @@ class ConsoleTab(QWidget):
             scrollbar.setValue(scrollbar.maximum())
 
     # Plain words for the raw console's refusals (review 03-console 6).
+    # (The old 'ASCII only' refusal is gone: core-chat folds the raw line to
+    # the game's Latin-1 bytes instead of refusing it.)
     _REFUSAL_WORDS = (
-        ("ascii only", "Commands only take plain letters, numbers and punctuation "
-                       "(no accents or emoji)."),
         ("unsupported raw player verb: kick", "The server's kick is PLAYER PUNT <player number>."),
         ("goto is blocked", "GOTO is blocked here: use Skip / Next map on the Missions tab."),
         ("quit is not safe", "QUIT would end WolfRAT's admin connection, so it is never sent."),
@@ -1652,6 +1652,7 @@ class ConsoleTab(QWidget):
         return str(reason or "refused")
 
     def _send_command(self):
+        import re
         from wolfrat import admin_commands
         text = self.cmd_input.text()
         cmd = text.strip()
@@ -1684,6 +1685,20 @@ class ConsoleTab(QWidget):
         self.send_btn.setEnabled(False)
         self._in_flight_timer.start()
 
+        chat = re.fullmatch(r"CHAT[ \t]+SEND(?:[ \t]+(.*))?", cmd, re.IGNORECASE)
+        if chat:
+            # A chat line goes out through the one send path like every other
+            # WolfRAT line (review 03-console 10): exactly as typed, as the Chat
+            # tab's Send (KEEP: its own colour codes or none), typed by the
+            # owner so never held, with the shared splitter and refusals.
+            text = chat.group(1) or ""
+            if not say_public(
+                    self, text, tone=chat_out.KEEP, context="Console chat", by_hand=True,
+                    on_sent=lambda line: self._console_chat_sent(cmd, line),
+                    on_failed=lambda reason: self._console_chat_failed(cmd, reason)):
+                self._command_done(cmd)
+            return
+
         submit_admin(
             self,
             lambda: _ConsoleAnswer.wrap(self.server.execute_raw(cmd)),
@@ -1701,6 +1716,16 @@ class ConsoleTab(QWidget):
         self.cmd_input.setEnabled(True)
         self.send_btn.setEnabled(True)
         self.cmd_input.setFocus()
+
+    def _console_chat_sent(self, command, line):
+        self._command_done(command)
+        self.log(f"[{command}] Sent to all players: {line}")
+        if self.cmd_input.text().strip() == command:
+            self.cmd_input.clear()
+
+    def _console_chat_failed(self, command, reason):
+        self._command_done(command)
+        self.log(f"[{command}] Not sent: {reason}. The box keeps the text.")
 
     def _raw_command_accepted(self, command, answer=None):
         self._command_done(command)
