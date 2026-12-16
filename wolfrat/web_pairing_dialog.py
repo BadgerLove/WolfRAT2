@@ -11,7 +11,8 @@ import time
 
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QColor, QFont, QImage, QPainter, QPixmap
-from PyQt6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
+from PyQt6.QtWidgets import (QComboBox, QDialog, QHBoxLayout, QLabel, QPushButton,
+                             QVBoxLayout)
 
 from wolfrat import qr_code
 from wolfrat.web_server import is_local_address
@@ -65,10 +66,14 @@ class PairPhoneDialog(QDialog):
         web_running=True,
         parent=None,
         clock=time.time,
+        lan_addresses=None,
     ):
         super().__init__(parent)
         self.ws = web_server
         self._lan = lan_address
+        # 15-web-admin 21: a PC with several network cards: the owner picks which
+        # address the QR code holds (it used to be the first one found).
+        self._lans = [a for a in (lan_addresses or []) if a] or ([lan_address] if lan_address else [])
         self._port = port
         self._internet = internet_address
         self._phone = phone_address or None
@@ -102,6 +107,20 @@ class PairPhoneDialog(QDialog):
         self.countdown_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.countdown_label.setStyleSheet("color: #888;")
         layout.addWidget(self.countdown_label)
+
+        self.lan_combo = QComboBox()
+        for address in self._lans:
+            self.lan_combo.addItem(address)
+        self.lan_combo.currentTextChanged.connect(self._lan_picked)
+        pick = QHBoxLayout()
+        pick.addWidget(QLabel("This PC's address for the QR code:"))
+        pick.addWidget(self.lan_combo, 1)
+        layout.addLayout(pick)
+        self.lan_combo.setVisible(len(self._lans) > 1)
+        for i in range(pick.count()):
+            w = pick.itemAt(i).widget()
+            if w is not None:
+                w.setVisible(len(self._lans) > 1)
 
         codes = QHBoxLayout()
         self.qr_label, self.url_label, home = self._qr_column("On this network")
@@ -180,6 +199,12 @@ class PairPhoneDialog(QDialog):
             return phone_pair_url(self._phone, self._code)
         return self.lan_url()
 
+    def _lan_picked(self, address):
+        if address and address != self._lan:
+            self._lan = address
+            self._show_qr(self.qr_label, self.url_label, self.main_url(),
+                          "No network address found - check this PC is on Wi-Fi/LAN")
+
     def new_code(self):
         """Ask the web server for a fresh code (the old one stops working)."""
         self._code, self._expires_at = self.ws.start_pairing()
@@ -215,7 +240,16 @@ class PairPhoneDialog(QDialog):
             url_label.setVisible(bool(missing_text))
             heading.setVisible(bool(missing_text))
             return
-        qr_label.setPixmap(qr_pixmap(url))
+        try:
+            qr_label.setPixmap(qr_pixmap(url))
+        except ValueError:
+            # 15-web-admin 23: an address too long for a QR code: the text alone
+            qr_label.clear()
+            qr_label.setVisible(False)
+            url_label.setText(url + "\n(too long for a QR code: type it on the phone)")
+            url_label.setVisible(True)
+            heading.setVisible(True)
+            return
         qr_label.setVisible(True)
         url_label.setText(url)
         url_label.setVisible(True)
@@ -223,6 +257,14 @@ class PairPhoneDialog(QDialog):
 
     def _tick(self):
         if self._paired:
+            return
+        spent = getattr(self.ws, "pair_code_spent", None)
+        if callable(spent) and spent():
+            # 15-web-admin 3: a wrong try used the code up; a fresh one at once
+            self.new_code()
+            self.status_label.setStyleSheet("font-weight: bold; color: #ff8040;")
+            self.status_label.setText("Someone typed a wrong code, so that code was used up. "
+                                      "Use this new one.")
             return
         remaining = int(self._expires_at - self._clock() + 0.999)
         if remaining <= 0:
