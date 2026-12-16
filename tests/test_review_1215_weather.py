@@ -613,3 +613,14 @@ def test_a_sky_that_cannot_be_matched_to_the_load_is_unknown_not_the_maps_own(qt
     # a map change makes it known again: the load put the map's own sky back
     keeper.tick(map_name="TD-Adale.bms", players=1, settled=False, map_scene=None)
     assert keeper.describe() == "The map's own sky."
+
+
+@pytest.mark.parametrize("text", ['{"map": "TD-SulphurCreek.bms", "weather": {"precip"',
+                                  '{"map": 5, "weather": "storm", "sky": [1], "end_at": "x"}'])
+def test_a_damaged_record_never_stops_the_tab(qtbot, tmp_path, monkeypatch, text):
+    from wolfrat import weather as w
+    (tmp_path / w.NOW_FILE).write_text(text, encoding="utf-8")
+    rig = _rig(qtbot, tmp_path, monkeypatch)                  # opens, settles, polls
+    rig.poll(30)
+    assert rig.tab._schedule.active is None
+    assert not rig.tab._resume_pending
