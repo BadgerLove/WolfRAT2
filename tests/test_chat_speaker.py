@@ -77,10 +77,17 @@ def test_wrapped_tail_has_no_speaker_of_its_own():
     assert cs.is_continuation("  Dale: !next")
 
 
-def test_accented_names_match_however_they_were_decoded():
-    # admin port: ASCII with a replacement mark; memory: Latin-1 (pattern 10)
-    assert cs.split_speaker("Z�nek: !stats", ["Zének"]) == ("Zének", "!stats")
-    assert cs.split_speaker("Zének: !stats", ["Z�nek"]) == ("Z�nek", "!stats")
+def test_accented_names_are_compared_exactly():
+    # review-1215 verify N-B3: both the admin port and memory read Latin-1
+    # (pattern 10), so a look-alike is a different player.
+    assert cs.split_speaker("José: !stats", ["José"]) == ("José", "!stats")
+    assert cs.split_speaker("Josè: !kick Ham x", ["José", "Ham"])[0] is None
+    assert cs.split_speaker("Jos?: !kick Ham x", ["José", "Ham"])[0] is None
+    assert cs.split_speaker("José: hi", ["Jos?", "Ham"])[0] is None
+    # both on the server: each line is its own speaker's
+    players = ["José", "Ham", "Josè"]
+    assert cs.split_speaker("Josè: !kick Ham x", players) == ("Josè", "!kick Ham x")
+    assert cs.split_speaker("José: !kick Ham x", players) == ("José", "!kick Ham x")
 
 
 # ---- the server manager ---------------------------------------------------------

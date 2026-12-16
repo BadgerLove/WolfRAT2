@@ -19,10 +19,13 @@ The rule here:
    with two spaces: vault ``Systems/Memory Map.md`` 530-532, Kong.c
    ``Chat_AddMessageChannel1`` @0x4985D0 L163076-163152).  It never has a
    speaker of its own.
-3. Names are compared letter for letter, except that any letter outside plain
-   English matches any other such letter: the admin port reads names as ASCII
-   with a replacement mark and the server's memory reads them as Latin-1
-   (review pattern 10), so the same player can arrive spelled both ways.
+3. Names are compared exactly, letter for letter, accents and case included
+   (review-1215 verify N-B3: ``Josè`` is never ``José``).  The admin
+   port and the server's memory both read a name as Latin-1, one byte a
+   letter (review pattern 10, ``wire_text.CODEC``; ``jo_players`` /
+   ``memory_feed`` name reads), so the same player always arrives spelled the
+   same way.  When two different names fit a line equally well, the line has
+   no speaker.
 
 The core (``ServerManager._apply_chat``) applies this once per line and puts
 ``speaker`` / ``said`` / ``continued`` on every chat message; readers use those
@@ -39,11 +42,6 @@ CONTINUATION = "  "      # the game's mark for the wrapped part of a long line
 def is_continuation(line: str) -> bool:
     """True for the wrapped tail of the line before it."""
     return str(line).startswith(CONTINUATION)
-
-
-def _fold(text: str) -> str:
-    """Letters outside plain English (and the replacement mark) as one '?'."""
-    return "".join(ch if " " <= ch < "\x7f" else "?" for ch in text)
 
 
 def player_names(players: Iterable) -> list[str]:
@@ -78,25 +76,27 @@ def split_speaker(
     text = str(line or "")
     if is_continuation(text):
         return None, text
-    folded = _fold(text)
-    on_server = {_fold(name) for name in names}
+    on_server = {str(name) for name in names}
     best = None
+    tie = False
     for name in list(names) + [c for c in candidates if c not in names]:
-        key = _fold(name)
-        if not key.strip() or not folded.startswith(key):
+        key = str(name)
+        if not key.strip() or not text.startswith(key):
             continue
-        rest = folded[len(key):]
+        rest = text[len(key):]
         gap = len(rest) - len(rest.lstrip(" "))
         if not rest[gap:gap + 1] == ":":
             continue
         if best is None or len(key) > len(best[0]):
-            best = (key, name, len(key) + gap + 1)
-    if best is None:
+            best, tie = (key, len(key) + gap + 1), False
+        elif len(key) == len(best[0]) and key != best[0]:
+            tie = True                # two different names fit equally: nobody's
+    if best is None or tie:
         return None, text
-    key, name, end = best
+    key, end = best
     if key not in on_server:
         return None, text            # the longest fit is someone who has left
-    return name, text[end:].strip()
+    return key, text[end:].strip()
 
 
 def looks_spoken(line: str) -> bool:
