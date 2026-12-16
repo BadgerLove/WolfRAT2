@@ -71,6 +71,8 @@ def why_list(names: Iterable) -> str:
 
 
 CHAT_REFUSAL = "Map file name too long: it would crash the server."   # 50 chars
+# Round 2 N1: !next / !skip when the NEXT row in the rotation is too long.
+NEXT_REFUSAL = "Next map's file name too long: it would crash the server."   # 57 chars
 
 
 _COOP_FILE = re.compile(r"^CP\d", re.IGNORECASE)          # stock co-op: CP01..CP19.BMS
@@ -98,4 +100,5 @@ def looks_coop_or_training(filename, title: str = "") -> bool:
 
 
 __all__ = ["MAX_FILE_NAME", "too_long", "long_names", "why", "why_list", "CHAT_REFUSAL",
+           "NEXT_REFUSAL",
            "looks_coop_or_training"]

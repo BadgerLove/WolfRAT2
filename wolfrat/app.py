@@ -1684,12 +1684,22 @@ class ConsoleTab(QWidget):
             self.log("⚠ Not connected to server")
             return
         words = cmd.split()
+        long = None
         if (len(words) >= 3 and words[0].upper() == "MISSION" and words[1].upper() == "ADD"
                 and map_names.too_long(words[2])):
-            # 03-console 1 / 05 A1: warned BEFORE anything is sent (the command
-            # builder refuses it as well, as on every other route).
-            self.log(f"⚠ Not sent: {map_names.why(words[2])}")
-            QMessageBox.warning(self, "Console", f"Not sent.\n\n{map_names.why(words[2])}")
+            long = words[2]
+        else:
+            # Round 2 N1: MISSION SETNEXT n / MISSION CYCLE onto a 32+ row.
+            finder = getattr(self.server, "long_map_in_raw", None)
+            try:
+                long = finder(cmd) if callable(finder) else None
+            except Exception:
+                long = None
+        if long:
+            # 03-console 1 / 05 A1: warned BEFORE anything is sent (the server
+            # manager and the command builder refuse it as well).
+            self.log(f"⚠ Not sent: {map_names.why(long)}")
+            QMessageBox.warning(self, "Console", f"Not sent.\n\n{map_names.why(long)}")
             return
         same, at = self._last_sent
         if cmd == same and time.monotonic() - at < 1.0:
@@ -2596,6 +2606,22 @@ class MissionsTab(QWidget):
         self.link_label.setStyleSheet("color: #ff8060; font-weight: bold;")
         self.link_label.setVisible(False)
         right_layout.addWidget(self.link_label)
+        # Round 2 N1: a row from game.cfg with a file name over 31 characters
+        # crashes the server when the rotation reaches it. WolfRAT refuses to
+        # cycle onto it, but a round that ends by itself still loads it.
+        long_row = QHBoxLayout()
+        self.long_rows_label = QLabel("")
+        self.long_rows_label.setWordWrap(True)
+        self.long_rows_label.setStyleSheet("color: #ff6060; font-weight: bold;")
+        long_row.addWidget(self.long_rows_label, 1)
+        self.long_rows_btn = QPushButton("Remove them")
+        self.long_rows_btn.setToolTip("Take every map with a file name over 31 characters "
+                                      "off the server's Mission Cycle (asks first).")
+        self.long_rows_btn.clicked.connect(self._remove_long_rows)
+        long_row.addWidget(self.long_rows_btn)
+        self.long_rows_label.setVisible(False)
+        self.long_rows_btn.setVisible(False)
+        right_layout.addLayout(long_row)
 
         # Rotation table: Mission Name | r | Filename
         self.rotation_table = QTableWidget(0, 3)
@@ -2801,6 +2827,7 @@ class MissionsTab(QWidget):
         try:
             entries = tuple(self.server.mission_entries)
             self._take_off_leftover(entries)
+            self._show_long_rows(entries)
 
             # Skip rebuild if data hasn't changed (prevents flicker from polling)
             fingerprint = tuple(
@@ -3060,6 +3087,57 @@ class MissionsTab(QWidget):
         self.server._log(f"[MISSIONS] Not added: {text}")
         QMessageBox.warning(self, title, text)
         return True
+
+    def _show_long_rows(self, entries):
+        """Round 2 N1: say when the cycle holds a map the server would crash on."""
+        long = [m for m in entries if map_names.too_long(m.filename)]
+        label = getattr(self, "long_rows_label", None)
+        if label is None:
+            return
+        if long:
+            names = ", ".join(dict.fromkeys(m.filename for m in long))
+            label.setText(
+                f"{len(long)} map{'s' if len(long) != 1 else ''} in the cycle ha"
+                f"{'ve' if len(long) != 1 else 's'} a file name over "
+                f"{map_names.MAX_FILE_NAME} characters ({names}). The server crashes "
+                "when the rotation reaches one: remove it, or rename the file.")
+            label.setToolTip(map_names.why(long[0].filename))
+        label.setVisible(bool(long))
+        self.long_rows_btn.setVisible(bool(long))
+
+    def _remove_long_rows(self):
+        """Remove every too-long row, highest row first (the rows below keep
+        their numbers). Asks first; waits for a running load."""
+        if self._feed_busy("Remove long names"):
+            return
+        long = sorted((m for m in self.server.mission_entries if map_names.too_long(m.filename)),
+                      key=lambda m: m.queue_index, reverse=True)
+        if not long:
+            return
+        reply = QMessageBox.question(
+            self, "Remove long names",
+            f"Take {len(long)} map{'s' if len(long) != 1 else ''} off the server's "
+            "Mission Cycle?\n\n" + "\n".join(m.filename for m in reversed(long)),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        def remove(index):
+            if index >= len(long):
+                self.server._log(f"Removed {len(long)} map(s) with a file name over "
+                                 f"{map_names.MAX_FILE_NAME} characters from the rotation.")
+                return
+            target = long[index]
+            submit_admin(
+                self,
+                lambda: self.server.remove_mission(target),
+                lambda _result: remove(index + 1),
+                f"Remove {target.filename} (file name too long)",
+            )
+
+        remove(0)
 
     def _in_rotation(self, filename):
         key = str(filename).casefold()
@@ -9663,7 +9741,7 @@ class ModsTab(QWidget):
             announcement=announcement,
             log_message=log_message,
             on_success=lambda _result: self._skip_transition_succeeded(),
-            on_failure=lambda _message: self._skip_transition_failed(),
+            on_failure=lambda message: self._skip_transition_failed(message),
         )
 
     def _skip_transition_succeeded(self):
@@ -9671,12 +9749,46 @@ class ModsTab(QWidget):
         self._skip_active = False
         self._vote_pause.start(self._pause_server(), "skip")
 
-    def _skip_transition_failed(self):
+    def _skip_transition_failed(self, message=""):
         self._skip_transition_pending = False
         self._skip_active = False
         # 08 3.11: players were told nothing when the skip could not happen.
+        if "crash the server" in str(message or ""):
+            # Round 2 N1: the next row's file name is over 31 characters.
+            self._send_mod_chat("Skip passed, but the next map would crash the server.",
+                                "Announce refused skip")
+            return
         self._send_mod_chat("Skip vote passed, but the server would not skip.",
                             "Announce failed skip")
+
+    def _rotation_examples(self):
+        """'Rotation maps only, e.g. A, B' in one chat line."""
+        line = "Rotation maps only"
+        names = []
+        for entry in self.missions_store._data.get('rotation', []):
+            name = str(entry.get('name') or entry.get('file') or '')
+            file = str(entry.get('file') or '')
+            if (name and name not in names and not map_names.too_long(file)
+                    and not map_names.looks_coop_or_training(file, name)):
+                names.append(name)
+        shown = []
+        for name in names:
+            candidate = line + ", e.g. " + ", ".join(shown + [name])
+            if len(candidate) > CHAT_MAX_LEN:
+                break
+            shown.append(name)
+        if not shown:
+            return "Only maps in the rotation can be voted."
+        return line + ", e.g. " + ", ".join(shown)
+
+    def _next_map_too_long(self):
+        """True when a plain cycle would load a 32+ character row (N1)."""
+        finder = getattr(self.server, "_next_mission_filename", None)
+        try:
+            name = finder() if finder is not None else None
+        except Exception:
+            name = None
+        return bool(name) and map_names.too_long(name)
 
     def _start_vote_transition(self, announcement, log_message):
         if self._vote_transition_pending:
@@ -10625,7 +10737,9 @@ class ModsTab(QWidget):
             map_choices[:] = found.choices
             if found.entry is None:
                 if not found.choices and find_map(map_name)[1]:
-                    refuse("Only maps in the rotation can be voted. Type !list",
+                    # Round 2 N4: '!list' no longer lists maps in public, so
+                    # the refusal names a few rotation maps itself.
+                    refuse(self._rotation_examples(),
                            "Refuse map vote outside the rotation")
                 else:
                     map_not_found(map_name)
@@ -10685,6 +10799,10 @@ class ModsTab(QWidget):
             # The 15-minute pause after a skip (passed or failed), per server,
             # kept across a restart (vote_pause.py).
             if paused("skip", "Skip votes"):
+                return
+            if self._next_map_too_long():
+                # Round 2 N1: a skip would load a row that crashes the server.
+                refuse(map_names.NEXT_REFUSAL, "Refuse !skip: next map name too long")
                 return
             player_count = len(self.server.players)
             if player_count < 1:
@@ -11087,6 +11205,11 @@ class ModsTab(QWidget):
                 refuse(start_game.reply_for(outcome), "Send start game reply")
 
         elif cmd == '!next':
+            if self._next_map_too_long():
+                # Round 2 N1: the next row would crash the server as it loads.
+                refuse(map_names.NEXT_REFUSAL, "Refuse !next: next map name too long")
+                self.mod_log.addItem(f"[{now}] {sender} tried !next: the next map's file name is too long")
+                return
             self._submit_mod_action(
                 lambda: self.server.cycle_mission(),
                 context="Cycle to next mission",
@@ -12792,7 +12915,11 @@ class MapVotingTab(QWidget):
         self._vote_done_map = self._current_map
         self._save_recently_played()
         text = str(message or "")
-        if "not verified" in text:
+        # 'confirmation failed' = the read-back itself failed after the OK
+        # (link dropped, map change): probably set. 'readback did not
+        # confirm' = the list was read and does NOT show it next (Round 2:
+        # SETNEXT now checks the <NEXT MISSION> row): really unchanged.
+        if "not verified" in text and "did not confirm" not in text:
             # 13 #10: the server said OK but the read-back after it failed (a
             # map change, the link dropping): the map is probably set.
             self.status_lbl.setText("Status: Vote winner sent; the server's list could not be read back")
@@ -12869,7 +12996,10 @@ class MapVotingTab(QWidget):
         for chat_msg in chat_messages:
             if (isinstance(chat_msg, dict) and not chat_msg.get('own')
                     and not chat_msg.get('speaker')
-                    and str(chat_msg.get('text', '')).lstrip().startswith("Map Voting Started!")):
+                    # Round 2 N2: on a long-chat server the other copy's line
+                    # comes back as '<cffff00>Map Voting Started! ...'.
+                    and chat_markup.visible(str(chat_msg.get('text', ''))).lstrip()
+                    .startswith("Map Voting Started!")):
                 self._another_vote_seen()
         if not self._vote_active:
             return

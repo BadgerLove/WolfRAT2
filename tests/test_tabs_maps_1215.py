@@ -556,3 +556,186 @@ def test_a_hand_queued_next_map_stops_the_automatic_vote(voting, monkeypatch):
     from wolfrat import vote_rules
     assert tab._act_on_auto_decision(vote_rules.Decision(True, "due", "Status: due")) is False
     assert started == []
+
+
+# ==== Round 2 (verifier 2026-12-16, verify\server-maps-part-b.md) ===================
+
+from dataclasses import replace as _replace  # noqa: E402
+
+from wolfrat.admin_commands import AdminOperation  # noqa: E402
+from wolfrat.protocol import ServerManager  # noqa: E402
+from tests.test_server_manager import FakeSession  # noqa: E402
+
+
+@pytest.fixture
+def manager():
+    sessions = []
+
+    def factory(*args, **kwargs):
+        sessions.append(FakeSession(*args, **kwargs))
+        return sessions[-1]
+
+    mgr = ServerManager(session_factory=factory, verification_attempts=3, verification_delay=0)
+    ok, _ = mgr.connect("127.0.0.1", 4000, "admin", "pw")
+    assert ok
+    session = sessions[-1]
+    session.snapshot = _replace(session.snapshot, missions=(
+        MissionEntry(4, "CP08.BMS", is_current=True, revision=4),
+        MissionEntry(5, LONG, revision=4),                       # a game.cfg row
+        MissionEntry(6, "DM-DUST.NPZ", revision=4)))
+    mgr.refresh_missions().result(timeout=2)
+    session.specs.clear()
+    yield mgr, session
+    mgr.stop_polling()
+    mgr.disconnect()
+
+
+def test_n1_a_plain_cycle_never_loads_a_long_next_row(manager):
+    mgr, session = manager
+    with pytest.raises(ValueError, match="crash the server"):
+        mgr.cycle_mission()                                      # !next, a passed skip
+    for typed in ("MISSION CYCLE", "MISSION SETNEXT 5", f"MISSION ADD {LONG}"):
+        assert mgr.long_map_in_raw(typed) == LONG
+        with pytest.raises(ValueError, match="not sent"):
+            mgr.execute_raw(typed)                               # the Console
+    assert mgr.long_map_in_raw("MISSION SETNEXT 6") is None
+    assert session.specs == []                                   # nothing reached the server
+
+
+def test_n1_a_safe_next_row_still_cycles(manager):
+    mgr, session = manager
+    mgr.set_next_mission(6).result(timeout=2)
+    session.specs.clear()
+    assert mgr.cycle_mission().result(timeout=2).verified
+    assert [s.operation for s in session.specs][-1] is AdminOperation.MISSION_CYCLE
+
+
+def test_setnext_is_verified_by_the_next_row_not_the_ok_alone(manager):
+    mgr, session = manager
+    assert mgr.set_next_mission(6).result(timeout=2).verified
+    # The server says OK but the list does not show row 6 as next (an index it
+    # can't use is ignored with the same OK: Kong.c L242161 / L40567).
+    session.result_overrides[AdminOperation.MISSION_SETNEXT] = [
+        __import__("wolfrat.admin_session", fromlist=["CommandResult"]).CommandResult(
+            AdminOperation.MISSION_SETNEXT, ("OK - Next Mission Set.",), True)]
+    result = mgr.set_next_mission(4).result(timeout=2)
+    assert result.accepted and not result.verified
+
+
+def test_n1_next_and_skip_refuse_in_chat(rig):
+    rig.server._next_mission_filename = lambda: LONG
+    rig.game("Dale", "!next")
+    assert rig.server.chat == [map_names.NEXT_REFUSAL] and "cycle_mission" not in rig.server.names()
+    rig.game("Griefer", "!skip")
+    assert rig.server.chat == [map_names.NEXT_REFUSAL] and not rig.tab._skip_active
+    rig.tab._skip_transition_failed("the next map would crash the server: ...")
+    assert all(len(line) <= 59 for line in rig.server.chat + [map_names.NEXT_REFUSAL])
+
+
+def test_n1_the_console_warns_on_setnext_and_cycle(qtbot, monkeypatch):
+    class Server:
+        is_connected = True
+        sent = []
+
+        def long_map_in_raw(self, text):
+            return LONG if text.upper().startswith(("MISSION SETNEXT", "MISSION CYCLE")) else None
+
+        def execute_raw(self, text):
+            self.sent.append(text)
+
+    warned = []
+    monkeypatch.setattr(app_module.QMessageBox, "warning", lambda *a, **k: warned.append(a[2]))
+    tab = app_module.ConsoleTab(Server())
+    qtbot.addWidget(tab)
+    for typed in ("MISSION SETNEXT 5", "MISSION CYCLE"):
+        tab.cmd_input.setText(typed)
+        tab._send_command()
+    assert tab.server.sent == [] and len(warned) == 2
+
+
+def test_n1_the_missions_tab_says_so_and_offers_to_remove(qtbot, tmp_path, monkeypatch, boxes):
+    tab, server = _tab(qtbot, tmp_path, queue=["A.bms", LONG, "B.bms"])
+    tab.update_missions([])
+    assert not tab.long_rows_label.isHidden() and LONG in tab.long_rows_label.text()
+    monkeypatch.setattr(app_module.QMessageBox, "question",
+                        lambda *a, **k: app_module.QMessageBox.StandardButton.Yes)
+    tab._remove_long_rows()
+    qtbot.waitUntil(lambda: ("REMOVE", LONG) in server.calls, timeout=3000)
+    assert server.calls == [("REMOVE", LONG)]
+
+
+def test_n2_a_coloured_announcement_from_another_copy_is_seen(voting):
+    tab, sent = voting
+    tab._vote_stage = 'idle'
+    tab.on_chat([{"id": 9, "text": "<cffff00>Map Voting Started! Type !1, !2 to vote.", "speaker": None}])
+    assert tab._vote_stage == 'done'
+
+
+def test_n2_a_plain_announcement_too_but_not_a_players_line(voting):
+    tab, sent = voting
+    tab.on_chat([{"id": 9, "text": "A: Map Voting Started! lol", "speaker": "A", "said": "Map Voting Started! lol"}])
+    assert tab._vote_stage == 'idle'
+    tab.on_chat([{"id": 10, "text": "Map Voting Started! Type !1, !2 to vote.", "speaker": None}])
+    assert tab._vote_stage == 'done'
+
+
+def test_n3_a_long_first_title_still_names_the_second_map():
+    first = map_match.MapEntry("AS - The Very Long Named Operation Overwatch TAC Night", "a.bms", "available")
+    second = map_match.MapEntry("AS - Short", "b.bms", "available")
+    lines = map_match.choices_lines("x", [first, second])
+    assert all(len(line) <= 59 for line in lines)
+    assert lines[0] != "Which one? ," and "AS - Short" in " ".join(lines)
+
+
+def test_n4_the_vote_refusal_names_rotation_maps(rig):
+    rig.tab.missions_store._data["rotation"] = [
+        {"name": "Rapid Strike", "file": "rapidstrike.bms"}, {"name": "CP08", "file": "CP08.BMS"},
+        {"name": "Downtown", "file": "TD-Downtown.bms"}]
+    rig.game("Griefer", "!vote cross roads")
+    assert rig.server.chat == ["Rotation maps only, e.g. Rapid Strike, Downtown"]
+    assert len(rig.server.chat[0]) <= 59
+
+
+@pytest.fixture
+def weapons_tab(qtbot, tmp_path, monkeypatch):
+    from wolfrat.admin_commands import WeaponEntry, WeaponMode
+
+    class Server:
+        is_connected = True
+        weapon_entries = [WeaponEntry(1, "WPN_M4", WeaponMode.NEVER, revision=1),
+                          WeaponEntry(2, "WPN_357", WeaponMode.ALWAYS, revision=1)]
+
+        def _log(self, *_a, **_k):
+            pass
+
+    tab = app_module.WeaponsTab(Server())
+    qtbot.addWidget(tab)
+    keeper = mw.MapWeaponsKeeper(str(tmp_path / "wolfrat_map_weapons.json"), list_weapons=lambda: [],
+                                 set_all=lambda m: None, set_one=lambda e, m: None, start_thread=False)
+    keeper.config.enabled = True
+    asked = []
+    keeper.all_yes_now = lambda reason="": asked.append(reason)
+    tab.attach_map_weapons(keeper)
+    return tab, keeper, asked
+
+
+def test_n5_unticking_map_weapons_offers_every_weapon_back_to_yes(weapons_tab, monkeypatch):
+    tab, keeper, asked = weapons_tab
+    questions = []
+    monkeypatch.setattr(app_module.QMessageBox, "question",
+                        lambda *a, **k: questions.append(a[2]) or app_module.QMessageBox.StandardButton.Yes)
+    tab.map_enabled_cb.setChecked(True)
+    tab.map_enabled_cb.setChecked(False)
+    assert questions and "Put every weapon back to Yes now?" in questions[0]
+    assert asked == ["Map Weapons turned off"] and not keeper.config.enabled
+
+
+def test_n5_no_question_when_every_weapon_is_yes_already(weapons_tab, monkeypatch):
+    from wolfrat.admin_commands import WeaponEntry, WeaponMode
+    tab, keeper, asked = weapons_tab
+    tab.server.weapon_entries = [WeaponEntry(1, "WPN_M4", WeaponMode.ALWAYS, revision=1)]
+    questions = []
+    monkeypatch.setattr(app_module.QMessageBox, "question", lambda *a, **k: questions.append(1))
+    tab.map_enabled_cb.setChecked(True)
+    tab.map_enabled_cb.setChecked(False)
+    assert questions == [] and asked == []

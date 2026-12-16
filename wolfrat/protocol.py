@@ -503,6 +503,10 @@ class ServerManager:
     def execute_raw(self, user_text: str) -> Future:
         """The sole untyped command entry point, for an explicit raw console."""
 
+        long = self.long_map_in_raw(user_text)
+        if long:
+            # Round 2 N1: a typed MISSION SETNEXT n / CYCLE onto a 32+ row.
+            raise ValueError("not sent: " + map_names.why(long))
         self._log(f">> RAW {_redact_raw_command(user_text)}")
         raw_chat = _re.fullmatch(
             r"\s*CHAT[ \t]+SEND[ \t]+(.+)", str(user_text or ""), _re.IGNORECASE
@@ -1654,8 +1658,15 @@ class ServerManager:
         return self._execute(
             AdminCommands.set_next_mission(mission),
             confirm=self.refresh_missions,
+            # Round 2 (verifier's unowned note): the OK alone proves nothing.
+            # SETNEXT only moves the rotation's next-index
+            # (MissionList_SetAltCursor @Kong.c L242161, rotation +4) and an
+            # index it can't use is ignored with the same 'OK - Next Mission
+            # Set.' (L40567-40571). MISSION LIST prints <NEXT MISSION> on the
+            # row at that index (L38649-38652), so the read-back must show it.
             verify=lambda ack, readback: (
                 _ack_is(ack, "OK - Next Mission Set.")
+                and _setnext_readback_matches(readback, mission)
             ),
             expected_session=session,
         )
@@ -1664,9 +1675,40 @@ class ServerManager:
         # The retail server deliberately lingers for 620 ticks after accepting
         # CYCLE, and a single-map queue can remain identical. Its specific ACK
         # is emitted only after the action call, so it is the reliable proof.
+        self._refuse_long_next()
         return self._serialize_mutation(
             self._cycle_mission_now
         )
+
+    def _refuse_long_next(self, next_name: Optional[str] = None) -> None:
+        """Round 2 N1 (Dale: 'anything that sets a map'): a plain MISSION
+        CYCLE (!next, a passed skip vote, the Console) loads the NEXT row.
+        When that row's file name is over 31 characters (a game.cfg row) the
+        server crashes as it loads, so the cycle is refused with the reason.
+        WolfRAT does not skip to another row by itself: that would change
+        the owner's rotation without him knowing. Unknown next map: allowed."""
+        name = next_name or self._next_mission_filename()
+        if name and map_names.too_long(name):
+            raise ValueError("the next map would crash the server: " + map_names.why(name))
+
+    def long_map_in_raw(self, user_text: str) -> Optional[str]:
+        """The too-long map file a typed console command would load or queue
+        (MISSION ADD name, MISSION SETNEXT n, MISSION CYCLE), else None."""
+        words = str(user_text or "").split()
+        if len(words) < 2 or words[0].upper() != "MISSION":
+            return None
+        verb = words[1].upper()
+        if verb == "ADD" and len(words) >= 3:
+            name = words[2]
+        elif verb == "SETNEXT" and len(words) >= 3 and words[2].isdigit():
+            index = int(words[2])
+            name = next((m.filename for m in self.mission_entries or ()
+                         if m.queue_index == index), None)
+        elif verb == "CYCLE":
+            name = self._next_mission_filename()
+        else:
+            return None
+        return name if name and map_names.too_long(name) else None
 
     def _cycle_mission_now(
         self, session: RetailAdminSession, next_name: Optional[str] = None
@@ -2760,6 +2802,19 @@ def _shuffle_moves(
 
 
 _RAW_LIST_READS = {("MISSION", "LIST"), ("MISSION", "AVAILABLE"), ("PLAYER", "LIST")}
+
+
+def _setnext_readback_matches(readback, mission) -> bool:
+    """True when the read-back marks ``mission``'s row as the next map."""
+    rows = getattr(readback, "value", None)
+    if not isinstance(rows, (tuple, list)):
+        return False
+    return any(
+        getattr(row, "queue_index", None) == mission.queue_index
+        and str(getattr(row, "filename", "")).casefold() == mission.filename.casefold()
+        and getattr(row, "is_next", False)
+        for row in rows
+    )
 
 
 def _raw_is_read(command: str) -> bool:
