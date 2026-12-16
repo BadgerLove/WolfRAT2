@@ -45,7 +45,7 @@ from aiohttp.web_exceptions import HTTPException
 from wolfrat import manual_mode
 from wolfrat import web_events
 from wolfrat import web_state
-from wolfrat.admin_commands import chat_limit
+from wolfrat.admin_commands import MAX_CHAT_TOKENS, chat_limit
 from wolfrat.protocol import split_chat, wire_log
 
 # Suppress aiohttp access logs (noisy GET /api/status every 5s)
@@ -81,6 +81,8 @@ class BadRequestBody(ValueError):
 # admin wrote it.  Older pages add it themselves; the server takes it off and
 # puts it back once.
 PHONE_PREFIX = "[ADMIN] "
+# One private line (web_bridge.PRIVATE_LINE_LIMIT; the page is told what is left).
+PRIVATE_LINE_MAX = 118
 # How long a typed phone command may wait for the WolfRAT window to take it.
 PHONE_COMMAND_TIMEOUT = 10.0
 # How long a desktop action from the phone (on_desktop) may take.  Switching
@@ -107,13 +109,27 @@ PAIR_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 PAIR_CODE_LENGTH = 6
 PAIR_CODE_SECONDS = 5 * 60
 
+# A wrong pairing code uses the code up (review 2026-12-15, 15-web-admin 3): the
+# PC shows a new one by itself, so each guess is a fresh 1-in-887-million try.
+
 # --- Requests and connections ---
 CLIENT_MAX_SIZE = 64 * 1024      # no route needs a bigger body
 MAX_WS_CLIENTS = 32
+MAX_WS_PER_DEVICE = 4            # one phone can't take every connection (15-web-admin 9)
+MAX_WS_WAITING = 8               # connections still to send their key
+WS_AUTH_SECONDS = 10.0           # ... and how long they get to send it
 WS_HEARTBEAT = 30.0
 WS_SEND_TIMEOUT = 5.0
+# Requests still in flight when the server stops are cut off after this
+# (15-web-admin 2: aiohttp's default waited 60 s, and 'untick Enable' failed).
+SHUTDOWN_SECONDS = 1.0
 # WebSocket close code when a key stops working (signed out, new token).
 WS_CLOSE_SIGNED_OUT = 4001
+# ... and when the same phone opened more connections than MAX_WS_PER_DEVICE.
+WS_CLOSE_REPLACED = 4002
+# Failed sign-in / pairing lines written to WolfRAT's log per address per minute
+# (15-web-admin 4: anyone who can reach the page could fill the disk).
+FAILED_LOG_PER_MINUTE = 5
 
 # --- Alerts and notifications ---
 WATCH_SECONDS = 5.0              # players, link, map and vote are checked this often
@@ -465,6 +481,14 @@ class WolfWebServer:
         self.on_command = None
         # Brute-force lockout: {ip: {'guesses': set(digest), 'first': ts, 'until': ts}}
         self._failed_logins = {}
+        # Failed-try log lines per address: {ip: [minute start, lines, held back]}
+        self._failed_log = {}
+        # A pairing code was used up by a wrong try (the pairing window shows a new one)
+        self._pair_spent = False
+        # 'WolfRAT is behind a proxy / tunnel on this PC' (15-web-admin 7): a
+        # connection from this PC that does not say who it is for is not 'this network'.
+        self.behind_proxy = False
+        self._ws_waiting = 0             # connections that have not sent their key yet
         # Phones that may use the page: {device id: record}. Records hold the
         # SHA-256 of the key, never the key.
         self._devices = {}
@@ -512,7 +536,7 @@ class WolfWebServer:
 
         @web.middleware
         async def network_gate(request, handler):
-            if not self.allow_internet and not is_local_address(client_address(request)):
+            if not self.allow_internet and not is_local_address(self._client_address(request)):
                 return self._network_refusal(request)
             return await handler(request)
 
@@ -538,7 +562,6 @@ class WolfWebServer:
         router.add_get('/api/chat', protect(self._handle_chat))
         router.add_get('/api/maps', protect(self._handle_maps))
         router.add_get('/api/settings', protect(self._handle_settings))
-        router.add_get('/api/login-ips', protect(self._handle_login_ips))
         router.add_get('/api/devices', protect(self._handle_devices))
         router.add_post('/api/devices/signout', protect(self._handle_device_signout))
         router.add_post('/api/logout', protect(self._handle_logout))
@@ -563,8 +586,19 @@ class WolfWebServer:
         router.add_post('/api/push/settings', protect(self._handle_push_settings))
         router.add_get('/api/alerts/prefs', protect(self._handle_alert_prefs))
         router.add_post('/api/alerts/prefs', protect(self._handle_alert_prefs_update))
-        router.add_get('/ws', protect(self._handle_websocket, query_key=True))
+        # The live connection: the key comes as its first message, never in the
+        # address, where a proxy would write it into its log (15-web-admin 1).
+        router.add_get('/ws', self._handle_websocket)
         return application
+
+    def _client_address(self, request):
+        """client_address(), except that with 'behind a proxy on this PC' ticked a
+        connection from this PC without X-Forwarded-For is not 'this network': a
+        tunnel that adds no header would otherwise make every visitor local."""
+        if (self.behind_proxy and _is_loopback(request.remote)
+                and not request.headers.getall('X-Forwarded-For', [])):
+            return 'unknown'
+        return client_address(request)
 
     @property
     def is_running(self):
@@ -603,9 +637,25 @@ class WolfWebServer:
         with self._auth_lock:
             return self._internet_address
 
-    def load_internet_address(self, address):
+    def forget_internet_address(self):
+        """The Web Admin tab's Clear button."""
         with self._auth_lock:
-            self._internet_address = clean_internet_address(address)
+            had = self._internet_address is not None
+            self._internet_address = None
+        if had:
+            self._devices_changed()
+
+    def load_internet_address(self, address):
+        """The saved one. A plain (not https) address saved by an older WolfRAT may have
+        come from a visitor's own Host header (15-web-admin 6): it is not used."""
+        address = clean_internet_address(address)
+        if address and not address.startswith('https://'):
+            wire_log(f"WEB: the saved 'away from home' address {address} is not used any more "
+                     f"(only https addresses are learned); type it in 'Address for phones' "
+                     f"if it is yours")
+            address = None
+        with self._auth_lock:
+            self._internet_address = address
 
     @property
     def phone_address(self):
@@ -867,10 +917,15 @@ class WolfWebServer:
         """Remember the address a signed-in phone reached WolfRAT on from outside,
         so the desktop can offer it when pairing the next phone.
 
-        Over https (a proxy on this PC says so) with a name, not an IP address,
-        it is kept as "https://host"; a known https address is not replaced by
-        a plain one."""
-        if is_local_address(client_address(request)):
+        Only over https that a proxy on this PC vouches for, with a name (not an
+        IP address), kept as "https://host" (review 2026-12-15, 15-web-admin 6): a
+        plain request's Host header is whatever the visitor typed, so a signed-in
+        phone could point the 'Away from home' QR code (and the pairing code in it)
+        at a site of its choosing. A plain address is never learned; the owner types
+        one in 'Address for phones'."""
+        if is_local_address(self._client_address(request)):
+            return
+        if not forwarded_https(request):
             return
         host = str(request.headers.get('Host', '') or '').strip()
         if not _HOST_HEADER.fullmatch(host):
@@ -902,6 +957,7 @@ class WolfWebServer:
         expires_at = (time.time() if now is None else now) + PAIR_CODE_SECONDS
         with self._auth_lock:
             self._pair = (code, expires_at)
+            self._pair_spent = False
         wire_log("WEB PAIR: a pairing code is shown on the PC (5 minutes, one use)")
         return code, expires_at
 
@@ -917,8 +973,10 @@ class WolfWebServer:
                 self._pair = None
             return self._pair
 
-    def _take_pair_code(self, code, now=None):
-        """True (and the code is used up) when code is the one shown on the PC."""
+    def _take_pair_code(self, code, now=None, spend_on_miss=False):
+        """True (and the code is used up) when code is the one shown on the PC.
+        spend_on_miss: a wrong code uses the shown one up too (15-web-admin 3);
+        the pairing window sees pair_code_spent() and shows a new code."""
         now = time.time() if now is None else now
         with self._auth_lock:
             if self._pair is None:
@@ -928,9 +986,19 @@ class WolfWebServer:
                 self._pair = None
                 return False
             if not _same_text(code, expected):
+                if spend_on_miss:
+                    self._pair = None
+                    self._pair_spent = True
                 return False
             self._pair = None
             return True
+
+    def pair_code_spent(self):
+        """True once after a wrong try used the shown code up (the window then
+        starts a new one)."""
+        with self._auth_lock:
+            spent, self._pair_spent = self._pair_spent, False
+            return spent
 
     # --- Open connections ---
 
@@ -997,7 +1065,15 @@ class WolfWebServer:
         with self._lifecycle_lock:
             with self._state_lock:
                 if self._thread is not None and self._thread.is_alive():
-                    return self._start_future
+                    stopping = self._stop_requested
+                    if stopping is None or not stopping.is_set():
+                        return self._start_future
+                    # an old worker still finishing after stop(): not ours to reuse
+                    future = Future()
+                    future.set_result(WebServerStartResult(
+                        ok=False,
+                        error="The web server is still stopping; try again in a moment"))
+                    return future
 
                 self._lifecycle_id += 1
                 lifecycle_id = self._lifecycle_id
@@ -1027,7 +1103,12 @@ class WolfWebServer:
             return start_future
 
     def stop(self):
-        """Stop the web server completely. Port is released, thread exits."""
+        """Stop the web server completely. Port is released, thread exits.
+
+        True when the worker has gone; False when it is still finishing (it goes
+        by itself within about a second: requests in flight are cut off after
+        SHUTDOWN_SECONDS). Never raises for that (15-web-admin 2: a stranger's
+        half-sent request used to make 'untick Enable Web Admin' a crash box)."""
         with self._lifecycle_lock:
             with self._state_lock:
                 thread = self._thread
@@ -1088,7 +1169,8 @@ class WolfWebServer:
 
             thread.join(timeout=3)
             if thread.is_alive():
-                raise RuntimeError("WolfWeb worker did not stop")
+                wire_log("WEB SERVER: still stopping (a request was in flight); it ends by itself")
+                return False
 
             with self._state_lock:
                 if self._thread is thread:
@@ -1097,11 +1179,23 @@ class WolfWebServer:
                     self._stop_requested = None
                     self._thread = None
             wire_log("WEB SERVER: stopped, port released")
+            return True
+
+    @property
+    def stopping(self):
+        """True while an old worker is still finishing after stop()."""
+        with self._state_lock:
+            thread = self._thread
+            return thread is not None and thread.is_alive() and not self._running
 
     def restart(self):
         """Restart the web server (e.g. after port change)."""
         with self._lifecycle_lock:
-            self.stop()
+            if not self.stop():
+                future = Future()
+                future.set_result(WebServerStartResult(
+                    ok=False, error="The web server is still stopping; try again in a moment"))
+                return future
             return self.start()
 
     @staticmethod
@@ -1139,7 +1233,7 @@ class WolfWebServer:
             loop.run_until_complete(runner.setup())
             if stop_requested.is_set():
                 return
-            site = web.TCPSite(runner, host, port)
+            site = web.TCPSite(runner, host, port, shutdown_timeout=SHUTDOWN_SECONDS)
             loop.run_until_complete(site.start())
             if stop_requested.is_set():
                 return
@@ -1287,40 +1381,81 @@ class WolfWebServer:
         with self._auth_lock:
             self._failed_logins.pop(ip, None)
 
+    def _log_failure(self, ip, line, now=None):
+        """A failed sign-in / pairing line for WolfRAT's log, at most
+        FAILED_LOG_PER_MINUTE per address a minute, then one line saying how many
+        were held back (15-web-admin 4: unsigned requests could fill the disk)."""
+        now = time.time() if now is None else now
+        held_line = None
+        with self._auth_lock:
+            record = self._failed_log.get(ip)
+            if record is None or now - record[0] >= 60.0:
+                if record is not None and record[2]:
+                    held_line = (f"WEB: {record[2]} more failed tries from {ip} were not "
+                                 f"logged one by one")
+                if len(self._failed_log) >= self._LOCKOUT_MAX_TRACKED:
+                    for stale in [k for k, r in self._failed_log.items() if now - r[0] >= 60.0]:
+                        del self._failed_log[stale]
+                if len(self._failed_log) >= self._LOCKOUT_MAX_TRACKED:
+                    return
+                record = [now, 0, 0]
+                self._failed_log[ip] = record
+            record[1] += 1
+            write = record[1] <= FAILED_LOG_PER_MINUTE
+            if not write:
+                record[2] += 1
+        if held_line:
+            wire_log(held_line)
+        if write:
+            if record[1] == FAILED_LOG_PER_MINUTE:
+                line += " (more from this address this minute are counted, not logged)"
+            wire_log(line)
+
     # --- Checking a request's key ---
 
     @staticmethod
     def _presented_key(request, query_key=False):
+        """The key from 'Authorization: Bearer ...'. Never from the address
+        (15-web-admin 1): a proxy writes the address into its log."""
         header = request.headers.get('Authorization', '')
         if header[:7].lower() == 'bearer ':
             key = header[7:].strip()
             if key:
                 return key
-        if query_key:
-            return str(request.query.get('key', '') or '').strip()
         return ''
 
-    def _authenticate(self, request, query_key=False):
-        """(device record, None) for a valid key, else (None, the refusal)."""
-        ip = client_address(request) or 'unknown'
-        presented = self._presented_key(request, query_key)
-        if not presented:
-            return None, self._refusal(request, 401, 'Unauthorized')
-        device = self._device_for_key(presented)
+    def _check_key(self, request, presented):
+        """(device, 0) for a working key, else (None, seconds locked out; -1 =
+        wrong key, not locked). Counts wrong keys toward the lock-out."""
+        ip = self._client_address(request) or 'unknown'
+        device = self._device_for_key(presented) if presented else None
         if device is not None:
             self._touch_device(device['id'], ip)
             self._note_internet_address(request)
-            return device, None
+            return device, 0
+        if not presented:
+            return None, -1
         remaining = self._lockout_remaining(ip)
         if remaining:
-            return None, self._locked_out(request, remaining)
+            return None, remaining
         if self._record_failed_login(ip, presented):
-            return None, self._locked_out(request, self.LOCKOUT_SECONDS)
+            return None, self.LOCKOUT_SECONDS
+        return None, -1
+
+    def _authenticate(self, request, query_key=False):
+        """(device record, None) for a valid key, else (None, the refusal). The key
+        comes in the Authorization header only (never the address: query_key is
+        kept for older callers and ignored)."""
+        device, locked = self._check_key(request, self._presented_key(request))
+        if device is not None:
+            return device, None
+        if locked > 0:
+            return None, self._locked_out(request, locked)
         return None, self._refusal(request, 401, 'Unauthorized')
 
     def _check_auth(self, request):
-        """True if the request carries a valid device key."""
-        return self._authenticate(request, query_key=request.path == '/ws')[1] is None
+        """True if the request carries a valid device key (tests)."""
+        return self._authenticate(request)[1] is None
 
     def _protected(self, handler, query_key=False):
         """Route handler that runs only for a valid device key."""
@@ -1782,6 +1917,7 @@ class WolfWebServer:
             'public_key': keys.public_b64,
             'subscribed': self._device_push(request.get(_DEVICE_ID)) is not None,
             'first_joins': self.notify_first_joins,
+            'first_joins_max': NOTIFY_FIRST_JOINS_MAX,      # 15-web-admin 24: one number
             'busy_step': self.notify_busy_step,
         })
 
@@ -2104,6 +2240,9 @@ class WolfWebServer:
             'game_mode': self.sm.game_state.get('mode', 'Unknown') if self.sm.game_state else 'Unknown',
             # Longest phone chat line: the server's limit less "[ADMIN] ".
             'chat_max': max(1, chat_limit() - len(PHONE_PREFIX)),
+            # the page counts against the real limits (15-web-admin 11, 12)
+            'chat_words_max': MAX_CHAT_TOKENS - len(PHONE_PREFIX.split()),
+            'private_max': PRIVATE_LINE_MAX - len(PHONE_PREFIX),
             'server': server,
             'next_map': self._json_safe(
                 top['next_map'] if 'next_map' in top
@@ -2306,7 +2445,22 @@ class WolfWebServer:
         if text.startswith('!'):
             return await self._run_phone_command(text)
         line = PHONE_PREFIX + text
-        if len(split_chat(line)) != 1:
+        try:
+            pieces = split_chat(line)
+        except ValueError:
+            try:
+                line.encode('ascii')
+            except UnicodeEncodeError:
+                # 15-web-admin 14: the Warn button's plain sentence, not the protocol's
+                raise ValueError('Game chat only takes plain letters, numbers and '
+                                 'punctuation') from None
+            raise
+        if len(pieces) != 1:
+            # 15-web-admin 12: say which limit it hit (the words one counts [ADMIN] too)
+            if len(line.split()) > MAX_CHAT_TOKENS:
+                raise ValueError(
+                    f'Too many words for one chat line ({MAX_CHAT_TOKENS - 1} at most)'
+                )
             room = chat_limit() - len(PHONE_PREFIX)
             raise ValueError(
                 f'Too long for one chat line ({room} characters at most)'
@@ -2362,7 +2516,7 @@ class WolfWebServer:
             if not valid_token:
                 return web.json_response({'error': 'Web admin is not enabled'}, status=403)
 
-            ip = client_address(request) or 'unknown'
+            ip = self._client_address(request) or 'unknown'
             if _same_text(username, valid_user) and _same_text(token, valid_token):
                 # The right token always gets in, even while this address is
                 # locked; it does not lift the lock for anyone else.
@@ -2389,7 +2543,7 @@ class WolfWebServer:
             remaining = self._lockout_remaining(ip)
             if remaining:
                 return self._locked_out_response(remaining)
-            wire_log(f"WEB AUTH FAILED: {_log_text(username)} from {ip}")
+            self._log_failure(ip, f"WEB AUTH FAILED: {_log_text(username)} from {ip}")
             if self._record_failed_login(ip, username + chr(0) + token):
                 return self._locked_out_response(self.LOCKOUT_SECONDS)
             return web.json_response({'error': 'Invalid username or token'}, status=401)
@@ -2411,8 +2565,15 @@ class WolfWebServer:
                     {'error': 'Type the code shown on the PC'}, status=400
                 )
             code = normalize_pair_code(code)
-            ip = client_address(request) or 'unknown'
-            if self._take_pair_code(code):
+            ip = self._client_address(request) or 'unknown'
+            # 15-web-admin 3: the lock-out first, then the code (a locked address
+            # can't try codes at all)
+            remaining = self._lockout_remaining(ip)
+            if remaining:
+                return self._locked_out_response(remaining)
+            well_formed = (len(code) == PAIR_CODE_LENGTH
+                           and all(character in PAIR_ALPHABET for character in code))
+            if well_formed and self._take_pair_code(code, spend_on_miss=True):
                 name = self._device_name(request, body.get('device_name'))
                 key, device_id = self.create_device(name, ip)
                 wire_log(f"WEB PAIR: device {device_id} paired from {ip}")
@@ -2425,22 +2586,19 @@ class WolfWebServer:
                 return web.json_response(
                     {'ok': True, 'key': key, 'device_id': device_id}
                 )
-            remaining = self._lockout_remaining(ip)
-            if remaining:
-                return self._locked_out_response(remaining)
-            if (len(code) != PAIR_CODE_LENGTH
-                    or any(character not in PAIR_ALPHABET for character in code)):
+            if not well_formed:
                 return web.json_response(
                     {'error': f'The code is {PAIR_CODE_LENGTH} letters and numbers '
                               'from the PC screen'},
                     status=400,
                 )
-            wire_log(f"WEB PAIR FAILED: wrong or expired code from {ip}")
+            self._log_failure(ip, f"WEB PAIR FAILED: wrong or expired code from {ip} "
+                                  f"(a code shown on the PC is used up by a wrong try)")
             if self._record_failed_login(ip, 'pair' + chr(0) + code):
                 return self._locked_out_response(self.LOCKOUT_SECONDS)
             return web.json_response(
-                {'error': 'Wrong or expired code. Press Pair a phone on the PC '
-                          'for a new one.'},
+                {'error': 'Wrong or expired code. The PC now shows a new one: '
+                          'type that.'},
                 status=401,
             )
         except BadRequestBody as error:
@@ -2541,12 +2699,6 @@ class WolfWebServer:
         """GET /api/settings — Current server settings."""
         return web.json_response({
             'settings': self._safe_settings(),
-        })
-
-    async def _handle_login_ips(self, request):
-        """GET /api/login-ips — List of unique IPs with last login time."""
-        return web.json_response({
-            'ips': self.get_login_ips(),
         })
 
     async def _handle_quick_action(self, request):
@@ -2872,19 +3024,73 @@ class WolfWebServer:
         except Exception as e:
             return web.json_response({'error': str(e)}, status=502)
 
+    async def _ws_first_key(self, request, ws):
+        """The key, from the connection's first message {"type": "auth", "key": ...}
+        (15-web-admin 1: never from the address). (device, None) or (None, why)."""
+        try:
+            msg = await ws.receive(timeout=WS_AUTH_SECONDS)
+        except asyncio.TimeoutError:
+            return None, 'no key'
+        if msg.type != web.WSMsgType.TEXT:
+            return None, 'no key'
+        try:
+            data = json.loads(msg.data)
+        except (TypeError, ValueError):
+            data = None
+        key = data.get('key') if isinstance(data, Mapping) and data.get('type') == 'auth' else None
+        if not isinstance(key, str) or not key.strip():
+            return None, 'no key'
+        device, locked = self._check_key(request, key.strip())
+        if device is not None:
+            return device, None
+        return None, ('locked' if locked > 0 else 'signed out')
+
+    def _make_room_for(self, device_id):
+        """At most MAX_WS_PER_DEVICE connections a phone: the oldest go (a phone that
+        changed network leaves dead ones until the heartbeat notices)."""
+        with self._ws_lock:
+            mine = [ws for ws, info in self._ws_info.items() if info.device_id == device_id]
+        extra = mine[:max(0, len(mine) - MAX_WS_PER_DEVICE + 1)]
+        for ws in extra:
+            self._remove_socket(ws)
+        return extra
+
     async def _handle_websocket(self, request):
-        """WebSocket endpoint for live state updates."""
-        device_id = request.get(_DEVICE_ID)
+        """WebSocket endpoint for live state updates. The page sends its key as the
+        first message; nothing is sent before that."""
+        if request.query.get('key') is not None:
+            # an address with a key in it: refused without reading it, so nobody
+            # keeps doing it (the key would be in every proxy's log)
+            return web.Response(status=400, text='Send the key as the first message')
         if len(self._ws_clients) >= MAX_WS_CLIENTS:
             return web.Response(status=503, text='Too many open connections')
-        ip = client_address(request) or ''
+        with self._ws_lock:
+            if self._ws_waiting >= MAX_WS_WAITING:
+                return web.Response(status=503, text='Too many open connections')
+            self._ws_waiting += 1
+        ip = self._client_address(request) or ''
         ws = web.WebSocketResponse(heartbeat=WS_HEARTBEAT)
-        await ws.prepare(request)
+        try:
+            await ws.prepare(request)
+            device, why = await self._ws_first_key(request, ws)
+        finally:
+            with self._ws_lock:
+                self._ws_waiting -= 1
+        if device is None:
+            await ws.close(code=WS_CLOSE_SIGNED_OUT, message=why.encode())
+            return ws
+        device_id = device['id']
+        for old in self._make_room_for(device_id):
+            try:
+                await old.close(code=WS_CLOSE_REPLACED, message=b'opened again')
+            except Exception:
+                pass
         self._add_socket(ws, device_id, ip, asyncio.get_running_loop())
         wire_log(f"WEB: WebSocket connected ({len(self._ws_clients)} total)")
 
-        # Send initial state
+        # Send the sign-in answer, then the state
         try:
+            await ws.send_str(json.dumps({'type': 'auth_ok'}))
             await ws.send_str(json.dumps(self._build_state()))
         except Exception:
             pass

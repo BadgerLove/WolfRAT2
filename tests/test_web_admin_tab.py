@@ -174,10 +174,11 @@ def test_closing_the_pair_window_ends_an_unused_code(qtbot, tmp_path, monkeypatc
 def test_the_internet_address_is_offered_only_when_internet_is_allowed(qtbot, tmp_path, monkeypatch):
     import wolfrat.app as app_module
     monkeypatch.setattr(app_module, "_lan_ips", lambda: ["192.168.1.20"])
+    # only an https address is kept (15-web-admin 6: a plain one may be a visitor's Host)
     tab, server = make_tab(qtbot, tmp_path, {
         "web_token": "t", "web_allow_internet": False,
-        "web_internet_address": "203.0.113.7:8070"})
-    assert server.internet_address == "203.0.113.7:8070"
+        "web_internet_address": "https://wolfrat.example.com"})
+    assert server.internet_address == "https://wolfrat.example.com"
     tab.pair_btn.click()
     assert tab._pair_dialog.internet_url() is None
     tab._pair_dialog.close()
@@ -185,10 +186,10 @@ def test_the_internet_address_is_offered_only_when_internet_is_allowed(qtbot, tm
     tab.internet_cb.setChecked(True)
     tab.pair_btn.click()
     dialog = tab._pair_dialog
-    assert dialog.internet_url() == f"http://203.0.113.7:8070/#pair={dialog.code}"
+    assert dialog.internet_url() == f"https://wolfrat.example.com/#pair={dialog.code}"
     assert not dialog.internet_qr_label.pixmap().isNull()
     dialog.close()
-    assert saved(tmp_path)["web_internet_address"] == "203.0.113.7:8070"
+    assert saved(tmp_path)["web_internet_address"] == "https://wolfrat.example.com"
 
 
 def test_pair_window_text_stays_short(qtbot, tmp_path, monkeypatch):

@@ -10,6 +10,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from wolfrat import web_events
 from wolfrat.admin_commands import PlayerEntry
 from wolfrat.web_server import WolfWebServer
+from tests.web_ws import ws_open  # noqa: E402
 
 GROUPS = ["join", "leave", "map", "vote", "admin", "server", "objective", "busy"]
 # CONTRACT section 2, to the letter.
@@ -273,7 +274,7 @@ async def test_the_server_still_sends_every_event_whatever_the_bell_choices(rig)
     off = {group: False for group in GROUPS}
     await client.post("/api/alerts/prefs", headers=auth, json={"bell": off, "phone": off})
     key = auth["Authorization"].split()[1]
-    ws = await client.ws_connect(f"/ws?key={key}")
+    ws = await ws_open(client, "/ws", key)
     assert (await ws.receive_json())["type"] == "state"
     texts = {"join": "Kestrel joined", "leave": "Kestrel left", "map": "New map: Snakebite",
              "vote": "Map vote started", "kick": "Ali was kicked", "ban": "Ali was banned",

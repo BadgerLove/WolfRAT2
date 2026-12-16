@@ -458,7 +458,60 @@ test('a pairing link signs in by itself and leaves the address at once', async (
     assert.deepStrictEqual(page.local.keys(), ['wolfkey']);
     assert.strictEqual(page.local.getItem('wolfkey'), 'dev-key-1');
     assert.strictEqual(page.sockets.length, 1);
-    assert.match(page.sockets[0].url, /^ws:\/\/192\.168\.1\.20:8070\/ws\?key=dev-key-1$/);
+    // review 2026-12-15, 15-web-admin 1: no key in the address (a proxy logs it)
+    assert.match(page.sockets[0].url, /^ws:\/\/192\.168\.1\.20:8070\/ws$/);
+    page.sockets[0].readyState = 1;
+    page.sockets[0].onopen();
+    assert.deepStrictEqual(page.sockets[0].sent[0], {type: 'auth', key: 'dev-key-1'});
+});
+
+test('an old pairing link on a phone that is already paired keeps it paired (15-web-admin 15)', async () => {
+    const page = makePage({
+        local: {wolfkey: 'k1'},
+        hash: '#pair=K7QX4M',
+        serve: request => (request.path === '/api/pair'
+            ? respond(401, {error: 'Wrong or expired code'})
+            : respond(200, stateWith())),
+    });
+    assert.strictEqual(await page.run('booting'), true);
+    assert.strictEqual(page.local.getItem('wolfkey'), 'k1', 'the key is kept');
+    assert.strictEqual(page.sockets.length, 1, 'it carries on with its key');
+    assert(!page.shown('signin'));
+    assert.match(page.el('operation-result').textContent, /still paired/);
+});
+
+test('the counter counts words; a typed !command has no chat limit (15-web-admin 12, 13)', async () => {
+    const page = await signedInPage(stateWith({chat_max: 51, chat_words_max: 22, features: ALL_FEATURES}));
+    const input = page.el('chat-input');
+    input.value = Array(23).fill('a').join(' ');
+    page.run('updateCounter()');
+    assert.match(page.el('chat-count').textContent, /23\/22 words/);
+    assert.match(page.el('chat-count').className, /bad/);
+    input.value = '!warn [FMJ]SomePlayerName stop shooting your own team mates please';
+    page.run('updateCounter()');
+    assert.strictEqual(input.maxLength, 400, 'a !command is not cut to the chat line');
+    input.value = 'hello';
+    page.run('updateCounter()');
+    assert.strictEqual(input.maxLength, 51);
+});
+
+test('a socket silent for longer than the heartbeat is dropped on wake (15-web-admin 17)', async () => {
+    const page = await signedInPage();
+    page.run('lastHeard = Date.now() - 60000');
+    page.run('onWake()');
+    assert.strictEqual(page.sockets.length, 2, 'a new socket at once');
+    assert.match(page.sockets[1].url, /\/ws$/);
+});
+
+test('WolfRAT answers but live updates are blocked: the app shows anyway (15-web-admin 9)', async () => {
+    const page = makePage({local: {wolfkey: 'k1'}, serve: () => respond(200, stateWith())});
+    await page.run('booting');
+    page.run('socketFails = 2');
+    if (page.sockets[0].onclose) page.run('ws = null');
+    await page.run('reconnectNow()');
+    await settle();
+    assert(page.shown('shell'), 'the app is shown');
+    assert.match(page.el('linkbar').textContent, /Live updates are blocked/);
 });
 
 test('a wrong pairing code says so; a locked address says when to try again', async () => {
@@ -507,7 +560,10 @@ test('the access token gets a device key and only the key is stored', async () =
     assert.strictEqual(page.el('login-pass').value, '', 'the token leaves the field once used');
     assert.deepStrictEqual(page.local.keys(), ['wolfkey']);
     assert.strictEqual(page.local.getItem('wolfkey'), 'dev-key-3');
-    assert.match(page.sockets[0].url, /key=dev-key-3$/);
+    assert.match(page.sockets[0].url, /\/ws$/);
+    page.sockets[0].readyState = 1;
+    page.sockets[0].onopen();
+    assert.deepStrictEqual(page.sockets[0].sent[0], {type: 'auth', key: 'dev-key-3'});
 });
 
 test('an old saved token is swapped once for a device key', async () => {
@@ -524,7 +580,7 @@ test('an old saved token is swapped once for a device key', async () => {
     await page.run('booting');
     assert.deepStrictEqual(page.local.keys(), ['wolfkey']);
     assert.strictEqual(page.local.getItem('wolfkey'), 'dev-key-2');
-    assert.match(page.sockets[0].url, /key=dev-key-2$/);
+    assert.match(page.sockets[0].url, /\/ws$/);
     assert.strictEqual(page.requests.filter(r => r.path === '/api/auth').length, 1);
 });
 
@@ -556,7 +612,8 @@ test('an old token that no longer works is deleted; a locked one is kept', async
 
 test('a saved device key opens the socket and the app', async () => {
     const page = await signedInPage();
-    assert.match(page.sockets[0].url, /\/ws\?key=k1$/);
+    assert.match(page.sockets[0].url, /\/ws$/);
+    assert.deepStrictEqual(page.sockets[0].sent[0], {type: 'auth', key: 'k1'}, 'the key is the first message');
     assert(page.shown('shell'));
     assert(!page.shown('signin'));
     assert(!page.shown('connecting'));
@@ -617,7 +674,7 @@ test('chat over the socket: the box clears only when its own line was taken', as
 
     input.value = 'keep this message';
     page.run('sendChat()');
-    assert.deepStrictEqual(socket.sent[0], {type: 'chat', message: 'keep this message'});
+    assert.deepStrictEqual(socket.sent[1], {type: 'chat', message: 'keep this message'});   // [0] = the key
     page.run(`handleWebSocketMessage({type: 'chat_result', accepted: false, replies: ['ERROR chat disabled'], error: 'ERROR chat disabled'})`);
     assert.strictEqual(input.value, 'keep this message');
 
@@ -628,9 +685,15 @@ test('chat over the socket: the box clears only when its own line was taken', as
     input.value = 'first message';
     page.run('sendChat()');
     input.value = 'second message';
+    const sentBefore = socket.sent.length;
     page.run('sendChat()');
+    // 15-web-admin 10: Send waits for the answer (a double tap sent twice / ran !next twice)
+    assert.strictEqual(socket.sent.length, sentBefore, 'a second Send before the answer sends nothing');
+    assert(page.el('chat-send').disabled, 'Send is greyed while it waits');
     page.run(`handleWebSocketMessage({type: 'chat_result', accepted: true, replies: ['OK - Chat sent.']})`);
     assert.strictEqual(input.value, 'second message', 'the first result belongs to the first line');
+    assert(!page.el('chat-send').disabled);
+    page.run('sendChat()');
     page.run(`handleWebSocketMessage({type: 'chat_result', accepted: true, replies: ['OK - Chat sent.']})`);
     assert.strictEqual(input.value, '');
 
@@ -679,7 +742,8 @@ test('the counter and the box follow chat_max; a private line allows more', asyn
     page.run('updateCounter()');
     assert.strictEqual(page.el('chat-count').textContent, '3/110');
     page.run(`setChatTarget({pid: 7, name: 'Alice'})`);
-    assert.strictEqual(input.maxLength, 118);
+    // 15-web-admin 11: what the server takes (118 less "[ADMIN] "), not 118
+    assert.strictEqual(input.maxLength, 110);
     assert.match(input.placeholder, /Private to Alice/);
 
     page.serve = () => ok({action: 'message'});
@@ -1210,6 +1274,7 @@ test('after a reconnect the missed alerts are fetched, each kept once', async ()
     const socket = page.sockets[1];
     socket.readyState = 1;
     socket.onopen();
+    socket.onmessage({data: JSON.stringify({type: 'auth_ok'})});   // in once the key is taken
     await settle();
     const fetched = page.requests.filter(r => r.path.startsWith('/api/events'));
     assert.strictEqual(fetched.length, 1);
@@ -1440,12 +1505,13 @@ test('getting busier: its own row, and a stepper for every how many players (2-5
     assert(!old.requests.some(r => r.path === '/api/push/settings'), 'nothing to set there');
 });
 
-test('the first-joins stepper posts /api/push/settings and stays within 0-5', async () => {
+test('the first-joins stepper posts /api/push/settings and stays within the server\'s limit', async () => {
+    // 15-web-admin 24: one number, from the server (the page had 5, the server 10)
     const page = await signedInPage(stateWith({features: PUSH_FEATURES}));
     const posted = [];
     let refuse = false;
     page.serve = withPrefs(DEFAULT_PREFS, request => {
-        if (request.path === '/api/push') return respond(200, {public_key: PUBLIC_KEY, subscribed: false, first_joins: 2});
+        if (request.path === '/api/push') return respond(200, {public_key: PUBLIC_KEY, subscribed: false, first_joins: 2, first_joins_max: 5});
         posted.push([request.path, request.body]);
         if (refuse) return respond(200, {ok: false, error: 'Not saved'});
         return respond(200, {ok: true, first_joins: request.body.first_joins});

@@ -20,6 +20,7 @@ from aiohttp.test_utils import TestClient, TestServer
 import wolfrat.web_server as web_server_module
 from wolfrat.admin_commands import MissionEntry, PlayerEntry
 from wolfrat.web_server import WolfWebServer
+from tests.web_ws import ws_open  # noqa: E402
 
 HOST = PlayerEntry(server_id=0, name="Host", team=0)
 
@@ -184,7 +185,7 @@ async def test_new_events_are_pushed_to_open_pages_from_any_thread(rig):
     service, _manager, client, _saves = rig
     auth, _device = await sign_in(client)
     key = auth["Authorization"].split()[1]
-    ws = await client.ws_connect(f"/ws?key={key}")
+    ws = await ws_open(client, "/ws", key)
     assert (await ws.receive_json())["type"] == "state"
 
     service.add_event("map", "New map: Snakebite")
@@ -357,7 +358,7 @@ async def test_the_key_is_made_once_and_saved(rig, push):
     saves.clear()
     first = await (await client.get("/api/push", headers=auth)).json()
     assert first == {"public_key": "B" + "1".zfill(43), "subscribed": False, "first_joins": 2,
-                     "busy_step": 4}
+                     "first_joins_max": 10, "busy_step": 4}
     assert saves                                      # the new key goes to wolfrat_web.json
     assert service.push_config() == {"notify_first_joins": 2, "notify_busy_step": 4,
                                      "web_push_vapid": "1".zfill(43)}

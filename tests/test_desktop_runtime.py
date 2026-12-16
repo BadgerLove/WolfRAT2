@@ -130,11 +130,17 @@ def test_web_admin_reports_bind_failure_instead_of_running(
         )
 
     assert window.web_server.is_running is False
-    assert window.web_admin_tab.enable_cb.isChecked() is False
-    assert window.web_admin_tab._config["web_enabled"] is False
+    # The tick and the saved choice stay (WebAdminTab._handle_web_start_failure,
+    # 2026-10-25: a failed start used to untick and save off, and Dale kept finding
+    # Web Admin off); the next start tries again. Review 2026-12-15 (15-web-admin 18):
+    # the reason stays on the tab in plain words, not 3 s in the status bar.
+    assert window.web_admin_tab.enable_cb.isChecked() is True
+    assert window.web_admin_tab._config["web_enabled"] is True
     assert window.web_admin_tab.url_label.text() == "-"
     assert "Web: Off" in window.web_led_label.text()
     assert str(port) in window.feedback_label.text()
+    reason = window.web_admin_tab.status_reason.text()
+    assert f"Port {port} is already used by another program" in reason
     window.shutdown()
 
 

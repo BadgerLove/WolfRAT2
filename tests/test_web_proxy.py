@@ -19,6 +19,7 @@ from wolfrat.web_server import (
 )
 
 from tests.test_web_http_integration import FakeServerManager
+from tests.web_ws import ws_open  # noqa: E402
 
 GOOD = {"username": "operator", "token": "web-access-token"}
 
@@ -141,9 +142,9 @@ async def test_an_outside_phones_socket_closes_when_internet_is_turned_off(rig):
     service.allow_internet = True
     auth, _device = await sign_in(client, "203.0.113.9")
     key = auth["Authorization"].split()[1]
-    outside = await client.ws_connect(f"/ws?key={key}", headers=via_proxy("203.0.113.9"))
+    outside = await ws_open(client, "/ws", key, headers=via_proxy("203.0.113.9"))
     await outside.receive_json()
-    home = await client.ws_connect(f"/ws?key={key}", headers=via_proxy("192.168.1.30"))
+    home = await ws_open(client, "/ws", key, headers=via_proxy("192.168.1.30"))
     await home.receive_json()
     service.allow_internet = False
     await outside.receive()
@@ -173,7 +174,9 @@ async def test_an_https_name_is_remembered_with_its_scheme(rig):
     assert service.internet_address == "https://wolfrat.example.com"
 
 
-async def test_a_plain_address_is_still_learned_and_the_proxys_own_is_not(rig):
+async def test_a_plain_address_is_not_learned_nor_the_proxys_own(rig):
+    """Review 2026-12-15, 15-web-admin 6 (was 'a plain address is still learned'): a
+    plain request's Host is the visitor's own text, so it never becomes the away QR."""
     service, client = rig
     service.allow_internet = True
     auth, _device = await sign_in(client, "203.0.113.9")
@@ -186,7 +189,7 @@ async def test_a_plain_address_is_still_learned_and_the_proxys_own_is_not(rig):
     assert service.internet_address is None
     await client.get("/api/status", headers={**auth, **via_proxy("203.0.113.9",
                                                                   host="203.0.113.1:8070")})
-    assert service.internet_address == "203.0.113.1:8070"
+    assert service.internet_address is None
     # From home: nothing learned (that is the LAN address).
     service.load_internet_address(None)
     await client.get("/api/status", headers={**auth, **via_proxy("192.168.1.30", https=True,
@@ -248,6 +251,7 @@ def test_is_local_address_is_left_for_the_older_tests_to_patch(monkeypatch):
     service = WolfWebServer(FakeServerManager(), host="127.0.0.1", port=0)
     service.allow_internet = True
     probe = types.SimpleNamespace(remote="127.0.0.1",
-                                  headers=CIMultiDict({"Host": "203.0.113.7:8070"}))
+                                  headers=CIMultiDict({"Host": "wolfrat.example.com",
+                                                       "X-Forwarded-Proto": "https"}))
     service._note_internet_address(probe)
-    assert service.internet_address == "203.0.113.7:8070"
+    assert service.internet_address == "https://wolfrat.example.com"

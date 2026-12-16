@@ -13665,6 +13665,7 @@ class WebAdminTab(QWidget):
                                            ('web_username', 'admin', str, None, None),
                                            ('web_token', '', str, None, None),
                                            ('web_allow_internet', False, bool, None, None),
+                                           ('web_behind_proxy', False, bool, None, None),
                                            ('web_phone_address', '', str, None, None),
                                            ('devices', [], list, None, None)):
             if key in cfg:
@@ -13686,6 +13687,7 @@ class WebAdminTab(QWidget):
                 'web_username': self.user_input.text().strip() or 'admin',
                 'web_token': self._config.get('web_token', ''),
                 'web_allow_internet': self.internet_cb.isChecked(),
+                'web_behind_proxy': self.proxy_cb.isChecked(),
                 # One record per phone: its name, last use, the SHA-256 of its
                 # key (never the key) and its notification subscription.
                 'devices': self.ws.devices_for_config(),
@@ -13712,6 +13714,8 @@ class WebAdminTab(QWidget):
         self.user_input.setText(self._config.get('web_username', 'admin'))
         allow_internet = bool(self._config.get('web_allow_internet', False))
         self.internet_cb.setChecked(allow_internet)
+        behind_proxy = bool(self._config.get('web_behind_proxy', False))
+        self.proxy_cb.setChecked(behind_proxy)
         phone_address = self._config.get('web_phone_address', '')
         phone_address = phone_address.strip() if isinstance(phone_address, str) else ''
         self.phone_address_input.setText(phone_address)
@@ -13725,6 +13729,7 @@ class WebAdminTab(QWidget):
         self.ws.load_push_config(self._config)
         self.ws.phone_address = phone_address
         self.ws.allow_internet = allow_internet
+        self.ws.behind_proxy = behind_proxy
         # The web server calls these on its own thread; the signals bring
         # them here (saving and the device list are Qt-thread work).
         self.ws.on_devices_changed = self._devices_changed_signal.emit
@@ -13776,11 +13781,11 @@ class WebAdminTab(QWidget):
         desc.setWordWrap(True)
         layout.addWidget(desc)
 
-        # Warning
-        warning = QLabel("⚠️ OFF by default. When on, phones on this PC's own network can open the page.")
-        warning.setStyleSheet("color: #ff8040; font-size: 10pt; padding: 8px; background: #1a1000; border-radius: 6px;")
-        warning.setWordWrap(True)
-        layout.addWidget(warning)
+        # Warning (15-web-admin 21: says what the internet tick changes)
+        self.warning_label = QLabel("")
+        self.warning_label.setStyleSheet("color: #ff8040; font-size: 10pt; padding: 8px; background: #1a1000; border-radius: 6px;")
+        self.warning_label.setWordWrap(True)
+        layout.addWidget(self.warning_label)
 
         # Enable toggle
         self.enable_cb = QCheckBox("Enable Web Admin")
@@ -13802,6 +13807,13 @@ class WebAdminTab(QWidget):
             Qt.TextInteractionFlag.TextSelectableByMouse)
         status_layout.addWidget(QLabel("URL:"), 1, 0)
         status_layout.addWidget(self.url_label, 1, 1)
+        # Why it is not running, kept on screen (15-web-admin 18: the status bar
+        # showed it for 3 seconds, as a raw system sentence).
+        self.status_reason = QLabel("")
+        self.status_reason.setStyleSheet("color: #ff8040; font-size: 10pt;")
+        self.status_reason.setWordWrap(True)
+        self.status_reason.setVisible(False)
+        status_layout.addWidget(self.status_reason, 2, 0, 1, 2)
         status_group.setLayout(status_layout)
         layout.addWidget(status_group)
 
@@ -13814,7 +13826,12 @@ class WebAdminTab(QWidget):
         self.port_spin.setRange(1024, 65535)
         self.port_spin.setValue(8070)
         self.port_spin.wheelEvent = lambda event: None  # Disable mouse wheel
-        self.port_spin.valueChanged.connect(self._on_port_change)
+        # On Enter / leaving the box, not at every digit (15-web-admin 19: typing
+        # 18099 restarted on 1809, then 18099, dropping every phone each time).
+        self.port_spin.setKeyboardTracking(False)
+        self.port_spin.valueChanged.connect(self._update_internet_hint)
+        self.port_spin.editingFinished.connect(
+            lambda: self._on_port_change(self.port_spin.value()))
         settings_layout.addWidget(self.port_spin, 0, 1)
 
         settings_layout.addWidget(QLabel("Username:"), 1, 0)
@@ -13831,6 +13848,15 @@ class WebAdminTab(QWidget):
         self.internet_hint.setStyleSheet("color: #888; font-size: 9pt;")
         self.internet_hint.setWordWrap(True)
         settings_layout.addWidget(self.internet_hint, 3, 0, 1, 2)
+        # 15-web-admin 7: a tunnel / forwarder on this PC that does not say who the
+        # visitor is would make everyone on the internet look like this network.
+        self.proxy_cb = QCheckBox("WolfRAT is behind a proxy or tunnel on this PC")
+        self.proxy_cb.setToolTip(
+            "Tick this if an https proxy or a tunnel program on this PC passes phones to "
+            "WolfRAT. Then a connection from this PC that does not say which phone it is "
+            "for is treated as coming from the internet.")
+        self.proxy_cb.toggled.connect(self._on_proxy_toggle)
+        settings_layout.addWidget(self.proxy_cb, 6, 0, 1, 2)
 
         # The address phones should use, when it is not this PC's own (an
         # https:// name in front of WolfRAT): Pair a phone's QR code uses it.
@@ -13839,6 +13865,17 @@ class WebAdminTab(QWidget):
         self.phone_address_input.setPlaceholderText("e.g. https://wolfrat.example.com")
         self.phone_address_input.editingFinished.connect(self._on_phone_address_change)
         settings_layout.addWidget(self.phone_address_input, 4, 1)
+        # 15-web-admin 6: the address a phone used from outside (https only) is
+        # shown, and can be cleared; the pairing QR code never changes unseen.
+        learned_row = QHBoxLayout()
+        self.learned_label = QLabel("")
+        self.learned_label.setStyleSheet("color: #888; font-size: 9pt;")
+        self.learned_label.setWordWrap(True)
+        learned_row.addWidget(self.learned_label, 1)
+        self.learned_clear_btn = QPushButton("Clear")
+        self.learned_clear_btn.clicked.connect(self._clear_learned_address)
+        learned_row.addWidget(self.learned_clear_btn)
+        settings_layout.addLayout(learned_row, 5, 0, 1, 2)
 
         settings_group.setLayout(settings_layout)
         layout.addWidget(settings_group)
@@ -13853,6 +13890,13 @@ class WebAdminTab(QWidget):
         pair_row.addWidget(self.pair_btn)
         pair_row.addStretch()
         devices_layout.addLayout(pair_row)
+        # 15-web-admin 5: every paired phone is the owner (the design): say so
+        owner_note = QLabel("A paired phone can do everything you can in WolfRAT: kick, ban, "
+                            "change maps and settings, and sign other phones out. Pair only "
+                            "phones you trust.")
+        owner_note.setStyleSheet("color: #e8c840; font-size: 9pt;")
+        owner_note.setWordWrap(True)
+        devices_layout.addWidget(owner_note)
         self.devices_empty = QLabel("No phones signed in yet")
         self.devices_empty.setStyleSheet("color: #888; font-size: 10pt; padding: 4px;")
         devices_layout.addWidget(self.devices_empty)
@@ -13877,7 +13921,7 @@ class WebAdminTab(QWidget):
         self.token_display.setReadOnly(True)
         self.token_display.setEchoMode(QLineEdit.EchoMode.Password)
         self.token_display.setStyleSheet("font-family: monospace; font-size: 11pt; color: #e8c840; background: #0a0a00; padding: 8px;")
-        self.token_display.setPlaceholderText("Click Generate to create a token")
+        self.token_display.setPlaceholderText("Made by WolfRAT the first time Web Admin starts")
         token_layout.addWidget(self.token_display)
 
         btn_row = QHBoxLayout()
@@ -13906,19 +13950,53 @@ class WebAdminTab(QWidget):
         if self._loading:
             return
         enabled = state == 2  # Qt.CheckState.Checked
+        # The choice is saved first (15-web-admin 2: a stop that failed used to
+        # leave web_enabled true on disk and a crash box on screen).
+        self._save_config()
         if enabled:
             self.ws.port = self.port_spin.value()
             self._observe_web_start(self.ws.start())
         else:
             self._pending_web_start = None
-            self.ws.stop()
-            self._update_status()
-        self._save_config()
+            self._stop_server()
+
+    def _stop_server(self):
+        """Stop it; while the old worker finishes a request it says 'Stopping...'
+        and looks again, never a crash box."""
+        try:
+            stopped = self.ws.stop()
+        except Exception as error:      # never a crash box from unticking
+            wire_log(f"WEB: stop failed: {error}")
+            stopped = False
+        if stopped is False:
+            self._show_stopping()
+            return
+        self._update_status()
+
+    def _show_stopping(self):
+        self.status_label.setText("Stopping…")
+        self.status_label.setStyleSheet("font-size: 12pt; font-weight: bold; color: #e8c840;")
+        self.url_label.setText("-")
+        QTimer.singleShot(500, self._check_stopped)
+
+    def _check_stopped(self):
+        if getattr(self.ws, "stopping", False):
+            QTimer.singleShot(500, self._check_stopped)
+            return
+        if self.enable_cb.isChecked() and not self.ws.is_running:
+            # ticked again (or a port change) while it was stopping: start now
+            self.ws.port = self.port_spin.value()
+            self._observe_web_start(self.ws.start())
+            return
+        self._update_status()
 
     def _on_port_change(self, port):
         self._update_internet_hint()
         if self._loading:
             return
+        if self.ws.port == port and (self.ws.is_running or not self.enable_cb.isChecked()):
+            self._save_config()
+            return                      # Enter on the same number: nothing to restart
         self._save_config()
         if self.enable_cb.isChecked():
             self.ws.port = port
@@ -14007,7 +14085,22 @@ class WebAdminTab(QWidget):
         # and web_enabled=true saved so the next launch tries again.
         self._update_status(error=error)
 
+    def _web_error_words(self, error):
+        """A start failure in plain words (15-web-admin 18)."""
+        text = str(error or "")
+        low = text.lower()
+        port = self.port_spin.value()
+        if "10048" in low or "only one usage" in low or "address already in use" in low:
+            return (f"Port {port} is already used by another program (or another WolfRAT). "
+                    f"Pick another port, or close that program.")
+        if "10013" in low or "permission" in low or "access" in low:
+            return (f"Windows did not let WolfRAT use port {port}. Pick another port.")
+        if "still stopping" in low:
+            return "The web server is still stopping. Tick Enable Web Admin again in a moment."
+        return f"Web Admin could not start: {text}"
+
     def _update_status(self, error=None):
+        self.status_reason.setVisible(False)
         if self.ws.is_running:
             self.status_label.setText("Running")
             self.status_label.setStyleSheet("font-size: 12pt; font-weight: bold; color: #50ff50;")
@@ -14019,6 +14112,8 @@ class WebAdminTab(QWidget):
                 "font-size: 12pt; font-weight: bold; color: #ff8040;"
             )
             self.url_label.setText("-")
+            self.status_reason.setText(self._web_error_words(error))
+            self.status_reason.setVisible(True)
             self._show_msg(error)
         else:
             self.status_label.setText("Stopped")
@@ -14039,10 +14134,22 @@ class WebAdminTab(QWidget):
     # --- Internet access ---
 
     def _on_internet_toggle(self, checked):
+        self._update_internet_hint()
         if self._loading:
             return
         self.ws.allow_internet = checked
         self._save_config()
+
+    def _on_proxy_toggle(self, checked):
+        if self._loading:
+            return
+        self.ws.behind_proxy = bool(checked)
+        self._save_config()
+
+    def _clear_learned_address(self):
+        self.ws.forget_internet_address()
+        self._save_config()
+        self._update_internet_hint()
 
     def _on_phone_address_change(self):
         from wolfrat.web_server import phone_address_url
@@ -14061,10 +14168,24 @@ class WebAdminTab(QWidget):
         if (address or '') != (self._config.get('web_phone_address') or ''):
             self._save_config()
 
-    def _update_internet_hint(self):
+    def _update_internet_hint(self, *_):
+        # Plain HTTP is Dale's settled choice (2026-11-23); this only says what it means.
         self.internet_hint.setText(
-            f"Open port {self.port_spin.value()} on your router to use it away from home."
+            f"Open port {self.port_spin.value()} on your router to use it away from home. "
+            f"Without an https address in front of WolfRAT, anyone on the same Wi-Fi or on "
+            f"the way can read what the phone sends."
         )
+        internet = self.internet_cb.isChecked()
+        self.warning_label.setText(
+            "⚠️ OFF by default. When on, phones on this PC's own network"
+            + (" and phones on the internet" if internet else "")
+            + " can open the page; they still need a key to do anything.")
+        learned = self.ws.internet_address
+        self.learned_label.setText(
+            f"Phones reached WolfRAT from outside at: {learned} (the pairing window offers it)"
+            if learned else "")
+        self.learned_label.setVisible(bool(learned))
+        self.learned_clear_btn.setVisible(bool(learned))
 
     def _toggle_token_visible(self, shown):
         self.token_display.setEchoMode(
@@ -14085,6 +14206,7 @@ class WebAdminTab(QWidget):
         dialog = PairPhoneDialog(
             self.ws,
             lan_address=lan[0] if lan else None,
+            lan_addresses=lan,
             port=self.port_spin.value(),
             internet_address=internet,
             phone_address=self.ws.phone_address,
