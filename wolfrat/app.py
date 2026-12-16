@@ -9766,7 +9766,8 @@ class ModsTab(QWidget):
         # plain English: this WolfRAT reads the letter itself, so the name no
         # longer matches.  Not matched loosely (a look-alike would become a
         # moderator, review-1215 verify N-B3): the owner is told (N-S3).
-        saved = list(cfg.get('mods') or []) + list(cfg.get('mod_ranks') or {})
+        saved = [*(n for key in ('mods', 'mod_ranks')
+                   for n in (cfg.get(key) if isinstance(cfg.get(key), (list, dict)) else ()))]
         marked = sorted({n for n in saved if isinstance(n, str) and '�' in n})
         if marked:
             safe_store.report_value(
