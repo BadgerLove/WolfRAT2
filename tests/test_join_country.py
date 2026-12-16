@@ -232,7 +232,10 @@ def test_messages_tab_queues_first_timers_after_the_welcome(qtbot, tmp_path):
     tab.country_cb.setChecked(True)
     tab.check_new_players([{"name": "Dale"}])        # already seen by the welcome list
     assert tab.country.pending() == 0
+    # His welcome is still on its way (seen only once it is sent, review
+    # 2026-12-15); forget both to make him a first-timer again.
     tab._seen_players.clear()
+    tab._welcome_pending.clear()
     tab.check_new_players([{"name": "Dale"}])
     assert tab.country.pending() == 1
     now[0] += 42

@@ -33,7 +33,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Iterable, Optional, Sequence
 
-from wolfrat import chat_markup
+from wolfrat import chat_markup, wire_text
 from wolfrat.admin_commands import MAX_CHAT_TOKENS, chat_limit, extended_chat
 from wolfrat.mod_ranks import MODERATOR, ModRoster
 
@@ -318,7 +318,8 @@ def line_problem(template: str, longest_name: int = 16, longest_rank: int = 9,
                  limit: Optional[int] = None, colour: Optional[bool] = None) -> Optional[str]:
     """Plain-words warning for the settings box, or None when the line is fine."""
     limit = chat_limit() if limit is None else limit
-    template = (template or "").strip()
+    # Measured as sent: typed curly quotes / long dashes made plain (wire_text).
+    template = wire_text.fold((template or "").strip())
     if not template:
         return "Empty: the standard line will be used."
     if "{player}" not in template:
@@ -338,7 +339,7 @@ def line_problem(template: str, longest_name: int = 16, longest_rank: int = 9,
 def saying_problem(text: str, limit: Optional[int] = None,
                    colour: Optional[bool] = None) -> Optional[str]:
     limit = chat_limit() if limit is None else limit
-    text = (text or "").strip()
+    text = wire_text.fold((text or "").strip())
     if not text:
         return None
     bad_tag = chat_markup.tag_problem(text)

@@ -37,7 +37,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-from wolfrat import jo_players, weather
+from wolfrat import jo_players, weather, wire_text
 from wolfrat.admin_commands import parse_chat
 
 # ---- the chat block CHAT GET walks -----------------------------------------
@@ -84,8 +84,9 @@ def build_chat_payload(block: bytes) -> bytes:
 
 def chat_lines(block: bytes) -> tuple:
     """The tuple ``parse_chat`` gives for the CHAT GET reply of this block
-    (the admin session decodes the reply as ASCII with replacement)."""
-    return parse_chat(build_chat_payload(block).decode("ascii", errors="replace"), 0)
+    (the admin session decodes the reply one byte a character, Latin-1:
+    wire_text.from_wire; both must stay the same for the own-line check)."""
+    return parse_chat(wire_text.from_wire(build_chat_payload(block)), 0)
 
 
 def read_chat_snapshot(mem, sleep: Callable[[float], None] = time.sleep,

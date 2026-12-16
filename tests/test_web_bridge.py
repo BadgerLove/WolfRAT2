@@ -196,8 +196,11 @@ def test_warn_is_the_public_warning_line(qtbot):
     assert result["ok"] is True
     assert window.server.calls == [("warn", ALICE, "language")]
     assert mods.said == []                 # the warning is the announcement
-    refused = run(bridge, "warn", {"entry": ALICE, "reason": "café"})
-    assert refused["status"] == 400 and len(window.server.calls) == 1
+    # Accents the game has a byte for go as typed; a long dash becomes '-'
+    # (review 2026-12-15 pattern 10: made plain, never refused).
+    folded = run(bridge, "warn", {"entry": ALICE, "reason": "caf\xe9 — ok"})
+    assert folded["ok"] is True
+    assert window.server.calls[-1] == ("warn", ALICE, "caf\xe9 - ok")
 
 
 def test_the_phones_kick_ban_and_warn_carry_the_alert(qtbot, tmp_path):
@@ -227,7 +230,9 @@ def test_private_message_through_the_helper(qtbot):
 
     assert run(bridge, "message", {"entry": ALICE, "message": "x" * 111})["status"] == 400
     assert run(bridge, "message", {"entry": ALICE, "message": "x" * 110})["ok"] is True
-    assert run(bridge, "message", {"entry": ALICE, "message": "☃"})["status"] == 400
+    # A character the game has no byte for is made plain ("?" at worst), not refused.
+    assert run(bridge, "message", {"entry": ALICE, "message": "Paweł ☃"})["ok"] is True
+    assert window.server.private[-1] == ("Alice", "[ADMIN] Pawel ?")
     assert run(bridge, "message", {"entry": ALICE, "message": ""})["status"] == 400
     gone = PlayerEntry(server_id=8, name="Ghost", team=1)
     assert run(bridge, "message", {"entry": gone, "message": "hi"})["status"] == 409

@@ -204,7 +204,12 @@ def test_empty_block_and_full_block():
 def test_non_ascii_bytes_decode_like_the_admin_session():
     mem = FakeServerMemory()
     mem.add_chat("Jos\xe9: ol\xe1")
-    assert mf.chat_lines(bytes(mem.chat)) == ("Jos�: ol�",)
+    # One character a byte, as the admin session reads a CHAT GET reply
+    # (wire_text.from_wire, review 2026-12-15 pattern 10): the two must agree
+    # for the own-line check.
+    from wolfrat.admin_session import RetailAdminSession
+    assert mf.chat_lines(bytes(mem.chat)) == ("Jos\xe9: ol\xe1",)
+    assert RetailAdminSession._decode_text(b"Jos\xe9: ol\xe1\x00") == "Jos\xe9: ol\xe1"
 
 
 def test_payload_is_the_handler_s_reply_bytes():

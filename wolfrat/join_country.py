@@ -144,8 +144,12 @@ class CountryAnnouncer:
             if decision.state == SKIP:
                 self._finish(key, item.name, f"skipped - {decision.reason}")
                 continue
-            self._say(decision.text)
-            self._finish(key, item.name, f'said "{decision.text}"')
+            # say() returns False when the line was held or refused at once
+            # (review 2026-12-15 pattern 10): never written down as said.
+            sent = self._say(decision.text)
+            self._finish(key, item.name,
+                         f'not sent "{decision.text}"' if sent is False
+                         else f'said "{decision.text}"')
 
     def _finish(self, key: str, name: str, what: str) -> None:
         self._pending.pop(key, None)
