@@ -84,3 +84,33 @@ def test_a_near_miss_size_is_said_in_bytes():
     with pytest.raises(update_swap.BadDownload) as caught:
         update_swap.check_download(head=b"MZ", got=5_000_000, expected_size=6_000_000)
     assert "(5.0 MB, the update is 6.0 MB)" in str(caught.value)
+
+
+# ---- C2 / C3: colour on every piece, and a code that colours nothing --------------------
+
+@pytest.fixture
+def long_chat():
+    from wolfrat import admin_commands
+    admin_commands.set_extended_chat(True)
+    yield
+    admin_commands.set_extended_chat(False)
+
+
+def test_every_piece_of_a_split_coloured_line_is_coloured(long_chat):
+    from wolfrat import protocol
+    message = "<c40c0ff>Look at this " + "x" * 115 + " and more words after it"
+    pieces = protocol.split_chat(message)
+    assert len(pieces) >= 2
+    assert all(protocol._CHAT_TAG_RE.search(piece) for piece in pieces), pieces
+    assert all(len(piece) <= protocol.chat_limit() for piece in pieces)
+    joined = "".join(protocol._CHAT_TAG_RE.sub("", p).replace(" ", "") for p in pieces)
+    assert joined == "Lookatthis" + "x" * 115 + "andmorewordsafterit"
+
+
+def test_a_line_whose_only_code_colours_nothing_is_not_coloured():
+    from wolfrat import chat_out
+    assert not chat_out.has_colour("Welcome to the server<c00ff00>")
+    assert not chat_out.has_colour("Welcome<co> to the server")
+    assert chat_out.has_colour("<c00ff00>Welcome")
+    assert chat_out.coloured("Welcome<c00ff00>", chat_out.INFO).startswith("<c")
+    assert chat_out.coloured("Welcome<c00ff00>", chat_out.INFO) != "Welcome<c00ff00>"

@@ -55,7 +55,11 @@ HELPER_LIMIT = announce_lines.HELPER_LIMIT
 
 
 def has_colour(text: str) -> bool:
-    return bool(chat_markup.TAG_RE.search(str(text or "")))
+    """True when some words of the line are in a colour.  A code at the very
+    end, or only <co>, colours nothing (review-1215 verify C3: such a line
+    counted as coloured and went out white)."""
+    return any(colour and part.strip()
+               for colour, part in chat_markup.segments(str(text or "")))
 
 
 def coloured(text: str, tone: Optional[str] = INFO) -> str:

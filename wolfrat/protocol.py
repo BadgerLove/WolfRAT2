@@ -936,10 +936,14 @@ class ServerManager:
 
     def send_chat(self, message, quiet=False) -> Future:
         chunks = _split_chat_message(message)
-        if extended_chat() and not _CHAT_TAG_RE.search(chunks[0]):
+        if extended_chat():
             # Regression guard (review 2026-12-15 pattern 3): WolfRAT's own lines go
             # through app.say_public and carry a colour; a white one shows up here.
-            wire_log(f"[WHITE] a chat line went out with no colour code: {chunks[0][:80]}")
+            # Every piece of a split line, not only the first (verify C2).
+            for chunk in chunks:
+                if not _CHAT_TAG_RE.search(chunk):
+                    wire_log(f"[WHITE] a chat line went out with no colour code: {chunk[:80]}")
+                    break
         self._remember_own_chat(chunks)
         return self._serialize_mutation(
             lambda session: self._send_chat_chunks(
@@ -3059,6 +3063,18 @@ def _split_chat_message(message: str) -> tuple[str, ...]:
     # with the colour in force where the last one ended (pattern 3).  Only on
     # a long-chat server; a stock one drops the codes anyway.
     carry_colour = extended_chat()
+    if carry_colour and _CHAT_TAG_RE.search(message):
+        # A word so long that a carried colour code (9 characters) and the
+        # '-' lead could not go in front of it is cut, so every piece starts
+        # coloured (review-1215 verify C2: the second piece went out white).
+        widest = limit - 9 - len(_CHAT_LEAD) - 1
+        cut: list[str] = []
+        for word in all_words:
+            while len(word) > widest and not _CHAT_TAG_RE.search(word):
+                cut.append(word[:widest])
+                word = word[widest:]
+            cut.append(word)
+        all_words = cut
     colour_now: Optional[str] = None
     chunks: list[str] = []
     words: list[str] = []
