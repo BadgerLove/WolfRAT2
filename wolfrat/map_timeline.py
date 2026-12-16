@@ -106,13 +106,15 @@ def sort_steps(steps) -> list:
     return sorted(steps, key=lambda s: -s.minutes_left)
 
 
-def steps_for(map_name: Optional[str], timelines: dict) -> list:
+def steps_for(map_name: Optional[str], timelines: dict, known_maps=()) -> list:
     """The steps kept for this map, matched the same way as the other map
-    rules (exact name, then one inside the other, then a close spelling)."""
+    rules (``weather_dynamic.rule_key``): the exact map file first; a name
+    typed by hand only when it fits this map and no other known map
+    (review-1215 14-weather 4: MegaCity's steps never run on MegaCity2)."""
     if not map_name or not timelines:
         return []
-    key = dyn.map_rule_for(map_name, {name: name for name in timelines})
-    return list(timelines.get(key) or ())
+    key = dyn.rule_key(map_name, list(timelines), known_maps)
+    return list(timelines.get(key) or ()) if key is not None else []
 
 
 def due(steps, minutes_left: Optional[int]) -> tuple:

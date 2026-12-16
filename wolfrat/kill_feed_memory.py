@@ -30,7 +30,11 @@ CPlayerStats_RecordEvent @0x52C8E0 case 6 ``++this[7]`` (first_blood_memory
 docstring; the PLAYER LIST Deaths column reads the same field).
 
 A round end, or most players' counters going down at once (a map change seen
-without the latch), gives a ``reset`` event: every streak starts again.
+without the latch), gives a ``reset`` event: every streak starts again.  The
+round end's carries ``other="round over"`` (the latch), so a listener can tell a
+new round (the same map again included) from a Zero Score.  A player who leaves
+his slot, or a slot that changes name, gives a ``left`` event (review 2026-12-15,
+10 #7: a streak no longer survives leaving and rejoining).
 """
 
 from __future__ import annotations
@@ -72,8 +76,9 @@ HOLD_SECONDS = 1.0                       # a kill waits this long for its victim
 @dataclass(frozen=True)
 class FeedEvent:
     """``kind``: "kill" (``name`` killed ``other``), "death" (``name`` died,
-    ``other`` = the enemy player who killed them, "" = none), or "reset" (round
-    over / new map: every streak starts again)."""
+    ``other`` = the enemy player who killed them, "" = none), "reset" (round
+    over / new map: every streak starts again; ``other`` "round over" = the
+    round-end latch), or "left" (``name`` is no longer in his slot)."""
     kind: str
     name: str = ""
     other: str = ""
@@ -132,6 +137,9 @@ class KillFeedMemory:
         self._new_map = False
         self._round_over = False
         self._pid = None
+        # {name lower: (kills, deaths)} at the last good read, kept when a read
+        # fails: the player list carries on from these numbers (10 #6).
+        self.last_counts: dict = {}
         self.last_cost = 0.0
         self.status = "Not started."
 
@@ -183,6 +191,11 @@ class KillFeedMemory:
         self.status = f"Reading kills from the server's memory (process {pid})."
         return events
 
+    @property
+    def round_over(self) -> bool:
+        """The round-end latch was up at the last read (between rounds)."""
+        return self._round_over
+
     # ---- one poll --------------------------------------------------------------------
     def _step(self, mem, skip) -> list:
         if _u32(mem, ROUND_OVER_FLAG):
@@ -192,9 +205,11 @@ class KillFeedMemory:
             self._round_over = True
             self._seen, self._deaths, self._killed_by, self._held = {}, {}, {}, []
             self._counting, self._new_map = False, True
-            return [FeedEvent("reset")] if first else []
+            self.last_counts = {}
+            return [FeedEvent("reset", other="round over")] if first else []
         self._round_over = False
         rows = self._read_slots(mem)
+        self.last_counts = {r.name.strip().lower(): (r.kills, r.deaths) for r in rows.values()}
         now = self._clock()
         if not self._counting:
             self._counting = True
@@ -205,6 +220,10 @@ class KillFeedMemory:
             self._new_map = False
         before, self._seen = self._seen, rows
         events = []
+        for slot, last in before.items():
+            row = rows.get(slot)
+            if row is None or row.name != last.name:
+                events.append(FeedEvent("left", last.name.strip(), slot=slot))
         if self._counters_reset(rows, before):
             events.append(FeedEvent("reset"))
             self._deaths, self._killed_by, self._held = {}, {}, []

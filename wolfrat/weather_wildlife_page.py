@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox, QFrame, QGroupBox, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QSlider,
     QVBoxLayout, QWidget,
@@ -40,8 +40,9 @@ _HELP = (
     "remote connection the page stays greyed out."
     "<br><br><b>Good to know</b>"
     "<br>• A map load and every shark respawn put the map's own numbers back. WolfRAT "
-    "re-applies yours within a few seconds for as long as the switch is on; the line at the "
-    "top counts how often it had to."
+    "re-applies yours within a few seconds of a respawn, and about 20 seconds after a map "
+    "has loaded, for as long as the switch is on; the line at the top counts how often it "
+    "had to."
     "<br>• <b>Attack distance 10 m</b> is the tested sweet spot: the bite lands a few metres "
     "into the lunge. At 25 m sharks lunge and miss; at 4-6 m you have to be right on top "
     "of them."
@@ -70,9 +71,17 @@ _HELP = (
 class WildlifePage(QWidget):
     changed = pyqtSignal()
 
+    # Arrow keys / the mouse wheel move the slider in steps with no "release":
+    # one change after they stop (review-1215 14-weather 9).
+    SLIDER_SETTLE_MS = 600
+
     def __init__(self, config: dict | None = None):
         super().__init__()
         config = config or {}
+        self._slider_timer = QTimer(self)
+        self._slider_timer.setSingleShot(True)
+        self._slider_timer.setInterval(self.SLIDER_SETTLE_MS)
+        self._slider_timer.timeout.connect(self._emit)
         self._loading = True
         self._build(bool(config.get("enabled", False)),
                     int(config.get("attack_m", wildlife.DEFAULT_ATTACK_M)),
@@ -151,13 +160,26 @@ class WildlifePage(QWidget):
         self._attack_text(self.attack_slider.value())
         self.attack_slider.valueChanged.connect(self._attack_text)
         self.enabled_cb.toggled.connect(self._emit)
-        self.attack_slider.valueChanged.connect(self._emit)
+        # The attack distance is saved, logged and sent once the owner lets go
+        # of the slider, not at every metre of a drag (14-weather 9: one drag
+        # from 10 to 25 m was 15 saves, 15 full polls and 15 log lines).
+        self.attack_slider.valueChanged.connect(self._slider_moved)
+        self.attack_slider.sliderReleased.connect(self._slider_released)
         self.ai_ignore_cb.toggled.connect(self._emit)
 
     def _attack_text(self, value: int):
         word = "tested" if value == wildlife.DEFAULT_ATTACK_M else (
             "misses" if value >= 20 else ("very close" if value <= 6 else ""))
         self.attack_lbl.setText(f"{value} m" + (f"  ({word})" if word else ""))
+
+    def _slider_moved(self, *_):
+        if self._loading or self.attack_slider.isSliderDown():
+            return                                   # the release sends it
+        self._slider_timer.start()                   # keys / wheel: once they stop
+
+    def _slider_released(self):
+        self._slider_timer.stop()
+        self._emit()
 
     def _emit(self, *_):
         if not self._loading:

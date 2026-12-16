@@ -499,8 +499,12 @@ def _spree_tab(store=None):
         # 2026-11-29: lines go out through SpreeTab._say (helper or CHAT SEND)
         _spree_end_enabled=False, _spree_end_min=3, _teams={}, _players_now=[],
         broadcast_ready=lambda: False, broadcast_line=lambda _n, _t: False,
-        _lead_rng=random.Random(0))
-    for name in ("_note_players", "_team_colour", "_helper_ready", "_say", "_announce_spree"):
+        _lead_rng=random.Random(0),
+        # review 2026-12-15 (10 #3 / #15 / #16): the round check, the one write
+        # per list and the announcement budget (0 = no limit here)
+        _feed_live=False, _kd_written={}, _chat_budget=0, _said_times=[])
+    for name in ("_note_players", "_team_colour", "_helper_ready", "_say", "_announce_spree",
+                 "_within_budget", "_note_said"):
         setattr(tab, name, getattr(app.SpreeTab, name).__get__(tab))
     return tab
 

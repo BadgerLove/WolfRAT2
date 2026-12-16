@@ -6,6 +6,7 @@ Replaces the original WolfRAT v0.95 (2005, MFC70)
 import sys
 import os
 import json
+import re
 import html as _html
 import time
 import random
@@ -33,6 +34,7 @@ from wolfrat import weather
 from wolfrat import start_game
 from wolfrat import coop_guard
 from wolfrat import score_lead
+from wolfrat import private_welcome
 from wolfrat import announce_lines
 from wolfrat import chat_markup
 from wolfrat import chat_out
@@ -6526,7 +6528,19 @@ class StatsStore:
         except Exception as e:
             wire_log(f"[KD] could not open wolfrat_stats.db: {e}")
 
-    def update_player(self, name, kills, deaths, streak=0):
+    def update_players(self, rows):
+        """Several players' (name, kills, deaths, streak) in one write (10-sprees
+        15: one commit per player per list stuttered the window)."""
+        if not self._db:
+            return
+        for name, kills, deaths, streak in rows:
+            self.update_player(name, kills, deaths, streak, commit=False)
+        try:
+            self._db.commit()
+        except Exception as e:
+            wire_log(f"[KD] could not save the kills / deaths: {e}")
+
+    def update_player(self, name, kills, deaths, streak=0, commit=True):
         """Upsert a player's stats. Accumulates across map changes."""
         if not self._db or not name:
             return
@@ -6585,7 +6599,8 @@ class StatsStore:
                     baseline_d = ?
             ''', (name, name_key, total_k, total_d, kd, streak, now, old_bk, old_bd,
                   name, total_k, total_d, kd, streak, now, old_bk, old_bd))
-            self._db.commit()
+            if commit:
+                self._db.commit()
         except Exception as e:
             wire_log(f"[KD] could not save {name}'s kills / deaths: {e}")
 
@@ -6662,6 +6677,26 @@ class StatsStore:
         self._db = None
 
 
+DEFAULT_WELCOME = "Welcome to the server, {player}! Enjoy your stay."
+PREVIEW_NAME = "Badger"             # the fixed name every WolfRAT preview uses (Dale)
+WELCOME_DELAY_MS = 40000            # a welcome 40 s after the player appears
+WELCOME_RETRY_MS = 10000            # one tried again after a lost link
+WELCOME_KEEP_SECONDS = 600          # ... for up to 10 minutes
+MESSAGE_LOG_LINES = 1000            # Message Log / Spree Activity Log caps (09 #18, 10 #17)
+WELCOMED_ROWS = 200                 # 'Recently welcomed' rows kept
+_PLACEHOLDER_RE = re.compile(r"\{[^{}]*\}")
+
+
+def unknown_placeholders(text, known) -> list:
+    """The {...} in ``text`` that are not one of ``known`` (sent as typed)."""
+    return [p for p in _PLACEHOLDER_RE.findall(str(text or "")) if p not in known]
+
+
+def cap_log(widget, lines=MESSAGE_LOG_LINES):
+    """A QTextEdit / QPlainTextEdit keeps its last ``lines`` lines only."""
+    widget.document().setMaximumBlockCount(lines)
+
+
 class MessagesTab(QWidget):
     """Server messaging - direct, recurring, and welcome messages."""
 
@@ -6682,14 +6717,35 @@ class MessagesTab(QWidget):
         self._recurring_index = 0
         self._recurring_timer = QTimer(self)
         self._recurring_timer.timeout.connect(self._send_next_recurring)
-        self._seen_players = set()
+        # A tick that found no connection: the line goes out on the next
+        # player list (= connected again), once; nothing piles up (09 #13).
+        self._recurring_waiting = False
+        # 'Seen' = welcomed (or decided never to be): lower-case names, kept per
+        # server (09 #20).  Names saved before that are seen on every server.
+        self._seen_legacy = set()
+        self._seen_by_server = {}
         # Welcomes on their way (not seen until sent), names whose welcome the
         # server refused this run, names whose where-from line was queued.
         self._welcome_pending = set()
         self._welcome_refused = set()
         self._country_queued = set()
+        # Join detection (review 2026-12-15, 09 #6 / #7 / #8 / #12): a welcome
+        # goes to a player who ARRIVES, never to everyone already on the server
+        # when WolfRAT starts, switches server, or the Manual question is
+        # answered 'Full'.
+        self._join_clock = time.monotonic
+        self._joins = private_welcome.JoinWatch(
+            lambda: self._join_clock(), warmup=private_welcome.JOIN_WARMUP_SECONDS)
+        self._present = set()           # the latest player list
+        self._had_list = False
+        self._server_key = None
+        self._welcome_gen = 0           # bumped on a server switch: old timers do nothing
+        self._welcome_retry = {}        # name -> since: link lost / not on the list when due
+        self._held_joins = {}           # name -> since: arrived while the question was up
+        self._welcome_due = {}          # server key -> names owed a welcome (kept over a restart)
+        self._carried = set()           # owed from before this start, this server
         self._welcome_enabled = True
-        self._welcome_message = "Welcome to the server, {player}! Enjoy your stay."
+        self._welcome_message = DEFAULT_WELCOME
         self._kd_enabled = True
         self._player_stats = {}
         self._recurring_interval_idx = 2
@@ -6704,6 +6760,7 @@ class MessagesTab(QWidget):
             request=lambda name: self.bans_tab.look_up(name) if self.bans_tab else None,
             say=self._send_country,
             log=lambda text: self.log_text.append(f"[{time.strftime('%H:%M:%S')}] {text}"),
+            present=self._still_here,
         )
         self._country_timer = QTimer(self)
         self._country_timer.timeout.connect(self._country_tick)
@@ -6730,9 +6787,18 @@ class MessagesTab(QWidget):
         label = self._MESSAGES_LABEL
         pick = safe_store.pick
         self._recurring_messages = safe_store.str_list(cfg.get('recurring'))
-        self._welcome_enabled = pick(cfg, 'welcome_enabled', False, bool, label=label)
+        self._recurring_index = pick(cfg, 'recurring_index', 0, int, lo=0, hi=100000, label=label)
+        # Same default as a first start (09 #4): a file that lacks the key
+        # came from a hand edit, and the welcome only greets arrivals now.
+        self._welcome_enabled = pick(cfg, 'welcome_enabled', True, bool, label=label)
         self._welcome_message = pick(cfg, 'welcome_msg', self._welcome_message, str, label=label)
-        self._seen_players = set(safe_store.str_list(cfg.get('seen_players')))
+        self._seen_legacy = {n.lower() for n in safe_store.str_list(cfg.get('seen_players'))}
+        for field, target in (('seen_by_server', self._seen_by_server),
+                              ('welcome_due', self._welcome_due)):
+            value = cfg.get(field)
+            if isinstance(value, dict):
+                for key, names in value.items():
+                    target[str(key)] = set(safe_store.str_list(names))
         self._kd_enabled = pick(cfg, 'kd_enabled', True, bool, label=label)
         self._recurring_interval_idx = pick(cfg, 'recurring_interval_idx', 2, int, lo=0, hi=5, label=label)
         self._recurring_running = pick(cfg, 'recurring_running', False, bool, label=label)
@@ -6747,11 +6813,19 @@ class MessagesTab(QWidget):
             interval_idx = self.interval_combo.currentIndex() if hasattr(self, 'interval_combo') else getattr(self, '_recurring_interval_idx', 2)
             is_running = self._recurring_timer.isActive() if hasattr(self, '_recurring_timer') else getattr(self, '_recurring_running', False)
 
+            due = {key: set(names) for key, names in self._welcome_due.items()}
+            if self._server_key is not None:
+                due[self._server_key] = (set(self._welcome_pending) | set(self._welcome_retry)
+                                         | set(self._carried))
             cfg = {
                 'recurring': self._recurring_messages,
+                'recurring_index': self._recurring_index,
                 'welcome_enabled': self._welcome_enabled,
                 'welcome_msg': self._welcome_message,
-                'seen_players': sorted(self._seen_players),
+                'seen_players': sorted(self._seen_legacy),
+                'seen_by_server': {key: sorted(names)
+                                   for key, names in self._seen_by_server.items() if names},
+                'welcome_due': {key: sorted(names) for key, names in due.items() if names},
                 'kd_enabled': self._kd_enabled,
                 'recurring_interval_idx': interval_idx,
                 'recurring_running': is_running,
@@ -6779,6 +6853,7 @@ class MessagesTab(QWidget):
         self.log_text = QTextEdit()
         self.log_text.setReadOnly(True)
         self.log_text.setMaximumHeight(120)
+        cap_log(self.log_text)
         log_layout.addWidget(self.log_text)
         log_group.setLayout(log_layout)
 
@@ -6815,8 +6890,15 @@ class MessagesTab(QWidget):
         # dashes): said before Add what will be sent instead (review 2026-12-15).
         self.recur_text_warn = _text_warning_label()
         recur_layout.addWidget(self.recur_text_warn)
-        self.recur_input.textChanged.connect(
-            lambda text: _show_text_warning(self.recur_text_warn, text))
+        self.recur_input.textChanged.connect(self._show_recur_warning)
+        # As players see it, with a Colours button (09 #9: these boxes had none).
+        recur_preview_row = QHBoxLayout()
+        self.recur_preview = ChatPreview()
+        recur_preview_row.addWidget(self.recur_preview, 1)
+        recur_colours_btn = QPushButton("Colours...")
+        recur_colours_btn.clicked.connect(lambda: show_colour_codes(self))
+        recur_preview_row.addWidget(recur_colours_btn)
+        recur_layout.addLayout(recur_preview_row)
 
         # Timer controls
         timer_layout = QHBoxLayout()
@@ -6855,12 +6937,14 @@ class MessagesTab(QWidget):
         welcome_layout.addWidget(self.welcome_input)
         self.welcome_text_warn = _text_warning_label()
         welcome_layout.addWidget(self.welcome_text_warn)
-        self.welcome_input.textChanged.connect(
-            lambda text: _show_text_warning(self.welcome_text_warn, text))
-        _show_text_warning(self.welcome_text_warn, self._welcome_message)
-        # The two lines Dale types follow the Chat tab's long-chat tick box.
-        self._follow_chat_limit(chat_limit())
-        on_chat_limit_changed(self._follow_chat_limit)
+        self.welcome_input.textChanged.connect(lambda _text: self._show_welcome_warning())
+        welcome_preview_row = QHBoxLayout()
+        self.welcome_preview = ChatPreview()
+        welcome_preview_row.addWidget(self.welcome_preview, 1)
+        welcome_colours_btn = QPushButton("Colours...")
+        welcome_colours_btn.clicked.connect(lambda: show_colour_codes(self))
+        welcome_preview_row.addWidget(welcome_colours_btn)
+        welcome_layout.addLayout(welcome_preview_row)
 
         # Second line: where they're from, read from the Bans tab's connection checks.
         self.country_cb = QCheckBox("Then say where they're from (a second line everyone sees)")
@@ -6900,6 +6984,10 @@ class MessagesTab(QWidget):
         self.country_last.setStyleSheet("color: #e8c840;")
         welcome_layout.addWidget(self.country_last)
         self._country_edited()
+        # The lines Dale types follow the Chat tab's long-chat tick box (the
+        # where-from boxes too, 09 #19).
+        self._follow_chat_limit(chat_limit())
+        on_chat_limit_changed(self._follow_chat_limit)
 
         welcome_layout.addWidget(QLabel("Recently welcomed:"))
         self.welcome_log = QListWidget()
@@ -6922,7 +7010,7 @@ class MessagesTab(QWidget):
 
     def _add_recurring(self):
         msg = self.recur_input.text().strip()
-        if msg and msg not in self._recurring_messages:
+        if msg and chat_markup.visible(msg).strip() and msg not in self._recurring_messages:
             self._recurring_messages.append(msg)
             self.recur_list.addItem(msg)
             self.recur_input.clear()
@@ -6933,7 +7021,75 @@ class MessagesTab(QWidget):
         if row >= 0:
             self._recurring_messages.pop(row)
             self.recur_list.takeItem(row)
+            count = len(self._recurring_messages)
+            if count:
+                # The line that was next stays next.
+                position = self._recurring_index % (count + 1)
+                if row < position:
+                    position -= 1
+                self._recurring_index = position % count
+            else:
+                self._recurring_index = 0
+                if self._recurring_timer.isActive():
+                    self._toggle_recurring()          # nothing left to send: Stopped
             self._save_config()
+
+    def _welcome_row(self, text):
+        self.welcome_log.addItem(f"[{time.strftime('%H:%M:%S')}] {text}")
+        while self.welcome_log.count() > WELCOMED_ROWS:
+            self.welcome_log.takeItem(0)
+
+    def _line_notes(self, text, known=()):
+        """What the owner should know about a line he typed, before it is sent:
+        letters the game hasn't got, {...} that is not a placeholder, and a
+        line that goes out as two (with a 16-letter name)."""
+        notes = []
+        problem = wire_text.problem(text) if str(text or "").strip() else ""
+        if problem:
+            notes.append(problem)
+        unknown = unknown_placeholders(text, known)
+        if unknown:
+            notes.append(f"{', '.join(unknown)} is not a placeholder here: it is sent as typed.")
+        sample = str(text or "")
+        for placeholder in known:
+            sample = sample.replace(placeholder, "X" * 16)
+        limit = chat_limit()
+        length = len(chat_markup.visible(sample)) if limit <= CHAT_MAX_LEN else len(
+            chat_out.coloured(sample, chat_out.WELCOME))
+        if sample.strip() and length > limit:
+            named = " with a 16-letter name" if known and any(p in text for p in known) else ""
+            notes.append(f"{length} characters{named}, more than this server's {limit}: "
+                         "it goes out as two lines.")
+        return notes
+
+    def _show_welcome_warning(self):
+        """Under the welcome box, as it is typed (09 #2 / #15)."""
+        if not hasattr(self, 'welcome_text_warn'):
+            return
+        text = self.welcome_input.text()
+        notes = []
+        if not text.strip() or not chat_markup.visible(text).strip():
+            if self._welcome_enabled:
+                notes.append("The box is empty: nobody is welcomed until you type a line.")
+        else:
+            notes = self._line_notes(text, ("{player}",))
+        self.welcome_text_warn.setText(" ".join(notes))
+        self.welcome_text_warn.setVisible(bool(notes))
+        preview = getattr(self, 'welcome_preview', None)
+        if preview is not None:
+            # The welcome's own colour when the line has none (green, chat_out).
+            preview.show_line(chat_out.coloured(
+                wire_text.fold(text.replace('{player}', PREVIEW_NAME)), chat_out.WELCOME)
+                if text.strip() else "")
+
+    def _show_recur_warning(self, text):
+        notes = self._line_notes(text) if str(text or "").strip() else []
+        self.recur_text_warn.setText(" ".join(notes))
+        self.recur_text_warn.setVisible(bool(notes))
+        preview = getattr(self, 'recur_preview', None)
+        if preview is not None:
+            preview.show_line(chat_out.coloured(wire_text.fold(text), chat_out.INFO)
+                              if str(text or "").strip() else "")
 
     def _on_interval_changed(self):
         self._save_config()
@@ -6955,6 +7111,7 @@ class MessagesTab(QWidget):
     def _toggle_recurring(self):
         if self._recurring_timer.isActive():
             self._recurring_timer.stop()
+            self._recurring_waiting = False
             self.start_recur_btn.setText("Start")
             self.recur_status.setText("Stopped")
             self.recur_status.setStyleSheet("color: #6a6a20;")
@@ -6970,13 +7127,25 @@ class MessagesTab(QWidget):
             self.refresh_recur_status()
             self.recur_status.setStyleSheet("color: #e8c840; font-weight: bold;")
             self._save_config()
-            self._send_next_recurring()  # send first one immediately
+            # The first one now - or, at start-up before the link is up, as soon
+            # as it is (09 #13: it used to fail into the Console at once).
+            self._send_next_recurring()
 
     def _send_next_recurring(self):
         if not self._recurring_messages:
             return
         if manual_mode.skip("Timed messages"):
             return
+        if not getattr(self.server, "is_connected", True):
+            # No link (starting, a map change, a drop): this tick's line waits
+            # for the next player list; later ticks add nothing (09 #13).
+            if not self._recurring_waiting:
+                self.log_text.append(
+                    f"[{time.strftime('%H:%M:%S')}] Timed messages: not connected - the "
+                    "next line goes out when WolfRAT is connected again")
+            self._recurring_waiting = True
+            return
+        self._recurring_waiting = False
         msg = self._recurring_messages[self._recurring_index % len(self._recurring_messages)]
         say_public(
             self, msg, tone=chat_out.INFO, context="Send recurring message",
@@ -6989,6 +7158,7 @@ class MessagesTab(QWidget):
             f"[{time.strftime('%H:%M:%S')}] RECURRING: {message}"
         )
         self._recurring_index += 1
+        self._save_config()         # the place in the rotation survives a restart (09 #13)
 
     def _recurring_failed(self, message, reason):
         """One line the server (or the check before it) refused must not stop
@@ -6998,9 +7168,12 @@ class MessagesTab(QWidget):
         retry = connection_trouble(reason)
         self.log_text.append(
             f"[{time.strftime('%H:%M:%S')}] RECURRING not sent: {message} - {reason}"
-            + (" (tried again next time)" if retry else ""))
+            + (" (tried again when connected)" if retry else ""))
+        if retry and self._recurring_timer.isActive():
+            self._recurring_waiting = True          # once, on the next player list
         if not retry:
             self._recurring_index += 1
+            self._save_config()
 
     def _game_server_dir(self) -> str:
         weather_tab = getattr(self.server, '_weather_tab', None)
@@ -7009,6 +7182,7 @@ class MessagesTab(QWidget):
     def _toggle_welcome(self, checked):
         self._welcome_enabled = checked
         self._save_config()
+        self._show_welcome_warning()
 
     def _follow_chat_limit(self, limit):
         # Never below what the box already holds: Qt cuts the text to a new
@@ -7017,6 +7191,14 @@ class MessagesTab(QWidget):
         self.recur_input.setMaxLength(max(limit, len(self.recur_input.text())))
         self.recur_input.setPlaceholderText(f"Add a recurring message (max {limit} chars)...")
         self.welcome_input.setMaxLength(max(limit, len(self.welcome_input.text())))
+        # The where-from line too (09 #19): its place is picked to fit the line
+        # this server shows (the colour code counts on a long-chat server).
+        for box in (self.country_input, self.country_vpn_input):
+            box.setMaxLength(max(limit, len(box.text())))
+        self.country.limit = limit if limit <= CHAT_MAX_LEN else limit - len(
+            chat_out.coloured("", chat_out.WELCOME))
+        self._show_welcome_warning()
+        self._show_recur_warning(self.recur_input.text())
 
     def _update_welcome_msg(self, text):
         self._welcome_message = text
@@ -7073,66 +7255,172 @@ class MessagesTab(QWidget):
         if hasattr(self, 'country_last'):
             self.country_last.setText(f"Last: {self.country.last}")
 
+    # ---- first-time joiners ------------------------------------------------
+    def _key(self):
+        return self._server_key if self._server_key is not None else ""
+
+    def _is_seen(self, name):
+        low = str(name).lower()
+        return low in self._seen_legacy or low in self._seen_by_server.get(self._key(), ())
+
+    def _mark_seen(self, name):
+        self._seen_by_server.setdefault(self._key(), set()).add(str(name).lower())
+        self._carried.discard(name)
+        self._welcome_retry.pop(name, None)
+
+    def _still_here(self, name):
+        """On the latest player list (True before the first list: tests, and a
+        line queued by hand)."""
+        return not self._had_list or name in self._present
+
+    def _note_server(self):
+        """The server WolfRAT reads now (manual_mode's key, set before the
+        socket opens).  A different one: its players are 'already here', and
+        welcomes queued for the old server's players are dropped."""
+        key = manual_mode.state.key or ""
+        if key == self._server_key:
+            return
+        first = self._server_key is None
+        if not first:
+            self._welcome_due[self._server_key] = (
+                set(self._welcome_pending) | set(self._welcome_retry) | set(self._carried))
+            self._welcome_gen += 1
+            self._welcome_pending.clear()
+            self._welcome_retry.clear()
+            self._held_joins.clear()
+            self._welcome_refused.clear()
+            self._country_queued.clear()
+            self.country.clear()
+            self._joins.reset()
+            self._present = set()
+            self.private_welcome.server_changed()
+            self.log_text.append(
+                f"[{time.strftime('%H:%M:%S')}] Another server: players already on it are "
+                "not welcomed, only players who join from now on")
+        self._server_key = key
+        self._carried = set(self._welcome_due.pop(key, set()))
+
     def check_new_players(self, players):
-        """Called when player list updates. Detects first-time joiners."""
+        """Called with every player list (5 s): welcome players who ARRIVE.
+
+        Review 2026-12-15 (09 #6 / #7 / #8 / #12 / #13 / #20):
+          * the lists of the first 30 s after WolfRAT starts or switches server
+            are 'already here' (no burst of welcomes on a first start, after a
+            restart while players load back, or after the Manual question);
+          * back within 10 minutes is the same visit (a map change, a reconnect);
+          * a welcome promised before a restart is still given once;
+          * seen only once sent; a lost link tries again for 10 minutes.
+        """
+        self._note_server()
         self.private_welcome.players_updated(players)   # every join, its own page
+        names = []
+        for p in players:
+            name = str(p.get('name', '') or '').strip()
+            if name and name not in names:
+                names.append(name)
+        self._present = set(names)
+        self._had_list = True
+        joined = self._joins.update(names)
+        if self._recurring_waiting and self._recurring_timer.isActive():
+            self._send_next_recurring()                 # connected again: the waiting line
+        now = self._join_clock()
+        arrivals = list(joined)
+        # Owed from before a restart: still here, so give it now (once).
+        for name in names:
+            if name in self._carried and name not in arrivals:
+                arrivals.append(name)
+        if not self._joins.learning():
+            self._carried &= self._present          # gone while WolfRAT was down: next visit
+        for name, since in list(self._welcome_retry.items()):
+            if now - since > WELCOME_KEEP_SECONDS:
+                self._welcome_retry.pop(name, None)
+            elif name in self._present and name not in arrivals:
+                arrivals.append(name)
         if not (self._welcome_enabled or self._country_enabled):
+            self._welcome_retry.clear()
+            self._carried.clear()
             return
         if manual_mode.state.mode == manual_mode.UNDECIDED:
-            # The admin has not answered yet: hold, do not mark anyone as
-            # seen. Full then welcomes them as usual; Manual marks them below.
+            # The question is up: hold who ARRIVES (never who was already
+            # here); a 'Full' answer welcomes them, 'Manual' marks them seen.
+            for name in arrivals:
+                self._held_joins.setdefault(name, now)
             return
-        for p in players:
-            name = p.get('name', '').strip()
-            if (name and name not in self._seen_players
-                    and name not in self._welcome_pending
-                    and name not in self._welcome_refused):
-                if manual_mode.skip("Welcome messages"):
-                    self._seen_players.add(name)
-                    # Seen, so a later switch to Full does not welcome
-                    # everyone who is already playing.
-                    self._save_config()
-                    continue
-                if self._country_enabled and name not in self._country_queued:
-                    # Once a run: a welcome tried again after a lost link does
-                    # not repeat the where-from line.
-                    self._country_queued.add(name)
-                    if self.bans_tab is not None and self.bans_tab.returning_player(name):
-                        self.log_text.append(
-                            f"[{time.strftime('%H:%M:%S')}] Where from: {name} - skipped, "
-                            "the Bans tab has seen them before"
-                        )
-                    else:
-                        # After the welcome (40 s), so the two lines arrive in order.
-                        self.country.queue(name, 42 if self._welcome_enabled else 40)
-                        if not self._country_timer.isActive():
-                            self._country_timer.start(2000)
-                if not self._welcome_enabled:
-                    self._seen_players.add(name)
-                    self._save_config()
-                    continue
-                # Seen (and saved) only once the welcome went out (review
-                # 2026-12-15, 09 #2 / #5): a refused line no longer marks him
-                # as welcomed for good.
-                self._welcome_pending.add(name)
-                msg = self._welcome_message.replace('{player}', name)
-                self.welcome_log.addItem(f"[{time.strftime('%H:%M:%S')}] {name} (sending in 40s)")
-                self.log_text.append(f"[{time.strftime('%H:%M:%S')}] WELCOME QUEUED: {name}")
-                timer = QTimer(self)
-                timer.setSingleShot(True)
-                timer.timeout.connect(
-                    lambda m=msg, n=name: self._send_welcome(m, n)
+        for name, since in list(self._held_joins.items()):
+            if name in self._present and now - since <= WELCOME_KEEP_SECONDS and name not in arrivals:
+                arrivals.append(name)
+        self._held_joins.clear()
+        for name in arrivals:
+            retry = name in self._welcome_retry
+            self._arrived(name, WELCOME_RETRY_MS if retry else WELCOME_DELAY_MS)
+
+    def _arrived(self, name, delay_ms):
+        if (self._is_seen(name) or name in self._welcome_pending
+                or name in self._welcome_refused):
+            self._carried.discard(name)
+            return
+        if manual_mode.skip("Welcome messages"):
+            # The other WolfRAT welcomes him: seen here too.
+            self._mark_seen(name)
+            self._save_config()
+            return
+        if self._country_enabled and name not in self._country_queued:
+            # Once a run: a welcome tried again after a lost link does
+            # not repeat the where-from line.
+            self._country_queued.add(name)
+            if self.bans_tab is not None and self.bans_tab.returning_player(name):
+                self.log_text.append(
+                    f"[{time.strftime('%H:%M:%S')}] Where from: {name} - skipped, "
+                    "the Bans tab has seen them before"
                 )
-                timer.timeout.connect(timer.deleteLater)
-                timer.start(40000)
+            else:
+                # After the welcome (40 s), so the two lines arrive in order.
+                self.country.queue(name, delay_ms / 1000 + 2 if self._welcome_enabled else 40)
+                if not self._country_timer.isActive():
+                    self._country_timer.start(2000)
+        if not self._welcome_enabled:
+            self._mark_seen(name)
+            self._save_config()
+            return
+        # Seen (and saved) only once the welcome went out (review
+        # 2026-12-15, 09 #2 / #5): a refused line no longer marks him
+        # as welcomed for good.
+        self._welcome_retry.pop(name, None)
+        self._welcome_pending.add(name)
+        self._save_config()                  # owed, even over a restart
+        self._welcome_row(f"{name} (sending in {delay_ms // 1000}s)")
+        self.log_text.append(f"[{time.strftime('%H:%M:%S')}] WELCOME QUEUED: {name}")
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        generation = self._welcome_gen
+        timer.timeout.connect(lambda n=name, g=generation: self._welcome_due_now(n, g))
+        timer.timeout.connect(timer.deleteLater)
+        timer.start(delay_ms)
+
+    def _welcome_text(self, name):
+        # A '<' in a name would start a colour code in the line (09 #16).
+        return self._welcome_message.replace('{player}', chat_markup.safe_name(name))
+
+    def _welcome_due_now(self, name, generation):
+        if generation != self._welcome_gen or name not in self._welcome_pending:
+            return                                # another server since, or done
+        self._send_welcome(self._welcome_text(name), name)
 
     def _send_welcome(self, msg, name):
         """Actually send the welcome message after the delay."""
         if manual_mode.skip("Welcome messages"):
             # Held, not refused: the other WolfRAT welcomes him.
             self._welcome_pending.discard(name)
-            self._seen_players.add(name)
+            self._mark_seen(name)
             self._save_config()
+            return
+        if not self._still_here(name):
+            # Not on the latest list (09 #8): left, or the list is between
+            # maps.  Not welcomed and not seen; if he is still about within
+            # 10 minutes it goes then, otherwise at his next visit.
+            self._welcome_pending.discard(name)
+            self._welcome_retry[name] = self._join_clock()
+            self._welcome_row(f"{name} (not on the server when due - waits)")
             return
         say_public(
             self, msg, tone=chat_out.WELCOME, context=f"Send welcome to {name}",
@@ -7143,24 +7431,26 @@ class MessagesTab(QWidget):
 
     def _welcome_failed(self, name, reason):
         """Not welcomed: never marked as seen.  A lost connection (map change)
-        tries again on a later player list; a refused text is not tried again
-        until WolfRAT restarts (so a bad text cannot repeat every 5 s)."""
+        tries again on a later player list (for 10 minutes); a refused text is
+        not tried again until WolfRAT restarts (so a bad text cannot repeat
+        every 5 s)."""
         reason = str(reason)
         self._welcome_pending.discard(name)
-        if not connection_trouble(reason):
+        if connection_trouble(reason):
+            self._welcome_retry.setdefault(name, self._join_clock())
+        else:
             self._welcome_refused.add(name)
-        self.welcome_log.addItem(
-            f"[{time.strftime('%H:%M:%S')}] {name} (not sent: {reason})")
+            self._carried.discard(name)
+        self._save_config()
+        self._welcome_row(f"{name} (not sent: {reason})")
         self.log_text.append(
             f"[{time.strftime('%H:%M:%S')}] WELCOME NOT SENT: {name} - {reason}")
 
     def _welcome_sent(self, name):
         self._welcome_pending.discard(name)
-        self._seen_players.add(name)
+        self._mark_seen(name)
         self._save_config()
-        self.welcome_log.addItem(
-            f"[{time.strftime('%H:%M:%S')}] {name} (sent)"
-        )
+        self._welcome_row(f"{name} (sent)")
         self.log_text.append(
             f"[{time.strftime('%H:%M:%S')}] WELCOME SENT: {name}"
         )
@@ -7175,7 +7465,11 @@ class SpreeTab(QWidget):
     FIRST_BLOOD_FAST_FOR = 180.0    # ...for at most this long after a map change
     FIRST_BLOOD_MEMORY_POLL = 0.5   # seconds between server memory reads while first blood is due
     KILL_FEED_POLL = 0.5            # seconds between server memory reads for sprees + "spree ended"
-    KILLER_KEEP_SECONDS = 30.0      # how long a killer read from the memory is kept
+    UNWATCHED_GAP = 120.0           # no mission list this long: a map change may have gone unseen (10 #5)
+    MAX_KILLS_PER_READ = 4          # more kills than this in one half-second read is not believed (10 #8)
+    FIRST_BLOOD_RETRY_MS = 5000     # a first blood lost to the link: tried once more, same player (10 #1)
+    CHAT_WINDOW = 10.0              # the announcement budget's window in seconds (10 #16)
+    DEFAULT_CHAT_BUDGET = 5         # ... and how many announcements it allows (0 = no limit)
 
     def __init__(
         self,
@@ -7203,7 +7497,29 @@ class SpreeTab(QWidget):
         self._spree_end_without = announce_lines.SPREE_END_WITHOUT
         self._teams = {}                  # player name -> team, from the last player list
         self._players_now = []            # names in the last player list
-        self._recent_killers = {}         # victim (lower case) -> (killer, time), server memory
+        # Rounds (10 #3 / #5): bumped at every new round, the same map again included.
+        self._round = 0
+        self._fb_retried = False
+        self._latch_round_over = False    # the kill feed saw a round end since this round began
+        self._missions_seen_at = None
+        self._spree_server_key = None
+        # Team Deathmatch: each team's kills as they are made (10 #10), not a
+        # fresh sum of whoever is on the list now; Deathmatch: who was on it.
+        self._tdm_totals = None
+        self._tdm_last = {}
+        self._dm_roster = None
+        # Advance and Secure lead lines held and spaced like Team Deathmatch's (10 #16).
+        self._aas_pending = None
+        self._aas_announced = None
+        self._aas_last_said = float("-inf")
+        self._aas_timer = QTimer(self)
+        self._aas_timer.setSingleShot(True)
+        self._aas_timer.timeout.connect(self._aas_due)
+        # The announcement budget (10 #16): at most N lines in CHAT_WINDOW seconds.
+        self._chat_budget = self.DEFAULT_CHAT_BUDGET
+        self._said_times = []
+        self._jump_noted = {}             # name -> when a 'not believed' kill jump was last logged
+        self._kd_written = {}             # name lower -> (kills, deaths, streak, time) (10 #15)
         # The helper (rank_tone.py), wired by the main window: one line to every
         # player, colour and 118 characters on any server.  False = not sent.
         self.broadcast_line = lambda _name, _text: False
@@ -7344,6 +7660,8 @@ class SpreeTab(QWidget):
                                        or self._spree_end_with_killer)
         self._spree_end_without = (pick(cfg, 'spree_end_without', '', str, label=label).strip()
                                    or self._spree_end_without)
+        self._chat_budget = pick(cfg, 'chat_budget', self.DEFAULT_CHAT_BUDGET, int,
+                                 lo=0, hi=50, label=label)
 
     def _clean_thresholds(self, raw):
         """{kills: line}: a step whose count or line is not usable is left out
@@ -7382,6 +7700,7 @@ class SpreeTab(QWidget):
                 'spree_end_min': self._spree_end_min,
                 'spree_end_with_killer': self._spree_end_with_killer,
                 'spree_end_without': self._spree_end_without,
+                'chat_budget': self._chat_budget,
             }
         except Exception:
             return
@@ -7437,6 +7756,27 @@ class SpreeTab(QWidget):
         self.first_blood_checkbox.setChecked(self._first_blood_enabled)
         self.first_blood_checkbox.stateChanged.connect(self._toggle_first_blood)
         spree_layout.addWidget(self.first_blood_checkbox)
+        # Where the kills are counted from, and what that changes (10 #12).
+        self.source_label = QLabel()
+        self.source_label.setWordWrap(True)
+        self.source_label.setStyleSheet("color: #a89830; font-size: 8pt;")
+        spree_layout.addWidget(self.source_label)
+        budget_row = QHBoxLayout()
+        budget_row.addWidget(QLabel("At most"))
+        self.chat_budget_spin = QSpinBox()
+        self.chat_budget_spin.setRange(0, 20)
+        self.chat_budget_spin.setValue(self._chat_budget)
+        self.chat_budget_spin.setSpecialValueText("no limit")
+        self.chat_budget_spin.valueChanged.connect(self._chat_budget_changed)
+        budget_row.addWidget(self.chat_budget_spin)
+        budget_label = QLabel(
+            f"announcements in {self.CHAT_WINDOW:.0f} seconds (sprees, spree ended, lead "
+            "lines). Over that, 'spree ended' is left out first, then the lower steps. "
+            "First blood always goes.")
+        budget_label.setWordWrap(True)
+        budget_label.setStyleSheet("color: #6a6a30; font-size: 8pt;")
+        budget_row.addWidget(budget_label, 1)
+        spree_layout.addLayout(budget_row)
 
         # Scrolls when the window is short: AAS + four more modes do not fit 1024x768.
         lead_page, lead_layout = scroll_column()
@@ -7485,6 +7825,10 @@ class SpreeTab(QWidget):
                            "of that team when it flipped (a good guess, not gospel - the second line is used when nobody was near).")
         zone_hint.setWordWrap(True); zone_hint.setStyleSheet("font-size: 9pt; color: #a89830;")
         zone_layout.addWidget(zone_hint)
+        self.zone_lines_warn = _text_warning_label()
+        zone_layout.addWidget(self.zone_lines_warn)
+        for edit in (self.zone_line_player_edit, self.zone_line_team_edit):
+            edit.textChanged.connect(lambda *_a: self._check_lines())
         lead_layout.addWidget(capture_group)
 
         lead_group = QGroupBox("Lead changes")
@@ -7500,9 +7844,14 @@ class SpreeTab(QWidget):
         self.lead_lines_edit.textChanged.connect(self._lead_lines_changed)
         lead_box.addWidget(self.lead_lines_edit)
         lead_hint = QLabel("One line per row. {team} = Joint Ops / Rebels, {owned} = zones they hold, {total} = zones on the map. "
-                           "A tie is nobody's lead, so neutralising a zone back to even says nothing.")
+                           "A tie is nobody's lead, so neutralising a zone back to even says nothing. A new "
+                           f"lead is said once it has held for {score_lead.HOLD_SECONDS[score_lead.TDM]:.0f} "
+                           f"seconds, at most one every {score_lead.MIN_GAP_SECONDS[score_lead.TDM]:.0f} "
+                           "seconds. An empty box uses the default lines: untick the box to stop them.")
         lead_hint.setWordWrap(True); lead_hint.setStyleSheet("font-size: 9pt; color: #a89830;")
         lead_box.addWidget(lead_hint)
+        self.lead_lines_warn = _text_warning_label()
+        lead_box.addWidget(self.lead_lines_warn)
         lead_layout.addWidget(lead_group)
         lead_layout.addWidget(self._build_score_lead_group())
         lead_layout.addStretch(1)
@@ -7531,6 +7880,8 @@ class SpreeTab(QWidget):
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #6a6a30; font-size: 8pt;")
         spree_layout.addWidget(hint)
+        self.spree_lines_warn = _text_warning_label()
+        spree_layout.addWidget(self.spree_lines_warn)
         preview_row = QHBoxLayout()
         self.spree_preview = ChatPreview()
         preview_row.addWidget(self.spree_preview, 1)
@@ -7563,9 +7914,12 @@ class SpreeTab(QWidget):
         log_layout = QVBoxLayout()
         self.log_text = QTextEdit()
         self.log_text.setReadOnly(True)
+        cap_log(self.log_text)                       # 10 #17: weeks of uptime stay quick
         log_layout.addWidget(self.log_text)
         log_group.setLayout(log_layout)
         layout.addWidget(log_group)
+        self._show_source()
+        self._check_lines()
 
     def _toggle_spree(self, state):
         self._spree_enabled = (state == 2)
@@ -7644,7 +7998,17 @@ class SpreeTab(QWidget):
         template = announce_lines.auto_spree(item.text(), step) if item else ""
         line = announce_lines.fill(template, {"player": self.PREVIEW_NAME},
                                    {"player": announce_lines.team_colour(1)})
-        preview.show_line(announce_lines.fit(line, announce_lines.HELPER_LIMIT))
+        preview.show_line(self._as_seen(line))
+
+    def _as_seen(self, line):
+        """The line as players get it here: through the helper (or on a
+        long-chat server) in colour within 118; else the plain words within
+        59, which is what a stock server shows (10 #19).  Before WolfRAT is
+        connected it can't tell, and shows the colours."""
+        connected = bool(getattr(self.server, "is_connected", False))
+        if not connected or self._helper_ready() or extended_chat():
+            return announce_lines.fit(line, announce_lines.HELPER_LIMIT)
+        return announce_lines.render(line, chat_limit(), False)
 
     def _build_spree_end_group(self):
         """Spree ended: its own switch (Dale 2026-11-29, in case it is spammy)."""
@@ -7676,6 +8040,10 @@ class SpreeTab(QWidget):
         self.spree_end_plain_edit.editingFinished.connect(self._spree_end_lines_changed)
         form.addWidget(self.spree_end_plain_edit, 1, 1)
         box.addLayout(form)
+        self.spree_end_warn = _text_warning_label()
+        box.addWidget(self.spree_end_warn)
+        for edit in (self.spree_end_killer_edit, self.spree_end_plain_edit):
+            edit.textChanged.connect(lambda *_a: self._check_lines())
         self.spree_end_preview = ChatPreview()
         box.addWidget(self.spree_end_preview)
         about = QLabel(
@@ -7699,7 +8067,7 @@ class SpreeTab(QWidget):
             announce_lines.auto_lead(self.spree_end_killer_edit.text()),
             {"killer": "Spaghetti", "player": self.PREVIEW_NAME, "kills": 7},
             {"killer": announce_lines.team_colour(2), "player": announce_lines.team_colour(1)})
-        preview.show_line(announce_lines.fit(line, announce_lines.HELPER_LIMIT))
+        preview.show_line(self._as_seen(line))
 
     def _toggle_spree_end(self, on):
         self._spree_end_enabled = bool(on)
@@ -7725,6 +8093,84 @@ class SpreeTab(QWidget):
             return
         self._save_config_from_table()
         self._show_spree_preview()
+        self._check_lines()
+
+    # ---- the owner's lines, checked as they are typed (10 #11) -------------------------
+    SPREE_KEYS = ("{player}",)
+    END_KEYS = ("{killer}", "{player}", "{kills}")
+    LEAD_KEYS = ("{team}", "{owned}", "{total}")
+    ZONE_KEYS = ("{team}", "{zone}", "{player}")
+    SCORE_KEYS = ("{team}", "{player}", "{score}", "{other}")
+
+    @staticmethod
+    def _line_notes(lines, known):
+        notes = []
+        for line in lines:
+            text = str(line or "")
+            if not chat_markup.visible(text).strip():
+                continue
+            unknown = unknown_placeholders(text, known)
+            if unknown:
+                notes.append(f"{', '.join(unknown)} is not a placeholder here: it is sent as typed.")
+            problem = wire_text.problem(text)
+            if problem:
+                notes.append(problem)
+            words = len(wire_text.words(chat_markup.visible(text)))
+            if words > 23:
+                notes.append(f"A line has {words} words: the game shows at most 23 on a line.")
+        return list(dict.fromkeys(notes))
+
+    @staticmethod
+    def _show_notes(label, notes):
+        if label is None:
+            return
+        label.setText(" ".join(notes))
+        label.setVisible(bool(notes))
+
+    def _check_lines(self):
+        if not hasattr(self, 'spree_lines_warn'):
+            return
+        notes = []
+        for kills, line in sorted(self._spree_thresholds.items()):
+            if not chat_markup.visible(str(line or "")).strip():
+                notes.append(f"The {kills}-kill step is empty: nothing is said at that step.")
+        notes += self._line_notes(self._spree_thresholds.values(), self.SPREE_KEYS)
+        self._show_notes(self.spree_lines_warn, notes)
+        end_notes = self._line_notes((self.spree_end_killer_edit.text(),
+                                      self.spree_end_plain_edit.text()), self.END_KEYS)
+        if "{killer}" in self.spree_end_plain_edit.text():
+            end_notes.insert(0, "The 'Otherwise' line is for a spree nobody ended (a suicide, a team "
+                                "kill, or WolfRAT not on the server's PC): it can't use {killer}, so "
+                                "nothing would be said.")
+        self._show_notes(self.spree_end_warn, end_notes)
+        self._show_notes(getattr(self, 'lead_lines_warn', None),
+                         self._line_notes(self._lead_lines, self.LEAD_KEYS))
+        self._show_notes(getattr(self, 'zone_lines_warn', None), self._line_notes(
+            (self.zone_line_player_edit.text(), self.zone_line_team_edit.text()), self.ZONE_KEYS))
+        mode = getattr(self, '_showing_score_mode', None)
+        score = list(self._score_lead_lines.get(mode, [])) if mode else []
+        self._show_notes(getattr(self, 'score_lines_warn', None), self._line_notes(
+            score + list(self._score_first_lines.values()), self.SCORE_KEYS))
+
+    def _chat_budget_changed(self, value):
+        self._chat_budget = int(value)
+        self._save_config()
+
+    def _show_source(self):
+        """Where kills are counted from, in plain words (10 #12)."""
+        label = getattr(self, 'source_label', None)
+        if label is None:
+            return
+        if self._feed_live:
+            text = (f"Counting kills from the server's memory: {self._feed.status} Sprees are "
+                    "said within a second, with who ended a spree.")
+        else:
+            why = self._feed.status if self._end_timer.isActive() else "sprees are switched off"
+            text = ("Counting kills from the player list every 5 seconds (" + why.rstrip(".") +
+                    "). Sprees can be a few seconds late and a kill short on busy maps, and "
+                    "'spree ended' has no killer's name. WolfRAT on the server's PC reads the "
+                    "server's memory instead.")
+        label.setText(text)
 
     def _save_config_from_table(self):
         new_thresh = {}
@@ -7763,38 +8209,75 @@ class SpreeTab(QWidget):
             return
 
         previous = getattr(self, '_last_map', None)
-        if current != previous:
-            self._last_map = current
-            self._first_blood_ready = True
-            self._first_blood_pending = False
-            if previous is None:
-                # WolfRAT just started (or first connected): is first blood
-                # still due on this map?  Decided once its GameTime is known.
-                self._fb_restart_pending = True
-                self._fb_restart_since = time.monotonic()
-            else:
-                # A real map change re-arms first blood as always; a new record.
-                self._fb_restart_pending = False
-                self._fb_map_changed_at = time.monotonic()
-                self._fb_store.new_map(current, time.time(), self._fb_memory.pid)
-            for stat in self._player_stats.values():
-                stat['streak'] = 0
-            if not self._feed_live:
-                # With the feed live, the memory saw the round end itself and has
-                # been counting the new map since it started: clearing now would
-                # forget kills made before this (5 s) mission list.
-                self._mem_streaks = {}
-            if previous is not None:              # a real change, not WolfRAT starting up
-                self._new_map_since = time.monotonic()
-                self._start_fast_poll()
-            self._start_memory_watch(new_map=previous is not None)
-            self._recent_killers = {}
-            if previous is not None:
-                self._start_end_watch(new_map=True)
-            self._lead_watch.reset()
-            wire_log(f"[SPREE] Map changed to {current} - first blood + streaks reset")
-            if previous is None:
-                self._try_restart_decision()
+        now = time.monotonic()
+        key = manual_mode.state.key or ""
+        gap = None if self._missions_seen_at is None else now - self._missions_seen_at
+        self._missions_seen_at = now
+        switched = self._spree_server_key is not None and key != self._spree_server_key
+        self._spree_server_key = key
+        if previous is not None and (switched or (gap is not None and gap > self.UNWATCHED_GAP)):
+            # Another server, or back after a long drop: the map may have changed
+            # unseen, and this round may be well under way.  Decided as after a
+            # WolfRAT start (GameTime + the saved record + the server's memory),
+            # never as a fresh map: no first blood or sprees for kills made
+            # before WolfRAT looked (10 #5).
+            wire_log(f"[SPREE] {'another server' if switched else f'no mission list for {gap:.0f} s'}"
+                     " - first blood decided as after a start, scores read from here on")
+            self._player_stats = {}
+            self._mem_streaks = {}
+            self._new_map_since = None
+            self._last_map = None
+            # The last GameTime read was before the gap: wait for a fresh one.
+            self._fb_gametime = (None, None)
+            self._fb_need_gametime = True
+            previous = None
+        # The same map again (10 #3): the kill feed saw the round end, and the
+        # round is running again under the same name.
+        same_again = (previous is not None and current == previous and self._latch_round_over
+                      and not self._feed.round_over)
+        if current != previous or same_again:
+            self._begin_round(current, previous)
+
+    def _begin_round(self, current, previous):
+        """A new round: ``previous`` None = WolfRAT just started (or looked
+        again after a gap); ``previous == current`` = the same map again."""
+        self._last_map = current
+        self._round += 1
+        self._fb_retried = False
+        self._latch_round_over = False
+        self._first_blood_ready = True
+        self._first_blood_pending = False
+        if previous is None:
+            # WolfRAT just started (or first connected): is first blood
+            # still due on this map?  Decided once its GameTime is known.
+            self._fb_restart_pending = True
+            self._fb_restart_since = time.monotonic()
+        else:
+            # A real map change re-arms first blood as always; a new record.
+            self._fb_restart_pending = False
+            self._fb_map_changed_at = time.monotonic()
+            self._fb_store.new_map(current, time.time(), self._fb_memory.pid)
+        for stat in self._player_stats.values():
+            stat['streak'] = 0
+        if not self._feed_live:
+            # With the feed live, the memory saw the round end itself and has
+            # been counting the new map since it started: clearing now would
+            # forget kills made before this (5 s) mission list.
+            self._mem_streaks = {}
+        if previous is not None:              # a real change, not WolfRAT starting up
+            self._new_map_since = time.monotonic()
+            self._start_fast_poll()
+        self._start_memory_watch(new_map=previous is not None)
+        if previous is not None:
+            self._start_end_watch(new_map=True)
+        self._lead_watch.reset()
+        self._tdm_totals, self._tdm_last, self._dm_roster = None, {}, None
+        self._aas_pending, self._aas_announced = None, None
+        self._aas_timer.stop()
+        wire_log(f"[SPREE] {'Same map again' if previous == current else 'Map changed to'} "
+                 f"{current} - first blood + streaks reset")
+        if previous is None:
+            self._try_restart_decision()
 
     # ---- first blood after a WolfRAT restart (first_blood_state.py) -------------
 
@@ -7839,9 +8322,11 @@ class SpreeTab(QWidget):
         start = first_blood_state.start_estimate(left, limit, now)
         kills = self._fb_memory.current_kills()
         pid = self._fb_memory.pid
-        if start is None and not force and first_blood_state.could_be_same(
-                self._fb_store.record, current, pid):
-            return                     # a record of this map: wait for GameTime to compare
+        if start is None and not force and (
+                getattr(self, '_fb_need_gametime', False)
+                or first_blood_state.could_be_same(self._fb_store.record, current, pid)):
+            return                     # a record of this map (or after a gap): wait for GameTime
+        self._fb_need_gametime = False
         decision = first_blood_state.decide(self._fb_store.record, current, start, pid, kills)
         self._fb_restart_pending = False
         self._fb_store.adopt(current, start, pid, announced=not decision.due)
@@ -7872,10 +8357,12 @@ class SpreeTab(QWidget):
         self._save_config()
 
     def _lead_lines_changed(self):
+        """An emptied box means the default lines (it used to keep the old
+        lines and bring them back on restart, 10 #11); the tick box stops them."""
         lines = [row.strip() for row in self.lead_lines_edit.toPlainText().splitlines() if row.strip()]
-        if lines:
-            self._lead_lines = lines
-            self._save_config()
+        self._lead_lines = lines or list(announce_lines.LEAD_LINES)
+        self._save_config()
+        self._check_lines()
 
     def _build_score_lead_group(self):
         """CTF / Flagball / TDM / DM lead lines (2.8.1)."""
@@ -7920,13 +8407,17 @@ class SpreeTab(QWidget):
         self.score_lines_edit.setMinimumHeight(70)
         self.score_lines_edit.textChanged.connect(self._score_lines_changed)
         box.addWidget(self.score_lines_edit)
+        self.score_lines_warn = _text_warning_label()
+        box.addWidget(self.score_lines_warn)
         self._show_score_lines()
         hint = QLabel("One line per row, picked at random. {team} = Joint Ops / Rebels ({player} in "
                       "Deathmatch), {score} = the leader's score, {other} = the next best. A line too long "
                       "once filled in is skipped while a shorter one fits. A tie is nobody's lead. Team "
                       "Deathmatch and Deathmatch wait until a new leader has held it for "
                       f"{score_lead.HOLD_SECONDS[score_lead.DM]:.0f} seconds and say at most one lead "
-                      f"line every {score_lead.MIN_GAP_SECONDS[score_lead.DM]:.0f} seconds.")
+                      f"line every {score_lead.MIN_GAP_SECONDS[score_lead.DM]:.0f} seconds. A player "
+                      "leaving never counts as a lead change. An empty box uses the default lines: "
+                      "untick the mode to stop them.")
         hint.setWordWrap(True)
         hint.setStyleSheet("font-size: 9pt; color: #a89830;")
         box.addWidget(hint)
@@ -7950,11 +8441,11 @@ class SpreeTab(QWidget):
         mode = getattr(self, '_showing_score_mode', None)
         if mode is not None:
             lines = [row.strip() for row in self.score_lines_edit.toPlainText().splitlines() if row.strip()]
-            if lines:
-                self._score_lead_lines[mode] = lines
+            self._score_lead_lines[mode] = lines or list(score_lead.DEFAULT_LINES[mode])
         for m, edit in getattr(self, '_score_first_edits', {}).items():
             self._score_first_lines[m] = edit.text().strip() or score_lead.DEFAULT_FIRST[m]
         self._save_config()
+        self._check_lines()
 
     def score_tick(self, players):
         """Every player poll: CTF / Flagball / TDM / DM lead changes."""
@@ -7972,9 +8463,17 @@ class SpreeTab(QWidget):
             if scores is None:
                 return                                  # server not on this PC
         elif mode == score_lead.TDM:
-            scores = score_lead.team_kills(players)
+            scores = self._tdm_scores(players)
         else:
             scores = score_lead.player_kills(players)
+            roster = frozenset(scores)
+            left = self._dm_roster is not None and bool(self._dm_roster - roster)
+            self._dm_roster = roster
+            if left:
+                # Someone left: the numbers are remembered, never announced as
+                # a new leader (10 #10).
+                self._lead_watch.rebase(mode, scores)
+                return
         events = self._lead_watch.update(mode, scores)
         for event in score_lead.announce(events, self._score_first_enabled,
                                          self._score_lead_enabled.get(mode, False)):
@@ -7997,6 +8496,31 @@ class SpreeTab(QWidget):
                 continue
             self._say("LEAD", lines, "Announce lead change")
 
+    def _tdm_scores(self, players):
+        """Each team's kills as they are made (10 #10): a kill counts for the
+        team its maker was on, and stays there when he leaves or switches.  The
+        first look takes the list's sum (WolfRAT may start mid-round)."""
+        current = {}
+        for p in players or []:
+            if str(p.get("id", "")) == "0":
+                continue
+            name = str(p.get("name", "")).strip()
+            try:
+                team, kills = int(p.get("team", 0)), int(p.get("kills", 0))
+            except (TypeError, ValueError):
+                continue
+            if name:
+                current[name] = (team, kills)
+        if self._tdm_totals is None:
+            self._tdm_totals = score_lead.team_kills(players)
+        else:
+            for name, (team, kills) in current.items():
+                last = self._tdm_last.get(name)
+                if last and last[0] == team and kills > last[1] and team in self._tdm_totals:
+                    self._tdm_totals[team] += kills - last[1]
+        self._tdm_last = current
+        return dict(self._tdm_totals)
+
     def announce_zone_capture(self, event):
         """From the Bans tab's zone watch: the first capture of a map, and lead changes."""
         from wolfrat import zone_rules
@@ -8006,10 +8530,11 @@ class SpreeTab(QWidget):
         if isinstance(event, zone_rules.LeadEvent):
             if not self._lead_enabled:
                 return
-            lines = [zone_rules.lead_line(
-                event, announce_lines.colour_names(announce_lines.auto_lead(t), colours), whole)
-                for t in self._lead_lines]
-            first = None
+            # Held and spaced like Team Deathmatch's (10 #16): said once the
+            # new lead has stood for the hold time, at most one per gap.
+            self._aas_pending = event
+            self._aas_timer.start(int(score_lead.HOLD_SECONDS[score_lead.TDM] * 1000))
+            return
         else:
             if not self._zone_capture_enabled or not getattr(event, "first", False):
                 return
@@ -8023,6 +8548,27 @@ class SpreeTab(QWidget):
         if manual_mode.skip("Zone announcements"):
             return
         self._say("ZONE", lines, "Announce first zone capture", first=first)
+
+    def _aas_due(self):
+        event, self._aas_pending = self._aas_pending, None
+        if event is None or not self._lead_enabled or event.team == self._aas_announced:
+            return
+        now = time.monotonic()
+        wait = score_lead.MIN_GAP_SECONDS[score_lead.TDM] - (now - self._aas_last_said)
+        if wait > 0:
+            self._aas_pending = event
+            self._aas_timer.start(int(wait * 1000) + 1)
+            return
+        from wolfrat import zone_rules
+        colours = {"team": announce_lines.team_colour(event.team),
+                   "player": announce_lines.team_colour(event.team)}
+        lines = [zone_rules.lead_line(
+            event, announce_lines.colour_names(announce_lines.auto_lead(t), colours), 10 ** 6)
+            for t in self._lead_lines]
+        if manual_mode.skip("Zone announcements"):
+            return
+        self._aas_announced, self._aas_last_said = event.team, now
+        self._say("ZONE", lines, "Announce lead change (Advance and Secure)")
 
     def _start_fast_poll(self):
         if not self._first_blood_enabled:
@@ -8059,10 +8605,6 @@ class SpreeTab(QWidget):
         self._fb_memory.stop()                  # closes the read-only handle
         self._fb_memory_live = False
 
-    def _restoring(self, name):
-        """Keep Stats just gave this player their score back (note_stats_restored)."""
-        return self._stats_restored_until.get(name, 0) > time.time()
-
     def _memory_tick(self):
         """Twice a second while first blood is due: the kills since the last read,
         from the server's memory, in the order they happened."""
@@ -8074,7 +8616,7 @@ class SpreeTab(QWidget):
             return
         if self._first_blood_pending:
             return
-        kills = self._fb_memory.poll(skip=self._restoring)
+        kills = self._fb_memory.poll()          # restored() rebases it (10 #20)
         if kills is not None:
             self._fb_store.note_pid(self._fb_memory.pid)
         live = kills is not None
@@ -8113,6 +8655,25 @@ class SpreeTab(QWidget):
                 lower += 1
         return had == 0 or lower * 2 >= had
 
+    def _round_restarted(self, players) -> bool:
+        """Most players WolfRAT already knew on this map have less of both
+        kills and deaths than a moment ago (as kill_feed_memory._counters_reset)."""
+        had = lower = 0
+        for p in players or []:
+            prev = self._player_stats.get(p.get('id', ''))
+            if (not prev or prev.get('name') != str(p.get('name', '')).strip()
+                    or prev['kills'] + prev['deaths'] <= 0):
+                continue
+            try:
+                k_val, d_val = p.get('kills', '0'), p.get('deaths', '0')
+                now = (int(k_val) if k_val != '-' else 0) + (int(d_val) if d_val != '-' else 0)
+            except ValueError:
+                continue
+            had += 1
+            if now < prev['kills'] + prev['deaths']:
+                lower += 1
+        return had >= 2 and lower * 2 > had
+
     def note_stats_restored(self, name, kills, deaths):
         """Those kills are old ones coming back: no spree, no first blood, and
         one player list either side of the write is ignored (it may be stale)."""
@@ -8136,6 +8697,13 @@ class SpreeTab(QWidget):
         self._note_players(players)
         if not self._spree_enabled and not kd_enabled and not self._spree_end_enabled:
             return
+
+        # The same map again with WolfRAT not reading the server's memory: the
+        # scores went back to 0 for most players at once (10 #3).
+        if (self._new_map_since is None and not self._feed_live
+                and getattr(self, '_last_map', None) and self._round_restarted(players)):
+            wire_log("[SPREE] most scores went back to 0 on the same map: a new round")
+            self._begin_round(self._last_map, self._last_map)
 
         # After a map change: once the list shows the new map's scores, count
         # from 0 - the first kill of the map is a gain from 0, not a drop from
@@ -8163,6 +8731,7 @@ class SpreeTab(QWidget):
             row[2] += deaths
             row[3] = max(row[3], streak)
 
+        present = set()
         for p in players:
             name = p.get('name', '').strip()
             pid = p.get('id', '')
@@ -8175,6 +8744,14 @@ class SpreeTab(QWidget):
                 kills = int(k_val) if k_val != '-' else 0
                 deaths = int(d_val) if d_val != '-' else 0
             except ValueError:
+                continue
+            present.add(pid)
+            known = self._player_stats.get(pid)
+            if known is not None and known.get('name') and known['name'] != name:
+                # Another player in this slot (or a new name): his own count
+                # from what he has now; the old streak is not his (10 #7).
+                self._player_stats[pid] = {'kills': kills, 'deaths': deaths, 'streak': 0, 'name': name}
+                kd_add(name, kills, deaths, 0)
                 continue
 
             if self._stats_restored_until.get(name, 0) > time.time():
@@ -8230,10 +8807,31 @@ class SpreeTab(QWidget):
                           else prev.get('streak', 0))
             kd_add(name, kills, deaths, streak_now)
 
+        # Players gone from the list: their streak ends with them (10 #7).
+        for pid in [pid for pid in self._player_stats if pid not in present]:
+            del self._player_stats[pid]
+
         store = getattr(self.messages_tab, 'stats_store', None)
         if kd_enabled and store:
+            # Only players whose numbers changed (or once a minute, for 'last
+            # seen'), in one write (10 #15: one disk write per player per list
+            # stuttered the window on a full server).
+            moment = time.monotonic()
+            rows = []
             for name, kills, deaths, streak in kd_rows.values():
-                store.update_player(name, kills, deaths, streak)
+                key = name.lower()
+                last = self._kd_written.get(key)
+                if last and last[:3] == (kills, deaths, streak) and moment - last[3] < 60:
+                    continue
+                self._kd_written[key] = (kills, deaths, streak, moment)
+                rows.append((name, kills, deaths, streak))
+            many = getattr(store, 'update_players', None)
+            if many is not None:
+                if rows:
+                    many(rows)
+            else:
+                for row in rows:
+                    store.update_player(*row)
 
     def _announce_spree(self, name, old_streak, new_streak):
         """The streak went from ``old_streak`` to ``new_streak``: say the highest
@@ -8244,11 +8842,16 @@ class SpreeTab(QWidget):
             if old_streak < t <= new_streak:
                 if manual_mode.skip("Killing sprees"):
                     return
+                template = self._spree_thresholds[t]
+                if not chat_markup.visible(str(template or "")).strip():
+                    return                  # an empty step says nothing (10 #11)
                 step = sorted(self._spree_thresholds).index(t)
                 line = announce_lines.fill(
-                    announce_lines.auto_spree(self._spree_thresholds[t], step),
+                    announce_lines.auto_spree(template, step),
                     {"player": name}, {"player": self._team_colour(name)})
-                self._say("SPREE", [line], "Announce killing spree", first=name)
+                # The two lowest steps give way first when chat is busy (10 #16).
+                self._say("SPREE", [line], "Announce killing spree", first=name,
+                          priority=1 if step < 2 else 2)
                 return
 
     # ---- sending: the helper in colour, else the old way (announce_lines) -------------
@@ -8271,16 +8874,37 @@ class SpreeTab(QWidget):
         except Exception:
             return False
 
-    def _say(self, tag, lines, context, first=None):
+    def _within_budget(self, priority):
+        """Room for one more announcement (10 #16)?  ``priority`` 0 = spree
+        ended, 1 = a low spree step, 2 = the rest: the lower ones stop first."""
+        if self._chat_budget <= 0:
+            return True
+        now = time.monotonic()
+        self._said_times = [t for t in self._said_times if now - t < self.CHAT_WINDOW]
+        room = {0: max(1, self._chat_budget - 2),
+                1: max(1, self._chat_budget - 1)}.get(priority, self._chat_budget)
+        return len(self._said_times) < room
+
+    def _note_said(self):
+        self._said_times.append(time.monotonic())
+
+    def _say(self, tag, lines, context, first=None, priority=2):
         """Say one of ``lines`` (filled, may hold colour codes) to everyone.
         Through the helper when it is loaded: colour, 118 characters, any server.
         Else admin CHAT SEND: colour + 118 on a long-chat server, the plain words
         within 59 on a stock one.  ``first``: the player the line is about, the
         first name tried for the helper's send."""
-        lines = [line for line in lines if line and line.strip()]
+        # A line of colour codes only is empty too (10 #11).
+        lines = [line for line in lines if line and chat_markup.visible(line).strip()]
         if not lines:
             return
         if manual_mode.held(context):           # the send-layer backstop (pattern 6)
+            return
+        if not self._within_budget(priority):
+            self.log_text.append(
+                f"[{time.strftime('%H:%M:%S')}] {tag} not said: {len(self._said_times)} "
+                f"announcements in the last {self.CHAT_WINDOW:.0f} s "
+                f"(limit {self._chat_budget}): {chat_markup.visible(lines[0])}")
             return
         if self._helper_ready():
             text = announce_lines.choose(lines, announce_lines.HELPER_LIMIT, True, self._lead_rng)
@@ -8291,10 +8915,12 @@ class SpreeTab(QWidget):
                 except Exception:
                     sent = False
                 if sent:
+                    self._note_said()
                     self.log_text.append(f"[{time.strftime('%H:%M:%S')}] {tag}: {chat_markup.visible(text)}")
                     wire_log(f"[SPREE] {tag} (helper, everyone): {text}")
                     return
         text = announce_lines.choose(lines, chat_limit(), extended_chat(), self._lead_rng)
+        self._note_said()
         # Already coloured and cut to fit by choose(): sent as it is.
         say_public(
             self, text, tone=chat_out.KEEP, context=context, about=first,
@@ -8311,14 +8937,10 @@ class SpreeTab(QWidget):
         self._announce_spree_end(name, kills)
 
     def _announce_spree_end(self, name, kills, killer=None):
-        """``killer``: who ended it, from the server's memory (None = look in
-        ``_recent_killers``, "" = nobody: suicide, team kill)."""
+        """``killer``: who ended it, from the server's memory (None / "" =
+        nobody known: the player list, a suicide, a team kill)."""
         if not self._spree_end_enabled or manual_mode.skip("Killing sprees"):
             return
-        if killer is None:
-            found = self._recent_killers.pop(name.strip().lower(), None)
-            if found and time.monotonic() - found[1] <= self.KILLER_KEEP_SECONDS:
-                killer = found[0]
         values = {"player": name, "kills": kills}
         colours = {"player": self._team_colour(name)}
         if killer and killer.strip().lower() != name.strip().lower():
@@ -8330,8 +8952,11 @@ class SpreeTab(QWidget):
             line = announce_lines.fill(announce_lines.auto_lead(self._spree_end_without),
                                        values, colours)
         if "{killer}" in line:                          # an edited second line asking for one
+            self.log_text.append(
+                f"[{time.strftime('%H:%M:%S')}] SPREE ENDED not said ({name}): the "
+                "'Otherwise' line asks for {killer}, and nobody ended this spree")
             return
-        self._say("SPREE ENDED", [line], "Announce spree ended", first=name)
+        self._say("SPREE ENDED", [line], "Announce spree ended", first=name, priority=0)
 
     def _start_end_watch(self, new_map):
         """Read kills from the server's memory while sprees or "spree ended" are
@@ -8349,7 +8974,7 @@ class SpreeTab(QWidget):
         self._end_timer.stop()
         self._feed.stop()
         self._set_feed_live(False)
-        self._recent_killers = {}
+        self._show_source()
 
     def _set_feed_live(self, live):
         """Switch who counts the sprees, carrying the streaks across by name."""
@@ -8363,12 +8988,18 @@ class SpreeTab(QWidget):
                     self._mem_streaks[name] = stat['streak']
             wire_log("[SPREE] sprees: reading kills from the server's memory")
         else:
+            counts = getattr(self._feed, 'last_counts', {}) or {}
             for stat in self._player_stats.values():
                 name = str(stat.get('name', '')).strip().lower()
                 stat['streak'] = self._mem_streaks.get(name, 0)
+                if name in counts:
+                    # The list carries on from what the memory last saw, not
+                    # from its own older count: those kills are counted (10 #6).
+                    stat['kills'], stat['deaths'] = counts[name]
             wire_log(f"[SPREE] sprees: server memory not readable ({self._feed.status}) "
                      "- the player list counts them")
         self._feed_live = live
+        self._show_source()
 
     def _feed_tick(self):
         """Twice a second while sprees or "spree ended" are on: every kill and
@@ -8376,30 +9007,73 @@ class SpreeTab(QWidget):
         if not self._spree_end_enabled and not self._spree_enabled:
             self._stop_end_watch()
             return
-        events = self._feed.poll(skip=self._restoring)
+        # No 'skip' here: Keep Stats' restored() rebases the memory readers
+        # themselves, so a player's real kills in those 12 s count (10 #20).
+        events = self._feed.poll()
         self._set_feed_live(events is not None)
-        for event in events or []:
-            self._feed_event(event)
+        if events:
+            self._feed_events(events)
 
     def _feed_event(self, event):
-        if event.kind == "reset":
-            self._mem_streaks = {}
-            return
-        key = event.name.strip().lower()
-        if not key:
-            return
-        if event.kind == "kill":
-            old = self._mem_streaks.get(key, 0)
-            self._mem_streaks[key] = old + 1
-            self._announce_spree(event.name, old, old + 1)
-        elif event.kind == "death":
-            ended = self._mem_streaks.pop(key, 0)
-            if self._spree_end_enabled and ended >= self._spree_end_min:
-                killer = event.other or ""
-                wire_log(f"[SPREE] from memory: {event.name} died on a {ended} streak"
-                         + (f", killed by {killer}" if killer else "")
-                         + (f" (frame {event.clock})" if event.clock is not None else ""))
-                self._announce_spree_end(event.name, ended, killer)
+        self._feed_events([event])
+
+    def _feed_events(self, events):
+        """One read's events (10 #8): several kills by one player in the same
+        read say only the highest step they crossed, and more than
+        MAX_KILLS_PER_READ in half a second are not believed."""
+        gains = {}
+        for event in events:
+            if event.kind == "kill" and event.name.strip():
+                key = event.name.strip().lower()
+                gains[key] = gains.get(key, 0) + 1
+        doubted = {key for key, count in gains.items() if count > self.MAX_KILLS_PER_READ}
+        for key in doubted:
+            moment = time.monotonic()
+            if moment - self._jump_noted.get(key, float("-inf")) >= 60:
+                self._jump_noted[key] = moment
+                text = (f"{key}: {gains[key]} kills in one half-second read - not believed, "
+                        "not counted for sprees")
+                wire_log(f"[SPREE] {text}")
+                self.log_text.append(f"[{time.strftime('%H:%M:%S')}] {text}")
+        runs = {}                                       # key -> (name, streak before this read's kills)
+
+        def flush(key):
+            if key in runs:
+                name, before = runs.pop(key)
+                self._announce_spree(name, before, self._mem_streaks.get(key, 0))
+
+        for event in events:
+            if event.kind == "reset":
+                runs.clear()
+                self._mem_streaks = {}
+                if getattr(event, "other", "") == "round over":
+                    self._latch_round_over = True       # a new round follows (10 #3)
+                continue
+            key = event.name.strip().lower()
+            if not key:
+                continue
+            if event.kind == "kill":
+                if key in doubted:
+                    continue
+                runs.setdefault(key, (event.name, self._mem_streaks.get(key, 0)))
+                self._mem_streaks[key] = self._mem_streaks.get(key, 0) + 1
+            elif event.kind == "left":
+                runs.pop(key, None)
+                self._mem_streaks.pop(key, None)        # silently: he left (10 #7)
+            elif event.kind == "death":
+                flush(key)
+                self._feed_death(event, key)
+        for key in list(runs):
+            flush(key)
+
+    def _feed_death(self, event, key):
+        ended = self._mem_streaks.pop(key, 0)
+        if self._spree_end_enabled and ended >= self._spree_end_min:
+            killer = event.other or ""
+            wire_log(f"[SPREE] from memory: {event.name} died on a {ended} streak"
+                     + (f", killed by {killer}" if killer else "")
+                     + (f" (frame {event.clock})" if event.clock is not None else ""))
+            self._announce_spree_end(event.name, ended, killer)
 
     def _announce_first_blood(self, name):
         """First blood to ``name`` (from the server's memory or the player list)."""
@@ -8445,12 +9119,28 @@ class SpreeTab(QWidget):
         )
 
     def _first_blood_failed(self, reason="", name=""):
-        # Not said: first blood stays due and waits for the next kill, as
-        # designed (test_a_failed_send_from_memory_waits_for_the_next_kill).  An
-        # accented name no longer fails here (wire_text), which was 10 #1.
+        """Not said.  It is never handed to the next killer (10 #1): a lost
+        link tries once more for the same player; anything else ends first
+        blood for this round."""
         self._first_blood_pending = False
+        self._first_blood_ready = False
+        reason = str(reason)
+        if connection_trouble(reason) and not self._fb_retried:
+            self._fb_retried = True
+            round_now = self._round
+            schedule_once(self, self.FIRST_BLOOD_RETRY_MS,
+                          lambda: self._retry_first_blood(name, round_now))
+            what = f"tried again for {name} in {self.FIRST_BLOOD_RETRY_MS // 1000} s"
+        else:
+            self._remember_first_blood(name)
+            what = "not given to anyone else this round"
         self.log_text.append(
-            f"[{time.strftime('%H:%M:%S')}] FIRST BLOOD not sent ({name}): {reason}")
+            f"[{time.strftime('%H:%M:%S')}] FIRST BLOOD not sent ({name}): {reason} - {what}")
+
+    def _retry_first_blood(self, name, round_id):
+        if round_id != self._round or not self._first_blood_enabled:
+            return                                      # a new round since: it is due afresh
+        self._announce_first_blood(name)
 
 
 
@@ -14398,6 +15088,8 @@ class MainWindow(QMainWindow):
         self.messages_tab.private_welcome.send_private = (
             lambda name, text: self._helper_line(
                 name, text, chat_out.WELCOME, context="Private welcome"))
+        self.messages_tab.private_welcome.why_not_sent = (
+            lambda: getattr(self, "private_problem", ""))
         self.messages_tab.private_welcome.helper_ready = self.rank_tone.ready
         # Any tab can send one player a private line the same way (through the server).
         # Sent exactly as written and never held: the phone's private line (typed by
@@ -14408,8 +15100,11 @@ class MainWindow(QMainWindow):
         self.server._private_line_ready = self.rank_tone.ready
         # Killing sprees, spree ended and lead lines: to everyone through the same
         # helper, in colour, 118 characters on any server (Dale 2026-11-29).
+        # Folded to what the game can show like every other helper line (a
+        # typed curly apostrophe arrived as '?', 10 #11); the tab holds its own
+        # lines in Manual mode before this.
         self.spree_tab.broadcast_line = lambda name, text: self.rank_tone.queue_line(
-            name, text, tone=-1, everyone=True)
+            name, wire_text.fold(text), tone=-1, everyone=True)
         self.spree_tab.broadcast_ready = self.rank_tone.ready
         # Every other public line (app.say_public) goes the same way when it fits
         # one helper line (review 2026-12-15 pattern 3).
@@ -14650,14 +15345,20 @@ class MainWindow(QMainWindow):
         when it has none of its own (``chat_out.KEEP`` = as written), folded to
         what the game can show, and held in Manual mode like any automatic
         line unless ``exempt`` (review 2026-12-15 patterns 3, 6, 10).  False =
-        not sent (the caller says so or falls back)."""
+        not sent (the caller says so or falls back; ``private_problem`` says
+        why in plain words, 09 #14)."""
         if manual_mode.held(context, exempt=exempt):
+            self.private_problem = "held: Manual mode"
             return False
         helper = getattr(self, "rank_tone", None)
         if helper is None:
+            self.private_problem = "the private-line helper could not start (see the Server tab)"
             return False
         line = wire_text.fold(chat_out.coloured(text, tone))
-        return bool(helper.queue_line(name, line, tone=-1, everyone=everyone))
+        sent = bool(helper.queue_line(name, line, tone=-1, everyone=everyone))
+        self.private_problem = "" if sent else (
+            getattr(helper, "last_problem", "") or "the private-line helper did not take it")
+        return sent
 
     # ---- Manual mode ----------------------------------------------------
     def _manual_mode_before_connect(self, host, port):
