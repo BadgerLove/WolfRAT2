@@ -17,13 +17,18 @@ const OLD_STORE_KEYS = ['wolfauth', 'wolftoken', 'wolfuser'];
 const QUICK_STORE_KEY = 'wolfquick';
 const SEEN_STORE_KEY = 'wolfseen';    // the newest alert id this phone has seen
 const EVENTS_KEEP = 100;
-const FIRST_JOINS_MAX = 5;
+const FIRST_JOINS_MAX = 10;           // the server says its own (pushInfo.first_joins_max)
 const BUSY_STEP_MIN = 2;              // "Getting busier" at every N players on
 const BUSY_STEP_MAX = 50;
 const PAIR_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const PAIR_LENGTH = 6;
 const DEFAULT_CHAT_MAX = 51;          // stock 59-character line less "[ADMIN] "
-const PRIVATE_MAX = 118;              // one private line
+const PRIVATE_MAX = 110;              // one private line (118) less "[ADMIN] ": state.private_max
+const DEFAULT_WORDS_MAX = 22;         // 23 words a chat line, [ADMIN] is one: state.chat_words_max
+const COMMAND_MAX = 400;              // a typed !command is never posted in chat
+const API_TIMEOUT_MS = 15000;         // a request that hangs gives up (15-web-admin 16)
+const SILENT_MS = 40000;              // no word from WolfRAT this long: the link is dead (heartbeat 30 s)
+const WS_CLOSE_REPLACED = 4002;       // the same phone opened WolfRAT again elsewhere
 const RECONNECT_MIN_MS = 2000;
 const RECONNECT_MAX_MS = 15000;
 const TOAST_MS = 7000;
@@ -76,16 +81,24 @@ const COMMANDS = [
     ['!mod', '<player> [rank]', 'Give a player on the server a rank'],
     ['!unmod', '<player>', "Take a moderator's rank away"],
     ['!stats', '<player>', 'Career line for a player'],
-    ['!storm', '[minutes]', 'Storm now'],
-    ['!rain', '[minutes]', 'Rain now'],
-    ['!snow', '[minutes]', 'Snow now'],
-    ['!fog', '[minutes]', 'Fog now'],
-    ['!clear', '[minutes]', "Dry sky, then the map's own"],
-    ['!quake', '[1-40]', 'Earthquake for some seconds'],
-    ['!lightning', '[far]', 'One flash of lightning'],
-    ['!weather', 'on | off | status', 'Changing weather'],
-    ['!sky', '<scene> | off | list', 'Sky scene'],
+    // the 4th item: the feature the command needs (15-web-admin 25: hidden without it)
+    ['!storm', '[minutes]', 'Storm now', 'weather'],
+    ['!rain', '[minutes]', 'Rain now', 'weather'],
+    ['!snow', '[minutes]', 'Snow now', 'weather'],
+    ['!fog', '[minutes]', 'Fog now', 'weather'],
+    ['!clear', '[minutes]', "Dry sky, then the map's own", 'weather'],
+    ['!quake', '[1-40]', 'Earthquake for some seconds', 'weather'],
+    ['!lightning', '[far]', 'One flash of lightning', 'weather'],
+    ['!weather', 'on | off | status', 'Changing weather', 'weather'],
+    ['!sky', '<scene> | off | list', 'Sky scene', 'sky'],
 ];
+
+/** A command this WolfRAT can run (before the first state: all of them). */
+function commandOffered(command) {
+    const need = command && command[3];
+    if (!need || !lastState || typeof features !== 'object' || !features) return true;
+    return !!features[need];
+}
 const TEAM_NAMES = {1: 'Joint Ops', 2: 'Rebels'};
 const SCREENS = ['now', 'players', 'chat', 'maps', 'more', 'weather', 'sky', 'lagcomp', 'notify', 'help'];
 const SUBPAGES = {weather: 'more', sky: 'more', lagcomp: 'more', notify: 'more', help: 'more'};
@@ -161,6 +174,11 @@ let currentPlayers = [];
 let currentMissions = [];
 let currentChat = [];
 let pendingChatTexts = [];
+let chatSending = false;               // Send pressed: the next press waits for the answer
+let chatSendTimer = null;
+let playerActing = false;              // a Warn / Kick from the player sheet is on its way
+let socketFails = 0;                   // sockets in a row that never got in
+let lastHeard = 0;                     // when WolfRAT last said anything on the socket
 let operationResultTimer = null;
 let currentScreen = '';
 let subPushed = false;
@@ -487,6 +505,9 @@ async function api(path, options = {}) {
     const key = options.key || deviceKey;
     if (options.auth !== false && key) headers.Authorization = 'Bearer ' + key;
     let response;
+    // 15-web-admin 16: a dropped connection used to leave a button 'Working...' for ever
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), API_TIMEOUT_MS) : null;
     try {
         response = await fetch(path, {
             method: options.method || 'GET',
@@ -494,12 +515,17 @@ async function api(path, options = {}) {
             body: hasBody ? JSON.stringify(options.body) : undefined,
             cache: 'no-store',
             credentials: 'same-origin',
+            signal: controller ? controller.signal : undefined,
         });
     } catch (error) {
+        const timedOut = !!error && error.name === 'AbortError';
         return {
             ok: false, status: 0, retryAfter: null,
-            data: {error: error && error.message ? error.message : 'Connection error'},
+            data: {error: timedOut ? 'WolfRAT did not answer in time (it may still do it)'
+                : (error && error.message ? error.message : 'Connection error')},
         };
+    } finally {
+        if (timer) clearTimeout(timer);
     }
     let data;
     try {
@@ -723,7 +749,7 @@ function acceptSignin(res, how) {
         signinMessage(`That is not a pairing code. Type the ${PAIR_LENGTH} characters shown on the PC.`);
     } else if (status === 401 || status === 400) {
         signinMessage(how === 'pair'
-            ? 'That code is wrong or has run out. Press Pair a phone on the PC for a new one.'
+            ? 'That code is wrong or has run out. Type the code the PC shows now, or press Pair a phone on the PC.'
             : 'Wrong username or token.');
     } else if (status === 0) {
         signinMessage("Can't reach WolfRAT. Is it running, and is this phone on the same network?");
@@ -935,17 +961,27 @@ function scheduleReconnect(checkNow, reason) {
     const wait = reconnectDelay;
     reconnectDelay = Math.min(reconnectDelay * 2, RECONNECT_MAX_MS);
     if (checkNow) checkKey(reason);
-    reconnectTimer = setTimeout(async () => {
-        reconnectTimer = null;
-        if (!deviceKey) return;
-        const check = await checkKey();
-        if (check === 'signedout') return;
-        if (check === 'locked' || check === 'blocked') {
-            scheduleReconnect(false);
-            return;
-        }
-        connectWS();
-    }, wait);
+    reconnectTimer = setTimeout(reconnectNow, wait);
+}
+
+async function reconnectNow() {
+    reconnectTimer = null;
+    if (!deviceKey) return;
+    const check = await checkKey();
+    if (check === 'signedout') return;
+    if (check === 'locked' || check === 'blocked') {
+        scheduleReconnect(false);
+        return;
+    }
+    if (check === 'ok' && socketFails >= 2) {
+        // 15-web-admin 9: WolfRAT answers but live updates can't get through (a
+        // proxy without WebSocket, a strict network): show the app anyway; each try
+        // below refreshes it.
+        showApp();
+        setLinkState('down', 'Live updates are blocked on this network: the page '
+            + `refreshes every few seconds instead${ELLIPSIS}`);
+    }
+    connectWS();
 }
 
 function connectWS() {
@@ -956,16 +992,18 @@ function connectWS() {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     let socket;
     try {
-        socket = new WebSocket(`${proto}//${location.host}/ws?key=${encodeURIComponent(deviceKey)}`);
+        // No key in the address (15-web-admin 1: a proxy writes every address into
+        // its log): the key is the first message, sent when the socket opens.
+        socket = new WebSocket(`${proto}//${location.host}/ws`);
     } catch (error) {
         scheduleReconnect(false);
         return;
     }
     let opened = false;
     ws = socket;
-    socket.onopen = () => {
-        if (ws !== socket) return;
+    const signedIn = () => {
         opened = true;
+        socketFails = 0;
         reconnectDelay = RECONNECT_MIN_MS;
         setLinkState('open');
         showApp();
@@ -973,20 +1011,39 @@ function connectWS() {
         if (socketOpenedOnce && eventsSupported !== false) catchUpEvents();
         socketOpenedOnce = true;
     };
+    socket.onopen = () => {
+        if (ws !== socket) return;
+        lastHeard = Date.now();
+        try {
+            socket.send(JSON.stringify({type: 'auth', key: deviceKey}));
+        } catch (error) { /* onclose follows */ }
+    };
     socket.onmessage = event => {
         if (ws !== socket) return;
+        lastHeard = Date.now();
         let data;
         try {
             data = JSON.parse(event.data);
         } catch (error) {
             return;
         }
-        if (data && typeof data === 'object') handleWebSocketMessage(data);
+        if (!data || typeof data !== 'object') return;
+        if (!opened) signedIn();
+        if (data.type === 'auth_ok') return;
+        handleWebSocketMessage(data);
     };
     socket.onclose = event => {
         if (ws !== socket) return;
         ws = null;
         pendingChatTexts = [];
+        chatSendDone();
+        if (!opened) socketFails += 1;
+        if (event && event.code === WS_CLOSE_REPLACED) {
+            // this phone opened WolfRAT again in another tab: this one rests until
+            // it is looked at again (onWake)
+            setLinkState('down', 'WolfRAT is open on this phone in another tab or window.');
+            return;
+        }
         setLinkState('down');
         // 4001: the key stopped working (signed out, token changed, or no
         // internet access any more). Never got in: the same question. Ask the
@@ -1000,6 +1057,16 @@ function connectWS() {
 function onWake() {
     if (typeof document.visibilityState === 'string' && document.visibilityState !== 'visible') return;
     if (!deviceKey) return;
+    if (ws && ws.readyState === WS_OPEN && lastHeard && Date.now() - lastHeard > SILENT_MS) {
+        // 15-web-admin 17: a phone that slept may hold a socket that died meanwhile
+        // and still says open; nothing heard for longer than the heartbeat = dead.
+        const dead = ws;
+        ws = null;
+        try { dead.close(); } catch (error) { /* ignore */ }
+        pendingChatTexts = [];
+        chatSendDone();
+        setLinkState('down');
+    }
     if (ws && (ws.readyState === WS_CONNECTING || ws.readyState === WS_OPEN)) return;
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
@@ -1017,6 +1084,7 @@ function handleWebSocketMessage(data) {
         updateChat(Array.isArray(data.chat) ? data.chat : []);
     } else if (type === 'error' || type.endsWith('_result')) {
         const result = renderOperationResult(data);
+        if (type === 'chat_result') chatSendDone();
         if (type === 'chat_result' && pendingChatTexts.length) {
             const submitted = pendingChatTexts.shift();
             const input = $('chat-input');
@@ -1252,6 +1320,14 @@ function applyFeatures() {
     show('mp-change', !!features.set_next);
     show('help-pair', features.pairing !== false);
     if (!features.private_message && chatTarget) setChatTarget(null);
+    renderHelp();                          // only the commands this WolfRAT can run
+    show('players-ping-note', !!features.lag_comp);
+}
+
+/** 15-web-admin 24: the server's own limit for 'first players who join'. */
+function firstJoinsMax() {
+    const max = num(pushInfo && pushInfo.first_joins_max);
+    return max !== null && max > 0 ? max : FIRST_JOINS_MAX;
 }
 
 function playerCount() {
@@ -2441,10 +2517,14 @@ function refreshOpenSheet() {
 
 function playerAction(action, extra = {}) {
     if (!selectedPlayer) return Promise.resolve(null);
+    if (playerActing) return Promise.resolve(null);      // 15-web-admin 10: Warn / Kick once
+    playerActing = true;
     const target = {...selectedPlayer};
     const body = {pid: target.pid, name: target.name, action, ...extra};
     const word = ACTION_WORDS[action] || action;
-    return submitHttpOperation('/api/player/action', body, {label: `${word} ${target.name}`}).then(result => {
+    return submitHttpOperation('/api/player/action', body, {label: `${word} ${target.name}`}).finally(() => {
+        playerActing = false;
+    }).then(result => {
         if (
             isDone(result)
             && selectedPlayer
@@ -2624,25 +2704,71 @@ function setChatFilter(value) {
 }
 
 function chatMax() {
-    if (chatTarget) return PRIVATE_MAX;
+    if (chatTarget) {
+        // 15-web-admin 11: what the server really takes (118 less "[ADMIN] ")
+        const priv = num(lastState && lastState.private_max);
+        return priv !== null && priv > 0 ? priv : PRIVATE_MAX;
+    }
     const max = num(lastState && lastState.chat_max);
     return max !== null && max > 0 ? max : DEFAULT_CHAT_MAX;
+}
+
+function wordsMax() {
+    const max = num(lastState && lastState.chat_words_max);
+    return max !== null && max > 0 ? max : DEFAULT_WORDS_MAX;
+}
+
+function typingCommand(input) {
+    return !chatTarget && String((input && input.value) || '').trim().indexOf('!') === 0;
 }
 
 function updateCounter() {
     const input = $('chat-input');
     const count = $('chat-count');
     if (!input || !count) return;
+    const text = String(input.value || '');
+    const length = text.length;
+    if (typingCommand(input)) {
+        // 15-web-admin 13: a !command is never posted in chat: no chat limit on it
+        input.maxLength = COMMAND_MAX;
+        count.textContent = `${length}`;
+        count.className = 'cnt num';
+        return;
+    }
     const max = chatMax();
-    const length = String(input.value || '').length;
+    input.maxLength = max;
     count.textContent = `${length}/${max}`;
-    count.className = 'cnt num' + (length >= max ? ' bad' : length >= max - 8 ? ' warn' : '');
+    let bad = length >= max;
+    if (!chatTarget) {
+        // 15-web-admin 12: the 23-words-a-line limit too ([ADMIN] is one of them)
+        const words = text.split(/\s+/).filter(Boolean).length;
+        if (words > wordsMax()) {
+            count.textContent = `${length}/${max}${DOT}${words}/${wordsMax()} words`;
+            bad = true;
+        }
+    }
+    count.className = 'cnt num' + (bad ? ' bad' : length >= max - 8 ? ' warn' : '');
 }
 
 function updateComposerLimit() {
-    const input = $('chat-input');
-    if (input) input.maxLength = chatMax();
     updateCounter();
+}
+
+/** The answer to a Send came (or the link went): Send works again. */
+function chatSendDone() {
+    chatSending = false;
+    clearTimeout(chatSendTimer);
+    chatSendTimer = null;
+    const button = $('chat-send');
+    if (button) button.disabled = false;
+}
+
+function chatSendStarted() {
+    chatSending = true;
+    const button = $('chat-send');
+    if (button) button.disabled = true;
+    clearTimeout(chatSendTimer);
+    chatSendTimer = setTimeout(chatSendDone, API_TIMEOUT_MS);   // never stuck
 }
 
 function markTargetGone() {
@@ -2700,21 +2826,24 @@ function sendPrivate(target, message) {
 function sendChat() {
     const input = $('chat-input');
     if (!input) return Promise.resolve(null);
+    // 15-web-admin 10: a double tap sent the line (or ran !next) twice
+    if (chatSending) return Promise.resolve(null);
     const tidy = tidyText(input.value);
     if (tidy !== input.value) input.value = tidy;
     const message = tidy.trim();
     if (!message) return Promise.resolve(null);
-    if (chatTarget) return sendPrivate(chatTarget, message);
+    chatSendStarted();
+    if (chatTarget) return sendPrivate(chatTarget, message).finally(chatSendDone);
     if (ws && ws.readyState === WS_OPEN) {
         pendingChatTexts.push(message);
         try {
             ws.send(JSON.stringify({type: 'chat', message}));
-            return Promise.resolve(null);
+            return Promise.resolve(null);             // chat_result ends it
         } catch (error) {
             pendingChatTexts.pop();
         }
     }
-    return sendChatHttp(message);
+    return sendChatHttp(message).finally(chatSendDone);
 }
 
 /** A !command from a button: the same path as typing it. */
@@ -2788,7 +2917,7 @@ function useCommand(command) {
 function openCommandPicker() {
     openSheet('commands', '<p class="sh-title">Commands</p>'
         + '<p class="sh-text">WolfRAT runs these as Web Admin; they are not posted in game chat.</p>'
-        + `<div class="picklist">${COMMANDS.map((c, i) => commandRowHtml(c, i, 'data-act="cmd" data-i')).join('')}</div>`, {
+        + `<div class="picklist">${COMMANDS.map((c, i) => (commandOffered(c) ? commandRowHtml(c, i, 'data-act="cmd" data-i') : '')).join('')}</div>`, {
         cmd: el => {
             const command = COMMANDS[Number(el.dataset.i)];
             closeSheet();
@@ -3538,7 +3667,7 @@ function renderNotify() {
     const minus = $('nt-minus');
     if (minus) minus.disabled = count === null || count <= 0 || stepBusy;
     const plus = $('nt-plus');
-    if (plus) plus.disabled = count === null || count >= FIRST_JOINS_MAX || stepBusy;
+    if (plus) plus.disabled = count === null || count >= firstJoinsMax() || stepBusy;
 
     // The "getting busier" step: only on a WolfRAT that has the alert.
     const step = busyStep();
@@ -3632,7 +3761,7 @@ function turnOffNotifications() {
 async function setFirstJoins(value) {
     const before = firstJoins();
     if (before === null || stepBusy) return null;
-    const n = Math.max(0, Math.min(FIRST_JOINS_MAX, Math.round(Number(value))));
+    const n = Math.max(0, Math.min(firstJoinsMax(), Math.round(Number(value))));
     if (!Number.isFinite(n) || n === before) return null;
     stepBusy = true;
     pushInfo = {...pushInfo, first_joins: n};
@@ -3942,7 +4071,7 @@ function setTuneMode(mode) {
 function renderHelp() {
     const el = $('help-cmds');
     if (!el) return;
-    el.innerHTML = COMMANDS.map((c, i) => commandRowHtml(c, i, 'data-usecmd')).join('');
+    el.innerHTML = COMMANDS.map((c, i) => (commandOffered(c) ? commandRowHtml(c, i, 'data-usecmd') : '')).join('');
 }
 
 // ---------------------------------------------------------- refresh button
@@ -4182,6 +4311,18 @@ function boot() {
         const input = $('pair-code');
         if (input) input.value = code;
         renderPairBoxes();
+        if (code.length === PAIR_LENGTH && deviceKey) {
+            // 15-web-admin 15: an old link on a phone that is already paired: it
+            // stays paired; the failure is a note, not the sign-in screen.
+            return pairWithCode(code).then(ok => {
+                if (ok || !deviceKey) return ok;
+                signinMessage('');
+                showConnecting();
+                connectWS();
+                showToast('That pairing link has been used or has run out. This phone is still paired.', 'info');
+                return true;
+            });
+        }
         if (code.length === PAIR_LENGTH) return pairWithCode(code);
         signinMessage('That pairing link is not complete. Type the code from the PC.');
         return Promise.resolve(false);

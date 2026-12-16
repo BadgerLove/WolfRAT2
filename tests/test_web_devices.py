@@ -21,6 +21,7 @@ from wolfrat.web_server import (
 )
 
 from tests.test_web_http_integration import FakeServerManager
+from tests.web_ws import ws_open  # noqa: E402
 
 GOOD = {"username": "operator", "token": "web-access-token"}
 CSP = (
@@ -97,25 +98,60 @@ async def test_the_access_token_opens_nothing_but_sign_in(rig):
         assert response.status == 401, path
     for query in ("token=web-access-token", "key=web-access-token"):
         response = await client.get(f"/ws?{query}")
-        assert response.status == 401
+        assert response.status == 400          # never upgraded (review 2026-12-15, 15-web-admin 1)
+    # the token as the socket's first message: refused like any wrong key
+    ws = await ws_open(client, "/ws", "web-access-token", expect_ok=False)
+    closing = await asyncio.wait_for(ws.receive(), timeout=3)
+    assert closing.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.CLOSING)
+    assert ws.close_code == web_server_module.WS_CLOSE_SIGNED_OUT
 
 
-async def test_the_key_in_the_query_string_works_on_ws_only(rig):
+async def test_the_key_never_rides_in_an_address(rig):
+    """Review 2026-12-15, 15-web-admin 1 (was 'the key in the query string works on ws
+    only'): a proxy writes every address into its log, so a key in one is a key in the
+    log. The socket takes it as its first message; an address with a key is refused."""
     _service, client = rig
     key = (await sign_in(client))["key"]
     assert (await client.get(f"/api/status?key={key}")).status == 401
     assert (await client.get(f"/api/status?token={key}")).status == 401
-    ws = await client.ws_connect(f"/ws?key={key}")
+    assert (await client.get(f"/ws?key={key}")).status == 400
+    ws = await ws_open(client, "/ws", key)
     assert (await ws.receive_json())["type"] == "state"
     await ws.close()
+
+
+async def test_a_socket_that_never_sends_its_key_gets_nothing(rig, monkeypatch):
+    monkeypatch.setattr(web_server_module, "WS_AUTH_SECONDS", 0.3)
+    _service, client = rig
+    ws = await client.ws_connect("/ws")
+    closing = await asyncio.wait_for(ws.receive(), timeout=3)   # no state before the key
+    assert closing.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.CLOSING)
+
+
+async def test_one_phone_keeps_at_most_four_connections(rig):
+    """15-web-admin 9: one phone (or a stolen key) could take all 32 and shut every
+    other phone out. The oldest of its own go instead."""
+    service, client = rig
+    key = (await sign_in(client))["key"]
+    other = (await sign_in(client))["key"]
+    mine = [await ws_open(client, "/ws", key) for _ in range(6)]
+    for ws in mine:
+        if not ws.closed:
+            await ws.receive_json()
+    open_mine = [info for info in service._ws_info.values()]
+    assert len(open_mine) == web_server_module.MAX_WS_PER_DEVICE
+    theirs = await ws_open(client, "/ws", other)
+    assert (await theirs.receive_json())["type"] == "state"
+    for ws in mine + [theirs]:
+        await ws.close()
 
 
 async def test_logout_ends_this_key_and_its_connections(rig):
     service, client = rig
     mine = await sign_in(client)
     other = await sign_in(client)
-    my_socket = await client.ws_connect(f"/ws?key={mine['key']}")
-    other_socket = await client.ws_connect(f"/ws?key={other['key']}")
+    my_socket = await ws_open(client, "/ws", mine['key'])
+    other_socket = await ws_open(client, "/ws", other['key'])
     await my_socket.receive_json()
     await other_socket.receive_json()
 
@@ -136,7 +172,7 @@ async def test_device_list_and_signing_out_another_device(rig):
     service, client = rig
     mine = await sign_in(client, device_name="Phone A")
     other = await sign_in(client, device_name="Phone B")
-    other_socket = await client.ws_connect(f"/ws?key={other['key']}")
+    other_socket = await ws_open(client, "/ws", other['key'])
     await other_socket.receive_json()
 
     listing = await (await client.get("/api/devices", headers=bearer(mine["key"]))).json()
@@ -167,7 +203,7 @@ async def test_device_list_and_signing_out_another_device(rig):
 async def test_desktop_sign_out_closes_that_phones_socket_on_its_next_message(rig):
     service, client = rig
     phone = await sign_in(client)
-    ws = await client.ws_connect(f"/ws?key={phone['key']}")
+    ws = await ws_open(client, "/ws", phone['key'])
     await ws.receive_json()
     assert service.sign_out_device(phone["device_id"]) is True
     await ws.send_json({"type": "chat", "message": "hello"})
@@ -281,18 +317,28 @@ async def test_an_expired_or_cancelled_code_is_refused(rig):
 
 
 async def test_wrong_codes_count_with_the_login_lockout(rig):
+    """Review 2026-12-15, 15-web-admin 3 (replaces 'the right code still works while
+    the address is locked', which left the lock-out nothing to do for a 6-letter code):
+    a wrong code uses the shown one up, and a locked address can't try codes at all."""
     service, client = rig
     code, _expires = service.start_pairing()
     wrong = [c * 6 for c in PAIR_ALPHABET if c * 6 != code][:5]
+    first = await client.post("/api/pair", json={"code": wrong[0]})
+    assert first.status == 401
+    assert service.pairing_code() is None and service.pair_code_spent() is True
+    assert service.pair_code_spent() is False                  # told once
+    assert (await client.post("/api/pair", json={"code": code})).status == 401   # used up
     statuses = [
-        (await client.post("/api/pair", json={"code": guess})).status for guess in wrong
+        (await client.post("/api/pair", json={"code": guess})).status for guess in wrong[1:4]
     ]
-    assert statuses == [401, 401, 401, 401, 429]
+    assert statuses == [401, 401, 429]
     locked = await client.post("/api/auth", json={"username": "operator", "token": "nope"})
     assert locked.status == 429
     assert "Retry-After" in locked.headers
-    # The right code still works while the address is locked.
-    assert (await client.post("/api/pair", json={"code": code})).status == 200
+    # A new code shown on the PC does not help a locked address.
+    code, _expires = service.start_pairing()
+    assert (await client.post("/api/pair", json={"code": code})).status == 429
+    assert service.pairing_code() is not None                  # and it was not used up
 
 
 async def test_a_malformed_code_is_a_400_and_not_counted(rig):
@@ -364,9 +410,9 @@ async def test_turning_internet_off_closes_internet_sockets_only(rig, monkeypatc
     service, client = rig
     service.allow_internet = True
     key = (await sign_in(client))["key"]
-    local_ws = await client.ws_connect(f"/ws?key={key}")
+    local_ws = await ws_open(client, "/ws", key)
     await local_ws.receive_json()
-    internet_ws = await client.ws_connect(f"/ws?key={key}")
+    internet_ws = await ws_open(client, "/ws", key)
     await internet_ws.receive_json()
     # Make the second connection look like it came from the internet.
     with service._ws_lock:
@@ -391,10 +437,16 @@ async def test_the_internet_address_is_learned_from_signed_in_phones_only(rig, m
     await client.get("/api/status", headers={**bearer("wrong"), "Host": "evil.example:8070"})
     assert service.internet_address is None
 
+    # Review 2026-12-15, 15-web-admin 6: a plain request's Host is whatever the visitor
+    # typed: never learned (it pointed the 'Away from home' QR code anywhere).
     await client.get("/api/status", headers={**bearer(key), "Host": "203.0.113.7:8070"})
-    assert service.internet_address == "203.0.113.7:8070"
-    await client.get("/api/status", headers={**bearer(key), "Host": "bad host/<x>"})
-    assert service.internet_address == "203.0.113.7:8070"
+    assert service.internet_address is None
+    # https that a proxy on this PC vouches for: learned
+    https = {"X-Forwarded-Proto": "https", "X-Forwarded-For": "203.0.113.9"}
+    await client.get("/api/status", headers={**bearer(key), **https, "Host": "wolfrat.example.com"})
+    assert service.internet_address == "https://wolfrat.example.com"
+    await client.get("/api/status", headers={**bearer(key), **https, "Host": "bad host/<x>"})
+    assert service.internet_address == "https://wolfrat.example.com"
 
 
 # --- headers, static files, limits --------------------------------------------
@@ -427,7 +479,7 @@ async def test_every_response_carries_the_security_headers(rig):
 async def test_the_websocket_handshake_carries_the_headers_too(rig):
     _service, client = rig
     key = (await sign_in(client))["key"]
-    ws = await client.ws_connect(f"/ws?key={key}")
+    ws = await ws_open(client, "/ws", key)
     assert ws._response.headers["X-Frame-Options"] == "DENY"
     assert ws._response.headers["Content-Security-Policy"] == CSP
     await ws.close()
@@ -487,6 +539,13 @@ async def test_every_route_but_the_page_and_sign_in_needs_a_key(rig):
         path = route.resource.canonical
         if path in public or route.method == "HEAD":
             continue
+        if path == "/ws":
+            # the key is the socket's first message: no upgrade, nothing; no key, closed
+            assert (await client.get("/ws")).status == 400
+            ws = await ws_open(client, "/ws", "", expect_ok=False)
+            closing = await asyncio.wait_for(ws.receive(), timeout=3)
+            assert closing.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.CLOSING)
+            continue
         response = await client.request(route.method, path)
         assert response.status == 401, (route.method, path)
 
@@ -505,7 +564,7 @@ def test_a_push_asked_for_inside_the_second_still_goes_out():
 
     async def scenario():
         async with ClientSession() as session:
-            ws = await session.ws_connect(f"http://127.0.0.1:{port}/ws?key={key}")
+            ws = await ws_open(session, f"http://127.0.0.1:{port}/ws", key)
             assert (await ws.receive_json())["type"] == "state"
             service.broadcast_state()
             first = await asyncio.wait_for(ws.receive_json(), timeout=3)

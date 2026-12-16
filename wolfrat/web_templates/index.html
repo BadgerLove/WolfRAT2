@@ -178,7 +178,7 @@
   <div id="pl-chips" class="chips"></div>
   <div id="pl-find" class="search hide"><svg class="i sm"><use href="#search"/></svg><input id="pl-find-input" type="search" placeholder="Find a player" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="Find a player"></div>
   <div id="plist" class="list"></div>
-  <p class="note center">Tap a player for messages, swaps, kicks and bans. Ping colours match the lag compensation bands (under 80, 80&ndash;149, 150+).</p>
+  <p class="note center">Tap a player for messages, swaps, kicks and bans.<span id="players-ping-note" class="hide"> Ping colours match the lag compensation bands (under 80, 80&ndash;149, 150+).</span></p>
 </section>
 
 <!-- ================= CHAT ================= -->
@@ -343,8 +343,7 @@
       <button id="nt-test" class="btn wide hide" type="button">Send a test</button>
       <button id="nt-off" class="btn wide hide" type="button">Turn off</button>
     </div>
-    <p id="nt-note" class="note hide"></p>
-  </div>
+      </div>
   <div id="nt-prefs" class="hide">
     <div class="sechead"><span class="ov">What this phone hears about</span></div>
     <div id="nt-rows" class="list"></div>
