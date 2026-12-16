@@ -365,15 +365,23 @@ def test_grass_that_cannot_be_read_is_greyed_not_nothing_to_build(qapp, tmp_path
     assert "something else" in panel.notes["grass"].text()
 
 
-def test_vehicle_v2_says_it_is_not_yet_proven(qapp, tmp_path):
-    """01-server 25: public note 02, 'Version 2 ... in-game test owed'."""
+HEDGES = ("not yet proven", "not yet tested", "untested", "not proven", "experimental",
+          "test server first", "not yet in a real game")
+
+
+def test_the_patches_show_their_plain_names(qapp, tmp_path):
+    """Dale 2026-12-16, 'take it out': no '(not yet proven in game)' label or
+    hedging tooltip; the description of what the patch does stays."""
     from wolfrat.client_patcher_panel import ClientPatcherPanel
     panel = ClientPatcherPanel(None)
     panel.choose(game(tmp_path))
     vehicle = panel.boxes["vehicle"]
-    assert "not yet proven in game" in vehicle.text() and "not yet tested" in vehicle.toolTip()
-    assert vehicle.isChecked()                     # default unchanged: listed for Dale instead
-    assert "not yet proven" not in panel.boxes["laa"].text()
+    assert vehicle.text().startswith("Vehicle weapon fix")
+    assert "gives you back the weapon you were holding" in panel.notes["vehicle"].text()
+    assert vehicle.isChecked()                     # default unchanged
+    for key, box in panel.boxes.items():
+        words = (box.text() + " " + box.toolTip() + " " + panel.notes[key].text()).lower()
+        assert not any(h in words for h in HEDGES), key
 
 
 def test_old_2gb_values_on_a_client(qapp, tmp_path):

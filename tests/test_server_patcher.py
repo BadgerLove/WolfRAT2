@@ -842,14 +842,22 @@ def test_lock_16_is_not_a_warning_and_nothing_built_says_so(qapp, tmp_path):
     assert "To swap it in" not in panel.result_lbl.text()
 
 
-def test_untested_patches_say_so(qapp, tmp_path):
-    """01-server 25: public notes 19-22 say 'not yet tested in game'."""
-    from wolfrat.server_patcher_panel import UNPROVEN, ServerPatcherPanel
+def test_the_patches_show_their_plain_names(qapp, tmp_path):
+    """Dale 2026-12-16, 'take it out': no '(not yet proven in game)' label or
+    hedging tooltip on any patch; the useful descriptions stay."""
+    from wolfrat import server_patcher as P
+    from wolfrat.server_patcher_panel import ServerPatcherPanel
     panel = ServerPatcherPanel(lambda: server(tmp_path))
-    for box in (panel.claymore_box, panel.mine_box, panel.revive_box, panel.fp_box):
-        assert UNPROVEN.strip() in box.text() and "not yet tested" in box.toolTip()
-    for box in (panel.kill_box, panel.laa_box, panel.fps_box):
-        assert UNPROVEN.strip() not in box.text()
+    hedges = ("not yet proven", "not yet tested", "untested", "not proven", "experimental",
+              "test server first")
+    assert panel.claymore_box.text().startswith(P.KEEP_WORDS["claymore"])
+    assert panel.revive_box.text().startswith(P.REVIVE_WORDS)
+    assert panel.fp_box.text().startswith(P.FP_WORDS)
+    assert "Players need nothing." in panel.fp_box.toolTip()
+    for box in (panel.claymore_box, panel.mine_box, panel.revive_box, panel.fp_box,
+                panel.kill_box, panel.laa_box, panel.fps_box):
+        words = (box.text() + " " + box.toolTip()).lower()
+        assert not any(h in words for h in hedges), box.text()
 
 
 def test_old_2gb_values_can_be_put_back_on_request(qapp, tmp_path):

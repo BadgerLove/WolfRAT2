@@ -18,8 +18,8 @@ from wolfrat import safe_store
 from wolfrat import server_patches as sp
 from wolfrat.protocol import wire_log
 from wolfrat.server_patcher import PatchError
-from wolfrat.server_patcher_panel import (_NOTE, _TEXT, _WARN, CANNOT_TELL_TIP, STEAM_NOTE, UNPROVEN,
-                                          UNPROVEN_TIP, _doc, _note)
+from wolfrat.server_patcher_panel import (_NOTE, _TEXT, _WARN, CANNOT_TELL_TIP, STEAM_NOTE,
+                                          _doc, _note)
 
 INTRO = ("For players: pick your game's exe (whatever it is called). WolfRAT writes a patched "
          "copy beside it and never changes the one you picked.")
@@ -29,11 +29,9 @@ NOT_KNOWN = "WolfRAT does not recognise this exe, so it will not patch it."
 TICKS = (   # key, label, doc page, what it does
     ("laa", "4 GB fix (Large Address Aware)", "05-large-address-aware.md",
      "Lets the game use up to 4 GB of memory on 64-bit Windows."),
-    # version 2 (the single player fix) is checked in an emulator, not yet in a game
-    # (public note 02 status line; review 2026-12-15, 01-server 25)
-    ("vehicle", "Vehicle weapon fix" + UNPROVEN, "02-vehicle-weapon-restore.md",
+    ("vehicle", "Vehicle weapon fix", "02-vehicle-weapon-restore.md",
      "Getting out of a vehicle gives you back the weapon you were holding, not the one you "
-     "last died with. This version is checked against the game's code, not yet in a real game."),
+     "last died with."),
     ("spectator", "Spectator mode 2", "13-spectator-hud-client.md",
      "When spectating: chat, blue/red name tags and a health bar over every player, and T/Y "
      "chat works. Your chat only reaches players on servers with the spectator chat patch. "
@@ -93,8 +91,6 @@ class ClientPatcherPanel(QWidget):
             note = _note(what)
             box.addWidget(note)
             self.boxes[key], self.notes[key] = check, note
-        if "vehicle" in self.boxes:
-            self.boxes["vehicle"].setToolTip(UNPROVEN_TIP)
         # the withdrawn '2 GB' patch (public note 04): only on an exe that carries it
         row = QHBoxLayout()
         self.old_2gb_box = QCheckBox("Put back the old '2 GB' patch's values")

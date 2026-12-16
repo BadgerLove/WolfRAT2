@@ -25,11 +25,8 @@ FPS_TEXT = "Frame rate lock (~125 FPS)"
 SPAWN_TEXT = "Spawn protection set in game.cfg"
 FPS_NOTE = ("Set lock_framerate = 7 in game.cfg (with the server stopped). Without it the "
             "server runs one CPU core at 100%.")
-# Patches checked against the game code or in an emulator, not yet in a real game
-# (public notes 19, 20, 21, 22 status lines; review 2026-12-15, 01-server 25).
-UNPROVEN = "  (not yet proven in game)"
-UNPROVEN_TIP = ("Checked against the game's code, but not yet tested in a real game. "
-                "Try it on a test server first.")
+# Each patch shows its plain name (Dale 2026-12-16, "take it out": the
+# '(not yet proven in game)' labels and tooltips of review-1215 01-server 25 are gone).
 CANNOT_TELL_TIP = ("This exe has something else where this patch goes (patched another way, "
                    "or a build WolfRAT does not know), so WolfRAT leaves it alone.")
 NO_EXE_NOTE = "No exe to look at yet."
@@ -222,7 +219,7 @@ class ServerPatcherPanel(QWidget):
         self.fp_box = tick(P.FP_WORDS, "22-first-person-driver.md")
         self.fp_box.setToolTip("Makes mp_3rdperson_driver in game.cfg work. After swapping the exe "
                                "in, set mp_3rdperson_driver = 0 to lock first person in vehicles "
-                               "(1 = third person allowed). Players need nothing. " + UNPROVEN_TIP)
+                               "(1 = third person allowed). Players need nothing.")
         box.addWidget(_note("    then set mp_3rdperson_driver = 0 in game.cfg to lock it (1 = third person)"))
         # the withdrawn first version of patch 04: shown only on an exe that carries it
         self.old_2gb_box = tick("Put back the old '2 GB' patch's values", "04-memory-2gb.md")
@@ -434,24 +431,21 @@ class ServerPatcherPanel(QWidget):
         self._already(self.chat_box, "Long chat (118 characters)", chat)
         self.colour_box.setChecked(choice.chat_colour)
         self.colour_box.setEnabled(self.chat_box.isChecked() and state.long_chat is not None)
-        # the four patches not yet proven in a game say so (review 2026-12-15, 01-server 25)
         for box, device, have in ((self.claymore_box, "claymore", state.keep_claymores),
                                   (self.mine_box, "at_mine", state.keep_at_mines)):
             box.setChecked(choice.keep_claymores if device == "claymore" else choice.keep_at_mines)
-            self._already(box, P.KEEP_WORDS[device] + UNPROVEN, have)
-            if have is not None:
-                box.setToolTip(UNPROVEN_TIP)
+            self._already(box, P.KEEP_WORDS[device], have)
         self.revive_box.setChecked(choice.revive_fall)
-        self._already(self.revive_box, P.REVIVE_WORDS + UNPROVEN, state.revive_fall)
+        self._already(self.revive_box, P.REVIVE_WORDS, state.revive_fall)
         if state.revive_fall is not None:
             self.revive_box.setToolTip("Medics can revive a player whose body fell after death "
-                                       "(off a roof, or thrown by a blast). " + UNPROVEN_TIP)
+                                       "(off a roof, or thrown by a blast).")
         self.fp_box.setChecked(choice.first_person)
-        self._already(self.fp_box, P.FP_WORDS + UNPROVEN, state.first_person)
+        self._already(self.fp_box, P.FP_WORDS, state.first_person)
         if state.first_person is not None:
             self.fp_box.setToolTip("Makes mp_3rdperson_driver in game.cfg work. After swapping the exe "
                                    "in, set mp_3rdperson_driver = 0 to lock first person in vehicles "
-                                   "(1 = third person allowed). Players need nothing. " + UNPROVEN_TIP)
+                                   "(1 = third person allowed). Players need nothing.")
         # the withdrawn '2 GB' patch: only shown when this exe carries it, unticked
         # (review 2026-12-15, 01-server 26; whether to tick it by default is Dale's call)
         self.old_2gb_box.setVisible(bool(state.old_2gb))
