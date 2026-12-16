@@ -144,6 +144,7 @@ def test_expired_entries_drop_off_in_housekeeping(tmp_path):
     rig.tab.bans.add(br.BanEntry("name", "Troll", added_at=NOW, expires_at=NOW + 10))
     rig.now = NOW + 11
     rig.tab._clock_seen = (rig.now, __import__("time").monotonic())   # no clock jump seen
+    rig.tab._purge_paused_until = 0.0                # past the first half hour after start
     rig.tab._housekeeping()
     assert len(rig.tab.bans.entries) == 1           # ended, but kept a day (12-bans 3.14)
     assert rig.tab.bans.check("Troll", "", rig.now) is None             # and it lets him in

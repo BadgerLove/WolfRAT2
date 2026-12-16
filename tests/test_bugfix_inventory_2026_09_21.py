@@ -234,7 +234,7 @@ def test_a_failed_vote_pauses_votes_for_15_minutes(qtbot, tmp_path):
     for !vote': after a FAILED vote, the same 15-minute pause as after a
     passed skip, server-wide, kept across a WolfRAT restart (vote_pause.py).
     A passed vote does not pause.  The full chat-path tests are in
-    test_player_votes_1215.py."""
+    test_tabs_maps_1215.py."""
     tab, sent = _mods_tab(qtbot, tmp_path)
     pause_server = tab._pause_server()
     tab._vote_transition_succeeded()                       # passed: no pause
