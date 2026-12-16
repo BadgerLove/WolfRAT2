@@ -59,7 +59,7 @@ ZONES_EVERY = 5.0                  # how often the zones held are read for the t
 JOIN_KEEP = 60.0                   # how long a player counts as having just joined (joining())
 JOIN_GAP = 5.0                     # no look at the server for this long: who is on then did not just join
 COUNT_EVERY = 30.0                 # how often the "rounds kept" number in the status is counted again
-MIN_SALT = 16                      # bytes; a shorter scrambling key is replaced (an empty one scrambles nothing)
+MIN_SALT = 16                      # bytes; a shorter existing key is logged, never replaced
 RATER_WAIT = 2.0                   # seconds closing waits for a rating run (it has its own connection)
 DAMAGED_RETRY = 1.0                # a damaged records file has been put aside: open the new one at once
 
@@ -622,22 +622,16 @@ class MatchCollector:
         return True
 
     def _salt(self) -> bytes:
-        """The key that scrambles the addresses.  One shorter than MIN_SALT bytes (an empty file
-        from a crash at the very first start scrambles nothing at all) is kept aside and a new
-        one made; names first seen before then are no longer matched by network to new ones."""
+        """The key that scrambles the addresses.  A new install gets a long one (load_salt).
+        An existing key is NEVER replaced, short or not (review-1215 verify, Wendy's decision):
+        a new key would change every scrambled address, so linked names and the global
+        hub's address matching would no longer find the players seen before."""
         salt = load_salt(self._folder)
-        if len(salt) >= MIN_SALT:
-            return salt
-        path = os.path.join(self._folder, SALT_FILE)
-        try:
-            os.replace(path, path + '.short')
-        except OSError:
-            return salt
-        self._log('match records: the address scrambling key was %d bytes long, too short to hide '
-                  'anything; a new one has been made (the old one is %s.short)' % (len(salt), SALT_FILE))
-        self.notice = ("The key that scrambles players' addresses was too short, so WolfRAT made a new one. "
-                       "Names that joined before now are only linked by network to names that join again.")
-        return load_salt(self._folder)
+        if len(salt) < MIN_SALT:
+            self._log('match records: the address scrambling key is %d bytes long (a new install '
+                      'makes 32); it is kept as it is, so every address seen before still matches'
+                      % len(salt))
+        return salt
 
     def _set_aside(self, exc) -> bool:
         """The records file is broken (``exc``): move it, with its -wal / -shm files, to a dated
