@@ -48,11 +48,18 @@ def test_saved_and_loaded_and_bad_rows_dropped():
 
 
 def test_map_names_match_like_the_other_map_rules():
+    # review-1215 14-weather 4: a list saved under a map FILE matches that map
+    # only (case and extension ignored), never a look-alike or a loose name.
     plan = {SALFORD: steps((10, "fog"))}
     assert t.steps_for("TK-SulphurCreek.bms", plan)
-    assert t.steps_for("sulphurcreek", plan)
+    assert t.steps_for("tk-sulphurcreek", plan)
+    assert t.steps_for("sulphurcreek", plan) == []
+    assert t.steps_for("TK-SulphurCreek2.bms", plan) == []
     assert t.steps_for("TD-Adale.bms", plan) == []
     assert t.steps_for(None, plan) == []
+    # a name typed by hand still finds its one map
+    typed = {"sulphur creek": steps((10, "fog"))}
+    assert t.steps_for("TK-SulphurCreek.bms", typed, ["TK-SulphurCreek.bms", "TD-Adale.bms"])
 
 
 def test_runner_fires_once_catches_up_and_starts_over_on_a_new_map():

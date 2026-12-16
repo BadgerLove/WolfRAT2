@@ -571,21 +571,24 @@ class SkyPage(QWidget):
         self._fill_maps()
 
     def map_scene(self, map_name: Optional[str]) -> Optional[sky.Scene]:
+        """This map's sky: the rule saved under its exact name, or under a
+        typed name that fits only this map (weather_dynamic.rule_key).  A sky
+        set for MegaCity never shows on MegaCity2 (review-1215 14-weather 4)."""
         if not map_name or not self._map_rules:
             return None
-        rule = dyn.map_rule_for(map_name, self._map_rules)
-        return self.scene(rule) if rule in self._map_rules.values() else None
+        key = dyn.rule_key(map_name, list(self._map_rules), [f for f, _ in self._maps])
+        return self.scene(self._map_rules[key]) if key is not None else None
 
     def _fill_maps(self, *_):
         needle = self.map_search.text().strip()
         key = dyn.map_key(needle)
-        real = {dyn.map_key(f) for f, _ in self._maps}
+        real = {dyn.exact_name(f) for f, _ in self._maps}
         rows = [(typed, f"{typed}   (typed name)") for typed in sorted(self._map_rules)
-                if dyn.map_key(typed) not in real]
+                if dyn.exact_name(typed) not in real]
         rows += [(f, f if not t or t == f else f"{f}   -   {t}") for f, t in self._maps]
         shown = []
         for name, label in rows:
-            if key and key not in dyn.map_key(label) and dyn.map_rule_for(name, {needle: "x"}) != "x":
+            if key and key not in dyn.map_key(label) and not dyn.loose_match(needle, name):
                 continue
             scene = self.map_scene(name)
             shown.append((name, label, scene.label if scene else ""))
@@ -616,12 +619,20 @@ class SkyPage(QWidget):
                                   "the list).")
             return
         key = self.rule_combo.currentData()
+        still = []
         for name in names:
-            for existing in [k for k in self._map_rules if dyn.map_rule_for(name, {k: "x"}) == "x"]:
+            # only this map's own rule (exact name): a look-alike keeps its sky
+            for existing in dyn.same_map_keys(name, self._map_rules):
                 del self._map_rules[existing]
             if not clear and key:
                 self._map_rules[name] = key
+            elif self.map_scene(name) is not None:
+                still.append(name)
         self._fill_maps()
+        if still:
+            typed = dyn.rule_key(still[0], list(self._map_rules), [f for f, _ in self._maps])
+            self.map_hint.setText(f"{still[0]} still follows the typed name \"{typed}\". "
+                                  "Select that row and press Normal sky to stop it.")
         self._save()
 
     # ----------------------------------------------------------------- chat

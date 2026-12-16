@@ -869,7 +869,7 @@ class WeatherTab(QWidget):
             self.dynamic_page.set_lightning_text(text if config.lightning else "")
             info = controller.map_info()
             snow = weather_dynamic.is_snow_map(info.terrain, info.says_snow, config.snow_terrains)
-            rule = weather_dynamic.map_rule_for(map_name, config.map_rules)
+            rule = self.dynamic_page.rule_for(map_name)       # exact map (14 #4)
             if self.dynamic_page.show_current_map(map_name, info, snow, rule):
                 self._save()
             decision = self._dynamic.tick(
@@ -878,6 +878,7 @@ class WeatherTab(QWidget):
                 manual_active=self._schedule.active is not None,
                 sky_is_dry=reading.precip_percent < 2, sky_is_snow=reading.snow,
                 map_is_snow=snow if info.terrain else None,
+                known_maps=self.dynamic_page.known_maps(),
             )
             status = decision.status
             if self._dynamic.front is None and config.enabled and (
@@ -1103,7 +1104,8 @@ class WeatherTab(QWidget):
             wire_log(f"[WHISPER] could not add the private-reply lines to server.wac: {exc}")
             return
         if result != "unchanged":
-            wire_log(f"[WHISPER] private replies {result} in {folder}\server.wac - live from the next map")
+            wire_log(f"[WHISPER] private replies {result} in "
+                     f"{os.path.join(folder, 'server.wac')} - live from the next map")
 
     def link_state(self) -> server_link.LinkState:
         """What the Server tab's 'Link WolfRAT to the server' box shows."""

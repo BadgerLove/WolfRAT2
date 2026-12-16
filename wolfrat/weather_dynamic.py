@@ -16,6 +16,7 @@ minutes left opens the next map with five minutes of storm.
 from __future__ import annotations
 
 import difflib
+import functools
 import random
 import re
 from dataclasses import dataclass, field, replace
@@ -201,25 +202,81 @@ def map_key(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", text)
 
 
-def map_rule_for(map_name: Optional[str], rules: dict) -> str:
-    """Exact name first, then one name inside the other, then a close spelling."""
-    target = map_key(map_name or "")
-    if not target or not rules:
+def exact_name(name) -> str:
+    """'MegaCity2.bms' -> 'megacity2': the map's own name with case, spaces at
+    the ends and the file extension ignored, nothing else.  Two maps are the
+    same map only when these are equal (review-1215 14-weather 4: MegaCity and
+    MegaCity2, TK-AQUA and AD-Aquaduct are different maps)."""
+    text = re.sub(r"\s+", " ", str(name or "").strip().lower())
+    return _EXTENSION.sub("", text).strip()
+
+
+def is_file_name(name) -> bool:
+    """True for a map file name ('MegaCity.bms'): picked from the map list,
+    or typed as the exact file.  Those only ever match that one map."""
+    return bool(_EXTENSION.search(str(name or "").strip()))
+
+
+def loose_match(typed, map_name) -> bool:
+    """A hand-typed name and a map file: the same key, one inside the other, or
+    a close spelling ('cod kill house' -> 'TD-COD4_KillHouse.bms')."""
+    a, b = map_key(str(typed or "")), map_key(str(map_name or ""))
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if min(len(a), len(b)) >= 4 and (a in b or b in a):
+        return True
+    return difflib.SequenceMatcher(None, a, b).ratio() >= 0.82
+
+
+@functools.lru_cache(maxsize=512)
+def _loose_hits(typed: str, known: tuple) -> frozenset:
+    """The exact names of the known maps a typed name loosely matches."""
+    return frozenset(exact_name(m) for m in known if loose_match(typed, m))
+
+
+def rule_key(map_name: Optional[str], keys, known_maps=()) -> Optional[str]:
+    """The saved key that belongs to this map, or None.
+
+    1. The map's exact name (case and extension ignored).  A map picked from
+       the list is saved under its file name, so this is the normal case.
+    2. Only when no key names the map exactly: a name typed by hand (no file
+       extension) that loosely matches this map and NO other map WolfRAT knows
+       (``known_maps``: the server's map list).  A typed name that fits two maps
+       ('megacity' -> MegaCity, MegaCity2...) steers neither.
+    A file name never matches loosely, so a rule for MegaCity.bms never
+    reaches MegaCity2.bms (review-1215 14-weather 4)."""
+    target = exact_name(map_name)
+    keys = [k for k in (keys or ()) if str(k).strip()]
+    if not target or not keys:
+        return None
+    for key in keys:
+        if exact_name(key) == target:
+            return key
+    known = tuple(sorted({str(m) for m in (known_maps or ()) if str(m).strip()}))
+    typed = [k for k in keys if not is_file_name(k) and loose_match(k, map_name)
+             and _loose_hits(str(k), known) <= {target}]
+    if len(typed) > 1:
+        # two typed names for one map: the one whose key is this map's key
+        same = [k for k in typed if map_key(k) == map_key(map_name or "")]
+        typed = same if len(same) == 1 else []
+    return typed[0] if len(typed) == 1 else None
+
+
+def map_rule_for(map_name: Optional[str], rules: dict, known_maps=()) -> str:
+    """This map's rule (``rule_key``), MAP_NORMAL when it has none."""
+    if not rules:
         return MAP_NORMAL
-    keyed = [(map_key(name), rule) for name, rule in rules.items() if map_key(name)]
-    for key, rule in keyed:
-        if key == target:
-            return rule
-    contained = [(len(key), rule) for key, rule in keyed
-                 if len(key) >= 4 and (key in target or target in key)]
-    if contained:
-        return max(contained)[1]
-    best, best_rule = 0.0, MAP_NORMAL
-    for key, rule in keyed:
-        ratio = difflib.SequenceMatcher(None, key, target).ratio()
-        if ratio > best:
-            best, best_rule = ratio, rule
-    return best_rule if best >= 0.82 else MAP_NORMAL
+    key = rule_key(map_name, list(rules), known_maps)
+    return rules[key] if key is not None else MAP_NORMAL
+
+
+def same_map_keys(name, keys) -> list:
+    """The saved keys that are exactly this map: what setting this map
+    replaces.  Never a look-alike (setting MegaCity2 keeps MegaCity's rule)."""
+    target = exact_name(name)
+    return [k for k in (keys or ()) if target and exact_name(k) == target]
 
 
 _AS_RAIN = {"snow": "rain", "blizzard": "storm"}
@@ -405,7 +462,8 @@ class DynamicWeather:
     # -- the tick -----------------------------------------------------------
     def tick(self, config: DynamicConfig, *, map_name: Optional[str], players: int,
              in_game: bool, manual_active: bool, sky_is_dry: bool = True,
-             sky_is_snow: bool = False, map_is_snow: Optional[bool] = None) -> Decision:
+             sky_is_snow: bool = False, map_is_snow: Optional[bool] = None,
+             known_maps=()) -> Decision:
         now = self._clock()
         if not config.enabled:
             self.reset()
@@ -428,7 +486,7 @@ class DynamicWeather:
             # and a late "clear" would stamp on the new map's opening weather.
             self._last_map = map_name
             self._hands_on = False
-        rule = map_rule_for(map_name, config.map_rules)
+        rule = map_rule_for(map_name, config.map_rules, known_maps)
         if rule == MAP_AUTO and map_is_snow is not None:
             # Auto: the map decides.  Snow maps get snow, everything else rain.
             rule = MAP_SNOW if map_is_snow else MAP_NO_SNOW
