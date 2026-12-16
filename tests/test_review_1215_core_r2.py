@@ -183,3 +183,13 @@ def test_career_chat_text_keeps_the_games_own_letters():
     assert career.chat_safe("\u4e2d") == "?"
     ranks = career.build_ranks([("G\u00e9n\u00e9ral", 0)])
     assert ranks[0].name == "G\u00e9n\u00e9ral"
+
+
+# ---- C10: a password with a curly quote is refused in words that say so -----------------
+
+def test_a_curly_quote_password_is_refused_plainly():
+    from wolfrat import admin_commands
+    with pytest.raises(ValueError) as caught:
+        admin_commands._setting_value("ServerPassword", "it\u2019s")
+    assert "can only hold plain letters" in str(caught.value)
+    assert "changes" not in str(caught.value)
