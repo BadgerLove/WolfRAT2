@@ -17,7 +17,7 @@ from PyQt6.QtWidgets import (QCheckBox, QComboBox, QGroupBox, QHBoxLayout,
                              QLabel, QLineEdit, QPushButton, QSpinBox,
                              QVBoxLayout, QWidget)
 
-from wolfrat import manual_mode, server_wac
+from wolfrat import manual_mode, server_wac, wire_text
 from wolfrat import private_welcome as pw
 from wolfrat.chat_preview import ChatPreview
 from wolfrat.colour_codes import show_colour_codes
@@ -204,13 +204,18 @@ class PrivateWelcomePanel(QWidget):
         self.settings.lines = [line.value() for line in self.lines]
         if self.settings.enabled:
             self._retire_old_script_welcome()    # copies the old lines in first
-        problems = []
+        problems, notes = [], []
         for number, line in enumerate(self.lines, start=1):
             problem = line.refresh()
             if problem:
                 problems.append(f"Line {number}: {problem}")
+            elif line.value().strip() and wire_text.problem(line.value()):
+                # Sent, but not exactly as typed (review 2026-12-15 pattern 10).
+                notes.append(f"Line {number}: {wire_text.problem(line.value())}")
         self._save_timer.start(400)
         self._show_state(problems)
+        if notes and not problems:
+            self.state_lbl.setText(self.state_lbl.text() + "\n" + " ".join(notes))
 
     def _show_state(self, problems=()):
         if problems:

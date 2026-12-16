@@ -130,12 +130,12 @@ class CommandRig:
 
         # The server takes every command at once: no admin connection here.
         def submit_admin(owner, operation, on_success=None, context="", on_failure=None,
-                         policy=None):
+                         policy=None, automatic=False, exempt=False):
             result = operation()
             if on_success is not None:
                 on_success(result)
 
-        def submit_team_workflow(owner, operation, on_success, context):
+        def submit_team_workflow(owner, operation, on_success, context, automatic=False):
             operation()
             on_success(())
 

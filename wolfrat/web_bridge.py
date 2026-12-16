@@ -39,6 +39,7 @@ from wolfrat import weather
 from wolfrat import web_map_lists
 from wolfrat import web_state
 from wolfrat import web_timeleft
+from wolfrat import wire_text
 from wolfrat.ban_rules import KIND_IP
 from wolfrat.map_timeline import MapClock
 from wolfrat.protocol import wire_log
@@ -292,11 +293,9 @@ class PhoneBridge(QObject):
     def _warn(self, payload, answer):
         target_entry = payload["entry"]
         name = target_entry.name
-        reason = payload.get("reason") or "You have been warned"
-        try:
-            reason.encode("ascii")
-        except UnicodeEncodeError:
-            return _fail("Game chat only takes plain letters, numbers and punctuation", 400)
+        # Curly quotes, long dashes and the like become plain ones; accents
+        # the game has a letter for go as typed (wire_text, review 2026-12-15).
+        reason = wire_text.fold(payload.get("reason") or "You have been warned")
         who = self._who(payload)
         return self._mod_action(
             answer,
@@ -325,7 +324,7 @@ class PhoneBridge(QObject):
         text = " ".join(str(payload.get("message") or "").split())
         if not text:
             return _fail("Type a message", 400)
-        line = PHONE_PREFIX + text
+        line = wire_text.fold(PHONE_PREFIX + text)
         room = PRIVATE_LINE_LIMIT - len(PHONE_PREFIX)
         if len(line) > PRIVATE_LINE_LIMIT:
             return _fail(f"Too long: {room} characters at most", 400)
