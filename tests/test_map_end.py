@@ -45,8 +45,11 @@ class Rig:
         self.tab._poll()
 
     def pump(self):
-        """The Sky page's half-second tick, with nothing really sent."""
+        """The Sky page's half-second tick, with nothing really sent, on a page
+        that could show a sky (review-1215 14-weather 7: the keeper waits for
+        that)."""
         self.page._memory, self.page._writable = object(), False
+        self.page.can_show = lambda: True
         self.page._pump()
 
     def looks_queued(self):

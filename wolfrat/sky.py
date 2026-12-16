@@ -368,6 +368,66 @@ def _strip(text: str, begin: str, end: str) -> str:
     return text
 
 
+def unclosed_marker(text: str) -> Optional[str]:
+    """A begin line of ours (or of an old TEST block) with no end line after
+    it, in the owner's words; None when every block is whole.  Taking such a
+    block out would delete everything to the end of the file - the owner's
+    own script and WolfRAT's lightning and private-reply lines with it
+    (review-1215 14-weather 3)."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    for begin, end in ((BEGIN, END),) + OLD_BLOCKS:
+        at = 0
+        while True:
+            start = text.find(begin, at)
+            if start < 0:
+                break
+            stop = text.find(end, start + len(begin))
+            following = text.find(begin, start + len(begin))
+            if stop < 0 or (0 <= following < stop):
+                line = text.count("\n", 0, start) + 1
+                return (f"server.wac line {line} starts a block (\"{begin[3:].strip()}\") "
+                        f"that has no end line (\"{end}\") after it. WolfRAT changed "
+                        "nothing, so none of your own lines are lost. Put the end line "
+                        "back, or take that block out by hand, then try again.")
+            at = stop + len(end)
+    return None
+
+
+BACKUP_FIRST = ".bak-wolfrat-sky"          # the very first install's copy, kept for good
+BACKUP_DATED = ".bak-wolfrat-sky-"         # + YYYYMMDD-HHMMSS: one before every change
+BACKUPS_KEPT = 10                          # dated copies kept (the oldest go)
+
+
+def _backup(path: str, original: bytes) -> None:
+    """A fresh dated copy of server.wac before every change (the first-install
+    copy is kept as well).  Raises SkyError when it cannot be written: no
+    change without a copy to go back to."""
+    first = path + BACKUP_FIRST
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    dated = path + BACKUP_DATED + stamp
+    n = 1
+    while os.path.exists(dated):
+        n += 1
+        dated = f"{path}{BACKUP_DATED}{stamp}-{n}"
+    try:
+        if not os.path.exists(first):
+            with open(first, "wb") as handle:
+                handle.write(original)
+        with open(dated, "wb") as handle:
+            handle.write(original)
+    except OSError as exc:
+        raise SkyError(f"WolfRAT could not save a copy of server.wac first ({exc}), so it "
+                       "changed nothing.") from exc
+    folder, name = os.path.split(path)
+    try:
+        old = sorted(f for f in os.listdir(folder or ".")
+                     if f.startswith(name + BACKUP_DATED))
+        for stale in old[:-BACKUPS_KEPT]:
+            os.remove(os.path.join(folder, stale))
+    except OSError:
+        pass
+
+
 def block_installed(server_dir) -> bool:
     try:
         with open(os.path.join(str(server_dir), FILENAME), "rb") as handle:
@@ -408,6 +468,9 @@ def install_block(server_dir, remove: bool = False) -> str:
         with open(path, "rb") as handle:
             original = handle.read()
     text = original.decode("latin-1").replace("\r\n", "\n").replace("\r", "\n")
+    problem = unclosed_marker(text)
+    if problem:
+        raise SkyError(problem)
     had_ours = BEGIN in text
     base = _strip(text, BEGIN, END)
     for begin, end in OLD_BLOCKS:
@@ -420,25 +483,16 @@ def install_block(server_dir, remove: bool = False) -> str:
     raw = new_text.replace("\n", "\r\n").encode("latin-1")
     if raw == original:
         return "already" if not remove else "removed"
+    from wolfrat import weather          # the shared server.wac writer (no Qt)
     if original:
-        backup = path + ".bak-wolfrat-sky"
-        if not os.path.exists(backup):
-            try:
-                with open(backup, "wb") as handle:
-                    handle.write(original)
-            except OSError:
-                pass
-    temp = path + ".wolfrat-new"
+        if os.path.exists(path) and not os.access(path, os.W_OK):
+            # say so before any copy is made (14-weather 15)
+            raise SkyError(weather.wac_write_problem(path, PermissionError("read-only")))
+        _backup(path, original)
     try:
-        with open(temp, "wb") as handle:
-            handle.write(raw)
-        with open(temp, "rb") as handle:
-            if handle.read() != raw:
-                raise OSError("read-back mismatch")
-        os.replace(temp, path)
+        weather.write_wac(path, raw)
     except OSError as exc:
-        raise SkyError("WolfRAT could not write server.wac into the server folder "
-                       f"({exc}). Run WolfRAT as administrator.") from exc
+        raise SkyError(weather.wac_write_problem(path, exc)) from exc
     if remove:
         return "removed"
     return "updated" if had_ours or raw != original and BEGIN not in original.decode("latin-1") \
@@ -526,6 +580,14 @@ class Sender:
 
     def queued(self) -> list:
         return list(self._queue)
+
+    def discard(self, command: Command) -> bool:
+        """Take one queued command back out (never sent).  True when it was there."""
+        for index, queued in enumerate(self._queue):
+            if queued is command:
+                del self._queue[index]
+                return True
+        return False
 
     def pump(self, memory, home: Callable[[str], RGB],
              only_ping: bool = False) -> Optional[Command]:
@@ -666,11 +728,15 @@ def parse_chat(args: list, scenes: Iterable[Scene]) -> SkyRequest:
 
 
 def chat_lines(prefix: str, names: list, limit: int = 59) -> list:
-    """Split a list of names into chat lines of at most `limit` characters."""
+    """Split a list of names into chat lines of at most `limit` characters,
+    the comma that ends a full line included (one character kept spare for
+    it: review-1215 14-weather 13 found a 60-character line).  The colour
+    code is not counted: a stock server shows the plain words (59), a long
+    chat server takes the code inside its 118 (chat_out.for_admin)."""
     lines, line = [], prefix
     for name in names:
         piece = (" " if line.endswith(":") else ", ") + name if line else name
-        if len(line) + len(piece) > limit:
+        if line and len(line) + len(piece) > limit - 1:
             lines.append(line + ",")
             line = name
         else:
@@ -721,10 +787,26 @@ class SkyKeeper:
         self._demo_flash_at: Optional[float] = None
         self._demo_before: Optional[Active] = None
         self._pending: list = []
+        # WolfRAT was restarted on this map with a sky of its own showing (or
+        # it cannot tell): don't call it "the map's own" (14-weather 8)
+        self.unknown = False
+
+    def resume(self, map_name: Optional[str], scene: Scene, source: str,
+               seconds_left: Optional[float] = None, who: str = "") -> None:
+        """Take up a sky WolfRAT put on before it was restarted, on this same
+        map load.  Nothing is sent or announced now: the look is on the server
+        already; the usual resend (RESEND_SECONDS) and the timer carry on."""
+        self.map_name = map_name
+        until = None if seconds_left is None else self._clock() + max(0.0, seconds_left)
+        self.active = Active(scene, source, until, who)
+        self._showing = True
+        self._last_sent_at = self._clock()
+        self.unknown = False
 
     # -- requests ----------------------------------------------------------
     def show(self, scene: Scene, source: str, minutes: Optional[int] = None, who: str = "") -> Step:
         self.stop_demo(quiet=True)
+        self.unknown = False
         until = self._clock() + minutes * 60 if minutes else None
         self.active = Active(scene, source, until, who)
         self.off_for_this_map = False
@@ -734,6 +816,7 @@ class SkyKeeper:
 
     def off(self, who: str = "", quiet: bool = False) -> Step:
         self.stop_demo(quiet=True)
+        self.unknown = False
         self.active = None
         self.off_for_this_map = True
         self.timed_blocked = True
@@ -804,6 +887,7 @@ class SkyKeeper:
             first = self.map_name is None
             self.map_name = map_name
             self.homes = {}
+            self.unknown = False                      # the load put the map's own back
             self.off_for_this_map = False
             self.timed_on = False
             self.timed_blocked = False
@@ -930,6 +1014,9 @@ class SkyKeeper:
             done, total = self.demo_progress()
             name = self.active.scene.label if self.active else "..."
             return f"Demo {done}/{total}: {name}"
+        if self.active is None and self.unknown:
+            return ("Unknown after a restart: WolfRAT may have put a sky on this map before it "
+                    "was restarted. Pick a scene or the map's own sky to be sure.")
         if self.active is None:
             return "The map's own sky."
         tail = ""

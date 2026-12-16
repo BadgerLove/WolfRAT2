@@ -141,6 +141,9 @@ class SkyPage(QWidget):
         self._ping_map: Optional[str] = None
         self._context = (None, 0, False)  # map, players, settled
         self._strike = None                # a coloured lightning strike in progress
+        # True while the Weather tab decides whether a sky from before a WolfRAT
+        # restart is still on (14-weather 8): no automatic step until then
+        self.waiting_for_restart = False
 
         self._build(settings)
         self.no_server(NO_SERVER)
@@ -206,6 +209,7 @@ class SkyPage(QWidget):
         self.minutes_spin.setSuffix(" min")
         self.minutes_spin.setSpecialValueText("until the map changes")
         self.minutes_spin.setValue(int(settings.get("minutes", 0) or 0))
+        self.minutes_spin.valueChanged.connect(self._save)     # 14-weather 11
         row.addWidget(self.minutes_spin, 1)
         scenes_box.addLayout(row)
         row = QHBoxLayout()
@@ -486,7 +490,22 @@ class SkyPage(QWidget):
             return "This server's exe cannot send sky colours (it needs the sky-colour patch)."
         if not self._installed:
             return "Install the sky lines in server.wac first (button above)."
+        if self._script == "no":
+            # the same refusal as !sky (chat_problem): nothing would show (14-weather 7)
+            return ("The sky lines are in server.wac but the server has not loaded them yet: "
+                    "they start working at the next map load.")
         return None
+
+    def can_show(self) -> bool:
+        """True when a look sent now really reaches the players: a server this
+        WolfRAT can write to, an exe that can do sky colours, the lines in
+        server.wac, and the script has answered WolfRAT's ping on this map.
+        The keeper's automatic steps (map skies, timed steps, the last-minute
+        hand-back) and their chat lines wait for this: a retail or other-mod
+        server, or one without the lines, never hears "Sky: Blood Moon." for a
+        sky nobody sees (review-1215 14-weather 7)."""
+        return (self._memory is not None and self._writable and self._ready_text() is None
+                and self._script == "yes")
 
     def _do(self, step: sky.Step, who: str = "WolfRAT"):
         if step.command is not None:
@@ -571,21 +590,24 @@ class SkyPage(QWidget):
         self._fill_maps()
 
     def map_scene(self, map_name: Optional[str]) -> Optional[sky.Scene]:
+        """This map's sky: the rule saved under its exact name, or under a
+        typed name that fits only this map (weather_dynamic.rule_key).  A sky
+        set for MegaCity never shows on MegaCity2 (review-1215 14-weather 4)."""
         if not map_name or not self._map_rules:
             return None
-        rule = dyn.map_rule_for(map_name, self._map_rules)
-        return self.scene(rule) if rule in self._map_rules.values() else None
+        key = dyn.rule_key(map_name, list(self._map_rules), [f for f, _ in self._maps])
+        return self.scene(self._map_rules[key]) if key is not None else None
 
     def _fill_maps(self, *_):
         needle = self.map_search.text().strip()
         key = dyn.map_key(needle)
-        real = {dyn.map_key(f) for f, _ in self._maps}
+        real = {dyn.exact_name(f) for f, _ in self._maps}
         rows = [(typed, f"{typed}   (typed name)") for typed in sorted(self._map_rules)
-                if dyn.map_key(typed) not in real]
+                if dyn.exact_name(typed) not in real]
         rows += [(f, f if not t or t == f else f"{f}   -   {t}") for f, t in self._maps]
         shown = []
         for name, label in rows:
-            if key and key not in dyn.map_key(label) and dyn.map_rule_for(name, {needle: "x"}) != "x":
+            if key and key not in dyn.map_key(label) and not dyn.loose_match(needle, name):
                 continue
             scene = self.map_scene(name)
             shown.append((name, label, scene.label if scene else ""))
@@ -616,12 +638,20 @@ class SkyPage(QWidget):
                                   "the list).")
             return
         key = self.rule_combo.currentData()
+        still = []
         for name in names:
-            for existing in [k for k in self._map_rules if dyn.map_rule_for(name, {k: "x"}) == "x"]:
+            # only this map's own rule (exact name): a look-alike keeps its sky
+            for existing in dyn.same_map_keys(name, self._map_rules):
                 del self._map_rules[existing]
             if not clear and key:
                 self._map_rules[name] = key
+            elif self.map_scene(name) is not None:
+                still.append(name)
         self._fill_maps()
+        if still:
+            typed = dyn.rule_key(still[0], list(self._map_rules), [f for f, _ in self._maps])
+            self.map_hint.setText(f"{still[0]} still follows the typed name \"{typed}\". "
+                                  "Select that row and press Normal sky to stop it.")
         self._save()
 
     # ----------------------------------------------------------------- chat
@@ -723,20 +753,49 @@ class SkyPage(QWidget):
         back = tuple(showing) if showing is not None else home
         command = sky.lightning_command(rgb, label="strike")
         self.sender.push(command, replace_looks=False)
+        # the keeper names the map from its first tick; before that, the server's
+        map_now = self.keeper.map_name if self.keeper.map_name is not None else self._context[0]
         self._strike = {"stage": "colour", "command": command, "back": back, "far": far,
-                        "map": self.keeper.map_name, "at": None}
+                        "map": map_now, "at": None, "asked": self._clock()}
         self._log(f"{sender} called down {sky.to_hex(rgb)} lightning"
                   f"{' (distant)' if far else ''}.")
         if self._poll_now:
             self._poll_now()
         return None
 
+    STRIKE_WAIT = 15.0          # seconds a coloured strike may wait for the script
+
+    def _expire_strike(self, memory=None) -> None:
+        """A coloured strike still waiting for its colour to go out is dropped
+        when the script check fails or after STRIKE_WAIT seconds, so the next
+        !lightning red is not told 'wait for the last strike' until the map
+        changes (review-1215 14-weather 12)."""
+        strike = self._strike
+        if strike is None or strike["stage"] != "colour":
+            return
+        asked = strike.get("asked")
+        waited = self._clock() - (asked if asked is not None else self._clock())
+        failed = self._script == "no" or self._memory is None
+        if not failed and waited < self.STRIKE_WAIT:
+            return
+        if self.sender.last_sent is strike["command"] and memory is not None:
+            if not self.sender.take_back(memory, sky.CMD_LIGHTNING):
+                return                  # the script took it this moment: let it finish
+        self.sender.discard(strike["command"])
+        self._strike = None
+        why = "the server's script did not answer" if failed or self._script != "yes" \
+            else f"it waited {int(self.STRIKE_WAIT)} s"
+        self._log(f"Sky: coloured lightning strike dropped ({why}).")
+
     def _strike_tick(self, memory):
         strike = self._strike
         if strike is None:
             return
         if strike["map"] != self.keeper.map_name:
-            self._strike = None             # the map load put the lightning back by itself
+            # the map load put the lightning back by itself; a colour not sent
+            # yet must not reach the new map either
+            self.sender.discard(strike["command"])
+            self._strike = None
             return
         now = self._clock()
         if strike["stage"] == "colour":
@@ -752,6 +811,72 @@ class SkyPage(QWidget):
             self.sender.push(sky.lightning_command(strike["back"], label="strike back"),
                              replace_looks=False)
             self._strike = None
+
+    # ------------------------------- after a WolfRAT restart (14-weather 8)
+    def restart_state(self) -> dict:
+        """What the Weather tab saves beside the settings: the sky WolfRAT
+        shows (a page / mod / map-rule scene, with its time left) and the map's
+        own lightning colour as read before WolfRAT first changed it.  Timed
+        steps and the demo are left out: the timed step comes due again by
+        itself after a restart, and a demo is over in minutes."""
+        state: dict = {}
+        active = self.keeper.active
+        if active is not None and active.source in ("page", "mod", "map") \
+                and self.keeper.map_name:
+            left = None if active.until is None else max(0.0, active.until - self._clock())
+            state["sky"] = {"scene": active.scene.key, "label": active.scene.label,
+                            "look": active.scene.look.to_json(), "source": active.source,
+                            "until": None if left is None else time.time() + left,
+                            "who": active.who}
+        home = self.keeper.homes.get("lightning")
+        if home is not None and self.keeper.map_name:
+            state["lightning_home"] = list(home)
+        return state
+
+    def take_up(self, saved: dict, same: Optional[bool], map_name: Optional[str]) -> str:
+        """After a restart: ``same`` True = this very map load (show what was
+        on), None = this map, but WolfRAT cannot tell whether it is the same
+        load (say 'unknown'), False = another load (nothing to do: the load put
+        the map's own sky back).  Returns a line for the log, or "".
+
+        The lightning colour WolfRAT read before it first changed it is kept
+        in both the True and None cases, so the colour WolfRAT itself put on is
+        never taken for the map's own (Off would leave it coloured)."""
+        if same is False or not isinstance(saved, dict):
+            return ""
+        if self.keeper.map_name not in (None, map_name):
+            return ""
+        self.keeper.map_name = map_name
+        home = saved.get("lightning_home")
+        if isinstance(home, list) and len(home) == 3 and "lightning" not in self.keeper.homes:
+            try:
+                self.keeper.homes["lightning"] = tuple(sky.clamp(int(c), 0, 255) for c in home)
+            except (TypeError, ValueError):
+                pass
+        shown = saved.get("sky")
+        if not isinstance(shown, dict) or self.keeper.active is not None:
+            return ""
+        if same is None:
+            self.keeper.unknown = True
+            self._show_now()
+            return ("Sky: unknown after the restart - WolfRAT may have had "
+                    f"{shown.get('label') or 'a sky'} on; it can't tell if this is the same "
+                    "map load.")
+        scene = self.scene(str(shown.get("scene") or ""))
+        if scene is None:
+            look = sky.Look.from_json(shown.get("look"))
+            if look.is_empty():
+                self.keeper.unknown = True
+                self._show_now()
+                return "Sky: the sky WolfRAT had on before the restart is no longer on the page."
+            scene = sky.Scene("custom", str(shown.get("label") or "Custom sky")[:24], look,
+                              builtin=False)
+        until = shown.get("until")
+        left = None if not isinstance(until, (int, float)) else float(until) - time.time()
+        source = shown.get("source") if shown.get("source") in ("page", "mod", "map") else "page"
+        self.keeper.resume(map_name, scene, source, left, str(shown.get("who") or ""))
+        self._show_now()
+        return f"Sky: picked up {scene.label} after the restart (same map load)."
 
     # --------------------------------------------- called by the Weather tab
     def wants_write(self) -> bool:
@@ -830,13 +955,21 @@ class SkyPage(QWidget):
             minutes_left = self.time_left()
         except Exception:
             minutes_left = None
-        timed = self._timed_step(map_name, minutes_left, settled and memory is not None)
+        # The keeper's own steps (and their chat lines) only when a look would
+        # really show (14-weather 7); before that it only follows map changes.
+        ready = settled and self.can_show() and not self.waiting_for_restart
+        timed = self._timed_step(map_name, minutes_left, ready)
         steps = self.keeper.tick(
-            map_name=map_name, players=players, settled=settled and memory is not None,
+            map_name=map_name, players=players, settled=ready,
             map_scene=self.map_scene(map_name), minutes_left=minutes_left,
             end_last_minute=self.last_minute_cb.isChecked(), timed=timed)
         for step in steps:
             self._do_step_in_poll(step)
+        try:
+            self._expire_strike(memory if self._writable else None)
+        except Exception as exc:
+            self._strike = None
+            self._log(f"Sky: lightning strike stopped ({exc}).")
         if memory is None or not self._writable or not self._capable or not self._installed:
             return
         if not settled:
