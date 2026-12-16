@@ -506,3 +506,20 @@ def test_real_process_reader_on_our_own_process():
     finally:
         mem.close()
     assert got == ("Kestrel: hello", "fmj-badgerlove: wrapped first", "  second")
+
+
+def test_a_later_different_reason_is_said_too():
+    """Review 2026-12-15, Server 56: only the first reason it could not start
+    was ever logged; a later one (the exe check failing after a server update)
+    was never said."""
+    feed, mem, manager, clock, logs = make_feed()
+    feed._reader.gone = True
+    feed._reader.status = "not on this PC"
+    for _ in range(3):
+        feed.step()
+    feed._reader.status = "the server exe is another build"
+    for _ in range(3):
+        feed.step()
+    said = [line for line in logs if "MEMFEED" in line]
+    assert len(said) == 2
+    assert "not on this PC" in said[0] and "another build" in said[1]

@@ -477,8 +477,12 @@ class ServerManagerFacadeTests(unittest.TestCase):
         """Pattern 8: a typed MISSION REMOVE / PLAYER KICK shifts rows; the
         lists are read again straight away, not at the next 5 s poll."""
         self.manager.execute_raw("MISSION REMOVE 3").result(timeout=1)
+        # review-1215 07-weapons A3: any changing raw command empties every
+        # list the session holds, so the weapon list and the available maps
+        # (never read by the 5 s poll) are read again too.
         self.assertEqual(
-            [AdminOperation.MISSION_LIST, AdminOperation.PLAYER_LIST],
+            [AdminOperation.MISSION_LIST, AdminOperation.PLAYER_LIST,
+             AdminOperation.WEAPON_LIST, AdminOperation.MISSION_AVAILABLE],
             [spec.operation for spec in self.session.specs],
         )
         self.session.specs.clear()

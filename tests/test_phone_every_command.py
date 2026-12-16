@@ -115,8 +115,9 @@ def asked(command):
 
 
 def vote_started(rig):
-    assert rig.tab._vote_active and rig.tab._vote_map_file == "crossroads.bms"
-    assert rig.server.chat == ["Map vote: Crossroads. Type !yes. 60 seconds."]
+    # review-1215 (Dale 2026-12-15): !vote takes only maps in the rotation.
+    assert rig.tab._vote_active and rig.tab._vote_map_file == "rapidstrike.bms"
+    assert rig.server.chat == ["Map vote: Rapid Strike. Type !yes. 60 seconds."]
     rig.tab._vote_timer.stop()
 
 
@@ -227,8 +228,9 @@ PHONE = {
     "!stats": ("!stats Griefer", asked("!stats"), stats_first),
     "!rank": ("!rank Griefer", asked("!rank"), stats_first),
     "!kd": ("!kd Griefer", asked("!stats"), stats_first),
-    "!list": ("!list", says("Rotation: 1.rapidstrike")),
-    "!vote": ("!vote cross roads", vote_started),
+    # review-1215 08 3.4: one short public line, not the whole rotation.
+    "!list": ("!list", says("1 map in the rotation.")),
+    "!vote": ("!vote rapid strike", vote_started),
     "!skip": ("!skip", skip_started),
 }
 

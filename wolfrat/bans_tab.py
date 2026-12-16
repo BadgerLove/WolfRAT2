@@ -496,14 +496,21 @@ class BansTab(QWidget):
         self.idle_cfg.enabled = self.idle_cb.isChecked()
         self.idle_cfg.minutes = self.idle_minutes.value()
         self.idle_cfg.exempt_mods = self.idle_mods_cb.isChecked()
-        if not self.idle_cfg.enabled:
-            self.idle_status.setText("Off. The 'Idle' column on the Ban list page still shows how long since each player moved.")
-        else:
-            self.idle_status.setText(f"On - warning at {self.idle_cfg.minutes - 1} min, kick at {self.idle_cfg.minutes} min"
-                                     if self.idle_cfg.minutes > 1 else "On - warning straight away, kick at 1 min")
+        self.refresh_idle_status()
         if not self._loading_idle:
             self._dirty = True
             self.save()
+
+    def refresh_idle_status(self) -> None:
+        """The Idle kick line; '(held: Manual mode)' while quiet (06-settings M5)."""
+        if not self.idle_cfg.enabled:
+            self.idle_status.setText("Off. The 'Idle' column on the Ban list page still shows how long since each player moved.")
+            return
+        text = (f"On - warning at {self.idle_cfg.minutes - 1} min, kick at {self.idle_cfg.minutes} min"
+                if self.idle_cfg.minutes > 1 else "On - warning straight away, kick at 1 min")
+        if manual_mode.quiet():
+            text += " (held: Manual mode, nobody is warned or kicked)"
+        self.idle_status.setText(text)
 
     def _idle_exempt(self) -> set:
         # The whole whitelist, as the page promises: addresses, ranges and wildcard

@@ -13,6 +13,7 @@ the player list.
 
 from __future__ import annotations
 
+import logging
 import math
 import time
 from collections import deque
@@ -26,9 +27,13 @@ from PyQt6.QtWidgets import (QAbstractItemView, QFrame, QHBoxLayout, QHeaderView
                              QTableWidgetItem, QVBoxLayout, QWidget)
 
 from wolfrat import now_playing as np_
+from wolfrat import vote_rules
+from wolfrat.map_timeline import MapClock
 from wolfrat.now_playing import (MODE_COOP, MODE_DM, MODE_FLAG_ME, MODE_FLAGS, MODE_HILL_SOLO,
                                  MODE_HILL_TEAM, MODE_PLAIN, MODE_TARGETS, MODE_TDM, MODE_ZONES,
                                  TEAM_NAMES, TEAMS, Snapshot)
+
+logger = logging.getLogger(__name__)
 
 READ_MS = 1000
 GRAPH_EVERY_S = 2.0
@@ -512,8 +517,16 @@ class NowPlayingTab(QWidget):
         self._reader = reader
         self._server_info = server_info or (lambda: {})
         self._clock = clock
-        self._match = match_reader if match_reader is not None else np_.MatchReader(clock=clock)
+        if match_reader is None:
+            # the round clock's rate is timed on a monotonic clock unless a test
+            # gives its own (review 02-now-playing 13)
+            match_reader = np_.MatchReader(clock=time.monotonic if clock is time.time else clock)
+        self._match = match_reader
         self._admin_players: list = []
+        self._shown_rows: dict = {}          # table index -> the rows last put in it
+        self._away = False                   # the tab was hidden since the last picture
+        self._remote_clock = MapClock()      # remote view: a 0 that was never seen running
+        self._read_problem = ""
         self._last: Optional[Snapshot] = None
         self._feed = np_.Feed()
         self._graph: deque = deque(maxlen=GRAPH_POINTS)
@@ -654,22 +667,41 @@ class NowPlayingTab(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
-        self.refresh()
+        # the timer first: a failed first read must not leave the tab frozen
+        # (review 02-now-playing 3)
         self._timer.start()
+        self.refresh()
 
     def hideEvent(self, event):
         self._timer.stop()
+        if self._last is not None:
+            self._away = True
         super().hideEvent(event)
 
     def refresh(self) -> None:
-        """One look at the match, then show it."""
+        """One look at the match, then show it.  Never raises: an odd value in
+        the server's memory becomes a status line, not a crash box once a
+        second (review 02-now-playing 3)."""
         try:
             info = dict(self._server_info() or {})
         except Exception:
             info = {}
-        snapshot, status = self._take(info)
-        self.status_lbl.setText(status)
-        self.show_snapshot(snapshot, info)
+        try:
+            snapshot, status = self._take(info)
+            self.status_lbl.setText(status)
+            self.show_snapshot(snapshot, info)
+            self._read_problem = ""
+        except Exception as exc:          # noqa: BLE001 - shown on the tab, and logged once
+            problem = f"{type(exc).__name__}: {exc}"
+            if problem != self._read_problem:
+                self._read_problem = problem
+                logger.warning("Now Playing could not read the match: %s", problem)
+            try:
+                self.status_lbl.setText(
+                    "Could not read the match from the server's memory just now "
+                    f"({problem[:120]}). Trying again every second.")
+            except Exception:
+                pass
 
     def _take(self, info: dict) -> tuple:
         if info.get("connected") is False:
@@ -684,50 +716,73 @@ class NowPlayingTab(QWidget):
             snapshot = self._match.read(handle)
             if snapshot is not None:
                 return snapshot, "Live from the game server on this PC, once a second while this tab is open."
-        why = getattr(self._reader, "status", "") if self._reader is not None else ""
-        return np_.plain_snapshot(self._admin_players), ("From the admin port only. " + why).strip()
+            # the handle is fine but the match isn't there: the reader's own
+            # status still holds its last success line (review 02-now-playing 12)
+            why = ("The server's memory did not look like a running match just now "
+                   "(a map may be loading).")
+        else:
+            why = getattr(self._reader, "status", "") if self._reader is not None else ""
+        return np_.plain_snapshot(self._admin_players), ("From the admin port only. " + str(why or "")).strip()
 
     # ---- showing
     def show_snapshot(self, snapshot: Optional[Snapshot], info: Optional[dict] = None) -> None:
         info = info or {}
         self.snapshot = snapshot
         if snapshot is None:
-            self._last = None
-            self._feed.reset()
-            self._graph.clear()
+            # Nothing old is SHOWN, but the last picture, the graph and the feed
+            # are kept: every map change drops the admin link for a moment, and
+            # a brief drop mid-round must not wipe the round graph.  A new map
+            # starts them again when it arrives (review 02-now-playing 14).
+            reconnecting = bool(info.get("reconnecting"))
             self.type_lbl.setVisible(False)
             self.map_lbl.setText(str(info.get("map_title") or "-"))
             self.rule_lbl.setText("")
             self.next_lbl.setText(str(info.get("next_title") or "-"))
             self.time_lbl.setText("-")
-            self.strip.show_sides({}, "", "Not connected")
+            self.strip.show_sides({}, "", "Map changing / reconnecting..." if reconnecting
+                                  else "Not connected")
+            if reconnecting:
+                self.status_lbl.setText("Reconnecting to the game server (this happens at every map change).")
             self.graph.show_points(())
             self.panel.show_rows(())
             self.diagram.show_snapshot(None)
-            for cap, table in zip(self.list_caps, self.tables):
+            for index, (cap, table) in enumerate(zip(self.list_caps, self.tables)):
                 cap.setText("")
                 cap.setVisible(True)
                 table.setRowCount(0)
                 table.setVisible(True)
+                self._shown_rows.pop(index, None)
             self._lists.setStretch(1, 1)
             return
         before = self._last
-        if before is not None and (before.mission != snapshot.mission or before.game_type != snapshot.game_type):
+        if before is not None and before.from_memory != snapshot.from_memory:
+            before = None                    # another source (another server): nothing to compare
+            self._feed.reset()
+        if before is None or np_.new_round(before, snapshot):
             self._graph.clear()
+        away, self._away = self._away, False
         self._header(snapshot, info)
-        self._score(snapshot)
+        self._score(snapshot, info)
         self.panel.show_rows(objective_rows(snapshot, before))
         self.diagram.show_snapshot(snapshot)
         self._players(snapshot)
         for text, tone in self._feed.update(snapshot):
+            if away:
+                # found on opening the tab, not seen happen (review 02-now-playing 11)
+                text = f"While this tab was closed: {text}"
             self._say(text, tone, snapshot)
         self._last = snapshot
 
     def _header(self, snapshot: Snapshot, info: dict) -> None:
         name = np_.game_name(snapshot.game_type)
+        family = self._remote_family(snapshot, info)
+        if not name and family not in (None, vote_rules.MODE_OTHER):
+            # server on another PC: the game type from the map file's family,
+            # as the web admin does (review 02-now-playing 8)
+            name = vote_rules.MODE_LABELS.get(family, "")
         self.type_lbl.setText(name.upper())
         self.type_lbl.setVisible(bool(name))
-        self.map_lbl.setText(str(info.get("map_title") or snapshot.mission or info.get("map_file") or "-"))
+        self.map_lbl.setText(self._map_title(snapshot, info))
         self.rule_lbl.setText(np_.win_rule(snapshot))
         nxt = str(info.get("next_title") or "")
         self.next_lbl.setText(nxt or "Not set")
@@ -742,8 +797,19 @@ class NowPlayingTab(QWidget):
             self.time_lbl.setText(np_.clock_text(snapshot.seconds_left))
             self.time_cap.setText(f"TIME LEFT OF {limit} MIN" if limit else "TIME LEFT")
         elif info.get("left_min") is not None:
-            self.time_lbl.setText(f"{info['left_min']} min")
-            self.time_cap.setText(f"TIME LEFT OF {limit} MIN" if limit else "TIME LEFT")
+            # A co-op map says "0/30" all game: a 0 only counts once this map's
+            # clock was seen above 0 (MapClock, Dale 2026-11-01; review
+            # 02-now-playing 8).
+            now = self._clock()
+            left = self._remote_clock.minutes_left(
+                map_name=str(info.get("map_file") or snapshot.mission or ""),
+                remaining=info.get("left_min"), read_at=now, now=now)
+            if left is None:
+                self.time_lbl.setText("-")
+                self.time_cap.setText("NO TIME LIMIT SHOWN")
+            else:
+                self.time_lbl.setText(f"{left} min")
+                self.time_cap.setText(f"TIME LEFT OF {limit} MIN" if limit else "TIME LEFT")
         else:
             self.time_lbl.setText("-")
             self.time_cap.setText("TIME LEFT")
@@ -751,8 +817,50 @@ class NowPlayingTab(QWidget):
         self.time_lbl.setStyleSheet("font-size: 20pt; font-weight: bold; color: %s;"
                                     % ("#ff6040" if low else "#40e040"))
 
-    def _score(self, snapshot: Snapshot) -> None:
+    @staticmethod
+    def _remote_family(snapshot: Snapshot, info: dict):
+        """The map file's mode family when the picture is from the admin port
+        only; None for a picture from the server's memory."""
+        if snapshot.from_memory:
+            return None
+        return vote_rules.game_mode(info.get("map_file") or "")
+
+    @staticmethod
+    def _map_title(snapshot: Snapshot, info: dict) -> str:
+        """The map's name.  From the server's memory when WolfRAT reads it: the
+        admin list names a new map only once its load is over, so for a while
+        its title is the OLD map's (weather_tab.py MapWatch note; review
+        02-now-playing 7).  The admin list then only gives the title."""
+        listed = str(info.get("map_title") or "")
+        if snapshot.from_memory and snapshot.mission:
+            listed_file = str(info.get("map_file") or "")
+            if listed and (not listed_file or listed_file.casefold() == snapshot.mission.casefold()):
+                return listed
+            title_of = info.get("title_of")
+            if callable(title_of):
+                try:
+                    found = title_of(snapshot.mission)
+                except Exception:
+                    found = None
+                if found:
+                    return str(found)
+            return snapshot.mission
+        return listed or snapshot.mission or str(info.get("map_file") or "") or "-"
+
+    def _score(self, snapshot: Snapshot, info: Optional[dict] = None) -> None:
         mode = snapshot.mode
+        family = self._remote_family(snapshot, info or {})
+        if family in (vote_rules.MODE_AS, vote_rules.MODE_TKOTH, vote_rules.MODE_CTF, vote_rules.MODE_FB):
+            # Server on another PC on a mode that is not won on kills: the admin
+            # port has no zones / hill / flags, so no "ahead by N kills"
+            # (review 02-now-playing 8).
+            counts = [sum(1 for p in snapshot.players if p.team == team) for team in TEAMS]
+            self.strip.show_sides({}, "", f"{TEAM_NAMES[1]} {np_.plural(counts[0], 'player')}, "
+                                          f"{TEAM_NAMES[2]} {np_.plural(counts[1], 'player')}")
+            self._graph.clear()
+            self.graph.show_points(())
+            self.graph.setVisible(False)
+            return
         if mode in (MODE_DM, MODE_HILL_SOLO, MODE_FLAG_ME):
             best = np_.leaders(snapshot, rows=1)
             solo = f"{best[0][0]} leads" if best else "Every player for himself"
@@ -798,10 +906,21 @@ class NowPlayingTab(QWidget):
         lists = []
         for team in TEAMS:
             mine = sorted((p for p in snapshot.players if p.team == team), key=order)
-            lists.append([f"{TEAM_NAMES[team].upper()} ({len(mine)})", TEAM_COLOUR[team], mine])
+            lists.append([team, TEAM_COLOUR[team], mine, 0])
         for player in sorted((p for p in snapshot.players if p.team not in TEAMS), key=order):
-            min(lists, key=lambda entry: len(entry[2]))[2].append(player)
-        return [tuple(entry) for entry in lists]
+            # joining / no team yet: under the shorter list, and counted apart in
+            # its caption so the number matches the names (review 02-now-playing 10)
+            entry = min(lists, key=lambda e: len(e[2]))
+            entry[2].append(player)
+            entry[3] += 1
+        out = []
+        for team, colour, players, teamless in lists:
+            count = len(players) - teamless
+            caption = f"{TEAM_NAMES[team].upper()} ({count})"
+            if teamless:
+                caption = f"{TEAM_NAMES[team].upper()} ({count}) + {teamless} WITH NO TEAM YET"
+            out.append((caption, colour, players))
+        return out
 
     def _players(self, snapshot: Snapshot) -> None:
         live = snapshot.from_memory
@@ -809,28 +928,71 @@ class NowPlayingTab(QWidget):
         self.list_caps[1].setVisible(not one_list)
         self.tables[1].setVisible(not one_list)
         self._lists.setStretch(1, 0 if one_list else 1)
-        for (caption, colour, players), cap, table in zip(self.player_lists(snapshot), self.list_caps, self.tables):
+        team_game = snapshot.mode not in (MODE_DM, MODE_HILL_SOLO, MODE_FLAG_ME)
+        for index, ((caption, colour, players), cap, table) in enumerate(
+                zip(self.player_lists(snapshot), self.list_caps, self.tables)):
             cap.setText(caption)
             cap.setStyleSheet(f"font-size: 8pt; color: {colour}; font-weight: bold;")
-            table.setRowCount(len(players))
-            for row, player in enumerate(players):
+            rows = []
+            for player in players:
                 health = "-"
                 if live and player.alive and player.health is not None and 0 < player.health <= 1000:
                     health = str(player.health)
-                cells = (player.name, str(player.kills), str(player.deaths),
+                name = player.name
+                if team_game and player.team not in TEAMS and snapshot.mode != MODE_COOP:
+                    name = f"{name} (no team yet)"
+                cells = (name, str(player.kills), str(player.deaths),
                          str(player.points) if live else "-", str(player.ping) if player.ping is not None else "-",
                          health, player.weapon if live and player.alive else "",
                          np_.where(player, snapshot) if live else "")
-                for column, text in enumerate(cells):
-                    item = QTableWidgetItem(text)
-                    if 1 <= column <= 5:
-                        item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                    if live and not player.alive:
-                        item.setForeground(QColor(DIM))
-                    elif column == 0 and player.team in TEAMS and snapshot.mode not in (
-                            MODE_DM, MODE_HILL_SOLO, MODE_FLAG_ME):
-                        item.setForeground(_colour(player.team))
-                    table.setItem(row, column, item)
+                if live and not player.alive:
+                    colours = (DIM,) * len(cells)
+                elif player.team in TEAMS and team_game:
+                    colours = (TEAM_COLOUR[player.team],) + (None,) * (len(cells) - 1)
+                else:
+                    colours = (None,) * len(cells)
+                rows.append(tuple(zip(cells, colours)))
+            self._fill(index, table, rows)
+
+    def _fill(self, index: int, table: QTableWidget, rows: list) -> None:
+        """Put ``rows`` (each a tuple of (text, colour or None)) into ``table``,
+        touching only the cells that changed, and nothing at all when no cell
+        did.  Rebuilding every cell each second made Qt measure each column
+        again per cell: 0.5 s a second at 64 players (review 02-now-playing 2)."""
+        before = self._shown_rows.get(index)
+        if before == rows and table.rowCount() == len(rows):
+            return
+        header = table.horizontalHeader()
+        sized = [column for column in range(table.columnCount())
+                 if header.sectionResizeMode(column) == QHeaderView.ResizeMode.ResizeToContents]
+        table.setUpdatesEnabled(False)
+        for column in sized:
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
+        try:
+            if table.rowCount() != len(rows):
+                table.setRowCount(len(rows))
+            for row, cells in enumerate(rows):
+                old = before[row] if before is not None and row < len(before) else None
+                for column, (text, colour) in enumerate(cells):
+                    item = table.item(row, column)
+                    if item is not None and old is not None and old[column] == (text, colour):
+                        continue
+                    if item is None:
+                        item = QTableWidgetItem()
+                        if 1 <= column <= 5:
+                            item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                        table.setItem(row, column, item)
+                    if item.text() != text:
+                        item.setText(text)
+                    if colour:
+                        item.setForeground(QColor(colour))
+                    else:
+                        item.setData(Qt.ItemDataRole.ForegroundRole, None)
+        finally:
+            for column in sized:
+                header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
+            table.setUpdatesEnabled(True)
+        self._shown_rows[index] = rows
 
     def _say(self, text: str, tone: str, snapshot: Snapshot) -> None:
         if snapshot.seconds_left is not None:

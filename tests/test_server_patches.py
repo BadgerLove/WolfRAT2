@@ -45,6 +45,14 @@ LIVE.update({
     0x5137C7: "e954c22a00",
     0x49A93B: "e8c0533200", 0x49A9DC: "5690909090",
 })
+# review 2026-12-15 (01-server 31): spawn protection from game.cfg, spectator chat and
+# long chat are judged on the whole patch, not on their first byte, so the fake
+# carries the code each patch runs too.
+_GET, _STUBS = sp.spawn12_code()
+CHAT_IN = {0x49A93B: "e8c0533200", 0x49A971: "e8ca533200",
+           sp.CHAT_FLOOD_VA: sp.CHAT_FLOOD.hex(), sp.CHAT_STRIP_VA: sp.CHAT_STRIP.hex()}
+LIVE.update({sp.SPAWN_GET: _GET.hex(), **{at: stub.hex() for at, stub in _STUBS.values()},
+             sp.SPECTATOR_VA: sp.SPECTATOR_ON.hex(), sp.SPEC_CAVE: sp.SPEC_STUBS.hex(), **CHAT_IN})
 
 
 def fake_exe(sites: dict, laa: bool = True) -> bytes:
@@ -161,7 +169,15 @@ def test_speed_is_always_one_answer(tmp_path):
     by = {f.key: f for f in sp.check(write(tmp_path, {**LIVE, **{0x4C4B13: "03"}})).findings}
     assert by["speed"].level == sp.UNKNOWN and by["speed"].detail == "Unknown."
     by = {f.key: f for f in sp.check(write(tmp_path, LIVE)).findings}
-    assert by["speed"].level == sp.GOOD and by["speed"].detail == "125 Hz."
+    assert by["speed"].level == sp.GOOD and by["speed"].detail == "125 Hz. " + sp.SPEED_SCOPE
+
+
+def test_speed_row_says_where_the_setting_applies(tmp_path):
+    """review 2026-12-15 (01-server 15): the byte is one branch of
+    NapiNPServer_GetSendHoldoffTicks @0x4C4AB0 (kong.c); LAN and NovaWorld
+    games pick their own rate."""
+    speed = {f.key: f for f in sp.check(write(tmp_path, LIVE)).findings}["speed"]
+    assert "LAN or NovaWorld" in speed.detail and speed.short == "125 Hz"
 
 
 def live_server(speed="01", arena=0x20000000):
@@ -210,7 +226,7 @@ def test_the_running_server_wins_and_a_pending_restart_is_named(tmp_path):
     assert sp.check(path, live_server(arena=0x40000000)).headline.startswith("125 Hz · 1 GB ·")
     r = sp.check(path, live_server(speed="02", arena=0x40000000))
     by = {f.key: f for f in r.findings}
-    assert by["speed"].detail == "64 Hz now - 125 Hz after the next server restart."
+    assert by["speed"].detail.startswith("64 Hz now - 125 Hz after the next server restart.")
     assert by["speed"].level == sp.INFO and r.headline.startswith("64 Hz · 1 GB")
 
 
@@ -241,9 +257,20 @@ def test_a_dead_or_odd_live_read_falls_back_to_the_files(tmp_path):
 
     def closed(address, size):
         raise OSError("gone")
-    for live in (closed, lambda a, s: None, live_server(speed="07", arena=0x12345678)):
+    for live in (closed, lambda a, s: None):
         by = {f.key: f for f in sp.check(path, live).findings}
-        assert by["memory"].detail == "1 GB." and by["speed"].detail == "125 Hz."
+        assert by["memory"].detail == "1 GB." and by["speed"].detail.startswith("125 Hz.")
+
+
+def test_a_live_value_without_a_name_is_said_not_hidden(tmp_path):
+    """review 2026-12-15 (01-server 33): a read that worked but found a value
+    WolfRAT has no name for used to show the file's value as if it were in use."""
+    hook_dll(tmp_path, 0x40000000)
+    path = write(tmp_path, LIVE)
+    by = {f.key: f for f in sp.check(path, live_server(speed="03", arena=0x30000000)).findings}
+    assert by["speed"].detail == "Unknown (send hold-off 3) now - 125 Hz after the next server restart."
+    assert by["speed"].short == "Unknown Hz" and by["speed"].level == sp.INFO
+    assert by["memory"].detail == "768 MB now - 1 GB after the next server restart."
 
 
 def test_1gb_without_large_address_aware_is_a_warning(tmp_path):
@@ -275,9 +302,93 @@ def test_spawn_protection_fixed_in_the_exe(tmp_path):
 
 
 def test_long_chat_without_colours(tmp_path):
-    sites = {**STOCK, **{0x49A93B: "e8c0533200", 0x49A9DC: "6800fe7b00"}}
+    sites = {**STOCK, **CHAT_IN, 0x49A9DC: "6800fe7b00"}
     r = sp.check(write(tmp_path, sites))
     assert "without colours" in {f.key: f for f in r.findings}["long_chat"].detail
+
+
+def test_single_byte_lookalikes_are_not_patches(tmp_path):
+    """review 2026-12-15 (01-server 31): junk after the first byte used to read
+    as spawn protection from game.cfg, spectator chat, or long chat 'plain'."""
+    junk = {**STOCK, 0x516BBA: "e8aabbccdd9090909090", 0x5137C7: "e9aabbccdd",
+            0x49A93B: "e8c0533200", 0x49A9DC: "aabbccddee"}
+    by = {f.key: f for f in sp.check(write(tmp_path, junk, "e_spawn_protection = 5\n")).findings}
+    assert by["spawn"].level == sp.UNKNOWN and by["spectator"].level == sp.UNKNOWN
+    assert by["long_chat"].level == sp.UNKNOWN
+    with_code = {**STOCK, **CHAT_IN, 0x49A9DC: "aabbccddee"}            # right code, odd send bytes
+    assert sp.long_chat(sp.Exe(fake_exe(with_code))) is None
+
+
+def test_hole_skip_jump_elsewhere_is_cannot_tell_not_missing(tmp_path):
+    """review 2026-12-15 (01-server 32): another tool's hole-skip at another address."""
+    sites = {**STOCK, 0x4C4B13: "01", 0x626954: "e9" + struct.pack("<i", 0x7BF000 - 0x626959).hex() + "90"}
+    r = sp.check(write(tmp_path, sites))
+    hole = {f.key: f for f in r.findings}["hole_skip"]
+    assert hole.level == sp.UNKNOWN and "Hole-skip" not in r.headline
+
+
+def test_spawn_seconds_loaded_and_waiting_are_both_said(tmp_path):
+    """review 2026-12-15 (01-server 43): game.cfg is read at start-up."""
+    path = write(tmp_path, LIVE, "e_spawn_protection = 3\n")
+    loaded = memory({sp.SPAWN_GLOBAL: struct.pack("<i", 5)})
+    spawn = {f.key: f for f in sp.check(path, loaded).findings}["spawn"]
+    assert spawn.detail == "Set in game.cfg: 5 seconds now - 3 seconds after the next server restart."
+    same = memory({sp.SPAWN_GLOBAL: struct.pack("<i", 3)})
+    assert {f.key: f for f in sp.check(path, same).findings}["spawn"].detail == \
+        "Set in game.cfg: e_spawn_protection = 3 seconds."
+    assert sp.live_stamp(loaded) != sp.live_stamp(same)                # a change re-checks the page
+
+
+@pytest.mark.parametrize("value, words", [("inf", "inf"), ("seven", "seven"), ("1e999", "1e999")])
+def test_lock_framerate_that_is_not_a_number(tmp_path, value, words):
+    """review 2026-12-15 (01-server 44): 'inf' raised; a word read as 'no line'."""
+    fps = {f.key: f for f in sp.check(write(tmp_path, LIVE, f"lock_framerate = {value}\n")).findings}["fps"]
+    assert fps.level == sp.WARN and f"lock_framerate = {words}" in fps.detail and "not a number" in fps.detail
+
+
+def test_cut_short_or_damaged_exe_never_raises(tmp_path):
+    """review 2026-12-15 (01-server 36): IndexError / ValueError / struct.error
+    escaped check(), which promises never to raise."""
+    whole = fake_exe(LIVE)
+    for cut in (0x200, 0x1000, 0x100000, 0x300000, len(whole) - 1):
+        (tmp_path / "jointops.exe").write_bytes(whole[:cut])
+        r = sp.check(str(tmp_path / "jointops.exe"))
+        assert not r.known and r.findings == () and "Could not read the server exe" in r.headline
+    assert "cut short" in r.headline
+
+
+def test_an_unknown_exe_shows_no_rows_and_a_steam_copy_is_named(tmp_path):
+    """review 2026-12-15 (01-server 46, 60)."""
+    r = sp.check(write(tmp_path, {}))
+    assert not r.known and r.findings == ()
+    data = bytearray(fake_exe({}))
+    struct.pack_into("<I", data, 0x80 + 8, sp.BUILD_STAMP_1757)        # the 1.7.5.7 build stamp
+    (tmp_path / "jointops.exe").write_bytes(bytes(data))
+    r = sp.check(str(tmp_path / "jointops.exe"))
+    assert r.headline == sp.STEAM_COPY and "Steam" in r.headline
+
+
+def test_old_2gb_values_get_a_row(tmp_path):
+    """review 2026-12-15 (01-server 26): public note 04's withdrawn patch."""
+    old = {**LIVE, **{va: "00000080" for va in sp.OLD_2GB_SITES}}
+    row = {f.key: f for f in sp.check(write(tmp_path, old)).findings}.get("old_2gb")
+    assert row is not None and row.level == sp.INFO and row.doc.endswith("04-memory-2gb.md")
+    retail = {**LIVE, **{va: "00000020" for va in sp.OLD_2GB_SITES}}
+    assert "old_2gb" not in {f.key for f in sp.check(write(tmp_path, retail)).findings}
+    assert sp.old_2gb_patch(sp.Exe(fake_exe(LIVE))) is None                     # mixed: leave alone
+
+
+def test_a_renamed_running_exe_names_what_starts_next(tmp_path):
+    """review 2026-12-15 (01-server 45): the Patcher's steps rename the running
+    exe to the backup name; the new jointops.exe counts after a restart."""
+    (tmp_path / "jointops_before_wolfrat.exe").write_bytes(fake_exe(STOCK))
+    (tmp_path / "jointops.exe").write_bytes(fake_exe(LIVE))
+    r = sp.check(str(tmp_path / "jointops_before_wolfrat.exe"))
+    row = {f.key: f for f in r.findings}["next_start"]
+    assert "jointops.exe" in row.detail and "125 Hz" in row.detail
+    (tmp_path / "jointops.exe").write_bytes(fake_exe(STOCK))           # same bytes: no row
+    assert "next_start" not in {f.key for f in sp.check(str(tmp_path / "jointops_before_wolfrat.exe")).findings}
+    assert "next_start" not in {f.key for f in sp.check(str(tmp_path / "jointops.exe")).findings}
 
 
 def test_an_exe_we_do_not_know_says_so(tmp_path):
@@ -517,8 +628,9 @@ def test_tac_launcher_server_is_not_red(tmp_path):
     assert by["hole_skip"].detail.startswith("Not needed: Smart Resend handles lost packets.")
     assert "backup" in by["hole_skip"].detail
     assert by["kill_list"].level == sp.GOOD and "added when the server starts" in by["kill_list"].detail
-    assert by["spectator"].level == sp.GOOD and "onHook's version" in by["spectator"].detail
+    assert by["spectator"].level == sp.GOOD and "hook DLL adds its own version" in by["spectator"].detail
     assert by["admin_crash"].level == sp.GOOD
+    assert not any("onhook" in f.detail.lower() for f in r.findings if f.key != "smart_resend")
 
 
 def test_smart_resend_row_sits_under_hole_skip(tmp_path):
@@ -542,7 +654,8 @@ def test_long_chat_is_not_claimed_from_the_hook(tmp_path):
 def test_smart_resend_with_the_guard_off_warns(tmp_path):
     by = {f.key: f for f in tac_report(tmp_path, guard="0").findings}
     assert by["smart_resend"].level == sp.WARN and "NetStaleHeadGuardEnabled" in by["smart_resend"].detail
-    assert by["hole_skip"].level == sp.GOOD                 # the hooks are still there
+    # review 2026-12-15 (01-server 23): "not needed" only while Smart Resend's row is green
+    assert not by["hole_skip"].detail.startswith("Not needed")
 
 
 def test_dedup_off_is_said(tmp_path):
@@ -552,7 +665,7 @@ def test_dedup_off_is_said(tmp_path):
 
 def test_without_smart_resend_the_hooks_hole_skip_is_reported(tmp_path):
     by = {f.key: f for f in tac_report(tmp_path, resend=False).findings}
-    assert by["smart_resend"].level == sp.INFO and by["smart_resend"].detail.startswith("Not in")
+    assert "smart_resend" not in by          # review 2026-12-15 (01-server 47): no TAC row without it
     hole = by["hole_skip"]
     assert hole.level == sp.WARN and "added when the server starts" in hole.detail
     assert "64 Hz version on a 125 Hz server" in hole.detail
@@ -578,6 +691,18 @@ def test_a_hook_inside_the_exe_is_not_smart_resend(tmp_path):
     exe = sp.Exe(fake_exe(LIVE))
     assert sp.smart_resend_hooks(exe, live) is False
     assert sp.smart_resend_hooks(exe, None) is None
+
+
+def test_one_foreign_call_hook_is_not_smart_resend(tmp_path):
+    """review 2026-12-15 (01-server 23): only the walk hook (the stale-head guard)
+    counts; another DLL hooking one call site made both rows green."""
+    live = memory({sp.RESEND_CALL_VA: bytes.fromhex("e815b4ffff"),
+                   sp.RESEND_NACK_VA: bytes.fromhex("e87d96ea02"),             # leaves the exe
+                   sp.RESEND_WALK_VA: bytes.fromhex("8b8fb8070000"),          # stock walk
+                   sp.SPEED_VA: bytes.fromhex("01")})
+    r = sp.check(write(tmp_path, {**STOCK, 0x4C4B13: "01"}), live)
+    by = {f.key: f for f in r.findings}
+    assert "smart_resend" not in by and by["hole_skip"].level == sp.BAD
 
 def test_tac_launcher_dll_memory_is_found(tmp_path):
     """TAC launcher onHook 0.1.34 stores the size at [ebp-11Ch], not [ebp-128h], and

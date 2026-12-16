@@ -887,24 +887,45 @@ class LinkFixesTests(unittest.TestCase):
     def test_one_deadline_for_a_whole_answer(self):
         """A byte every 0.1 s (each read well inside its own 0.25 s) used to
         be waited out however long it took (core fault 21)."""
+        # Deterministic (tabs-server, 2026-12-16): the session runs on a fake
+        # clock and each reply byte is there at once but costs 0.125 s of it
+        # (exact in binary, so the count below cannot drift by one).
+        # The old version trickled real bytes from a thread with sleep(0.1):
+        # in the last 0.1 s before the deadline the session reads with
+        # wait = time left, so whether that read timed out in the fake
+        # transport ('scripted receive timed out') or the next loop saw the
+        # deadline ('answer took over') was down to thread timing (failed
+        # 3 of 6 runs on dfefb4a).
         reply = server_frame(b"GAME\x00")
-        transport = ScriptedTransport([server_frame(b"D" * 32 + b"\x00"),
-                                       server_frame(b"User logged in\x00")])
-        session = self._session(transport, answer_deadline=0.5)
+        now = [1000.0]
+
+        class Trickle(ScriptedTransport):
+            def sendall(self, data):
+                super().sendall(data)
+                if len(self.sent) == 2:          # login, then the command
+                    self.queue(*(bytes([byte]) for byte in reply))
+
+            def recv(self, size, timeout):
+                chunk = super().recv(size, timeout)
+                if len(self.sent) >= 2:          # a reply byte: 0.125 s each
+                    self.reads.append(timeout)
+                    now[0] += 0.125
+                return chunk
+
+        transport = Trickle([server_frame(b"D" * 32 + b"\x00"),
+                             server_frame(b"User logged in\x00")])
+        transport.reads = []
+        session = self._session(transport, answer_deadline=0.5, clock=lambda: now[0])
         self.addCleanup(session.close)
 
-        def trickle():
-            transport.wait_for_sends(2)
-            for byte in reply:
-                time.sleep(0.1)
-                transport.queue(bytes([byte]))
-
-        threading.Thread(target=trickle, daemon=True).start()
-        started = time.monotonic()
         with self.assertRaises(TimeoutError) as caught:
             session.execute_raw("GET GAMESTATE").result(timeout=5)
-        self.assertLess(time.monotonic() - started, 1.5)
         self.assertIn("answer took over", str(caught.exception))
+        # Every read was well inside its own 0.25 s, yet the answer stopped
+        # at the 0.5 s deadline: four bytes of the frame, not all of it.
+        self.assertTrue(all(wait > 0 for wait in transport.reads))
+        self.assertEqual(4, len(transport.reads))
+        self.assertLess(len(transport.reads), len(reply))
 
     def test_an_answer_nobody_asked_for_drops_the_link_before_sending(self):
         """One extra answer would hand every later answer to the wrong

@@ -28,7 +28,15 @@ EXTENSIONS = (".bms", ".npj", ".npz")
 # Game-mode prefixes seen on map names ("TD - Sulphur Creek", "AS-Villa", "AAS_E_Karo").
 MODE_PREFIXES = ("aas", "as", "ad", "ctf", "ct", "cp", "dm", "fb", "koth", "sd", "tdm", "td", "tk", "wp")
 _PREFIX_RE = re.compile(r"^(?:%s)\s*[-_:]\s*" % "|".join(MODE_PREFIXES), re.IGNORECASE)
-_QUERY_PREFIX_RE = re.compile(r"^[a-z]{2,4}\s*[-_:]\s*|^[a-z]{2,4}\s+", re.IGNORECASE)
+# Only a REAL game-mode prefix may be dropped from what was typed (review-1215
+# 05 B5: any 2-4 letter first word was thrown away, so '!map old town' loaded
+# TD - Downtown and '!map the harbour' loaded AS - Harbour).
+# A 2-4 letter word WITH a separator ('ts-sul') still reads as a mistyped prefix,
+# but then a single hit is only offered, never loaded.
+_QUERY_PREFIX_RE = re.compile(r"^[a-z]{2,4}\s*[-_:]\s*|^(?:%s)\s+" % "|".join(MODE_PREFIXES),
+                              re.IGNORECASE)
+_REAL_PREFIX_RE = re.compile(r"^(?:%s)(?:\s*[-_:]\s*|\s+)" % "|".join(MODE_PREFIXES),
+                             re.IGNORECASE)
 _TRAINING_FILE_RE = re.compile(r"^\d\dtr", re.IGNORECASE)
 
 EXACT, START, ANYWHERE = 3, 2, 1
@@ -112,6 +120,14 @@ def find(query: str, entries: Iterable[MapEntry], prefer_tac: bool = True) -> Ma
         unique.setdefault(entry.file.casefold(), entry)
     pool = list(unique.values())
 
+    # The file name as typed, before anything is squashed (05 B6: three pairs
+    # of live maps, e.g. 'AS-Cargo Bridge.npj' / 'AS-CargoBridge.npj', squash
+    # to one key and could not be picked at all).
+    typed = (query or "").strip().casefold()
+    exact = [e for e in pool if typed in (e.file.casefold(), strip_ext(e.file).casefold())]
+    if len(exact) == 1:
+        return MapMatch(entry=exact[0])
+
     scored = [(_level(q, e), e) for e in pool]
     scored = [(lvl, e) for lvl, e in scored if lvl]
     if not scored:
@@ -121,9 +137,9 @@ def find(query: str, entries: Iterable[MapEntry], prefer_tac: bool = True) -> Ma
         if rest and rest != q and len(rest) >= 3:
             hits = [e for e in pool if _level(rest, e, bare_only=True)]
             hits.sort(key=lambda e: (is_training(e), e.name.lower()))
-            if len(hits) == 1:
+            if len(hits) == 1 and _REAL_PREFIX_RE.match((query or "").strip()):
                 return MapMatch(entry=hits[0])
-            return MapMatch(choices=hits)
+            return MapMatch(choices=hits)        # never loaded on a guess
         return MapMatch()
 
     def rank(item):
@@ -141,14 +157,23 @@ def find(query: str, entries: Iterable[MapEntry], prefer_tac: bool = True) -> Ma
 
 def choices_lines(typed: str, choices: list, limit: int = 59, max_lines: int = 2) -> list:
     """'Which map? TD - Sulphur Creek, DM - Sulphur Creek, ...' in chat-sized lines."""
+    # Two different files with the same title are shown by file name, so the
+    # mod can type that (05 B6: 'Which one? AS - Sungai Lumbermill TAC' had
+    # one name and no way to choose).
+    titles = {}
+    for entry in choices:
+        titles.setdefault(entry.name, set()).add(entry.file.casefold())
     names = []
     for entry in choices:
-        if entry.name not in names:
-            names.append(entry.name)
+        shown = entry.file if len(titles.get(entry.name, ())) > 1 else entry.name
+        if shown not in names:
+            names.append(shown)
     lines, line = [], "Which one? "
     for index, name in enumerate(names):
         piece = name if line.endswith("? ") else ", " + name
-        if len(line) + len(piece) > limit:
+        # 05 B13: a line broken here gets a ',' too, so keep room for it.
+        room = limit if index == len(names) - 1 else limit - 1
+        if len(line) + len(piece) > room:
             if len(lines) + 1 >= max_lines:
                 more = f" +{len(names) - index} more"
                 line = line if len(line) + len(more) <= limit else line[:limit - len(more)]

@@ -204,3 +204,17 @@ def test_the_bundled_helper_is_a_32_bit_dll_that_exports_the_block():
     pe = struct.unpack_from("<I", image, 0x3C)[0]
     assert struct.unpack_from("<H", image, pe + 4)[0] == 0x14C
     assert lag_comp.export_rva(image, mr.EXPORT_NAME)
+
+
+def test_a_refused_helper_copy_says_so_in_plain_words(tmp_path, monkeypatch):
+    """Review 2026-12-15, Server 1: an antivirus that blocks the helper file
+    gave a raw PermissionError."""
+    monkeypatch.setattr(mr, "_bundled_bytes", b"not a real dll")
+
+    def refuse(src, dst):
+        raise PermissionError(13, "Access is denied", dst)
+    monkeypatch.setattr(mr.os, "replace", refuse)
+    with pytest.raises(mr.MapRescanError, match="antivirus") as caught:
+        mr.materialize_dll(str(tmp_path))
+    assert "Access is denied" in str(caught.value)
+    assert str(caught.value).startswith("Not rescanned:")

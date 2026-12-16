@@ -222,6 +222,11 @@ class MapClock:
                      read_at: float, now: float) -> Optional[int]:
         if map_name != self.map_name:
             self.map_name, self._map_at, self._running = map_name, now, False
+        elif self._map_at is not None and now < self._map_at:
+            # The PC's clock was put back: start this map's mark again, or every
+            # reading would count as 'from before this map' until the wall
+            # clock caught up (review 02-now-playing 9).
+            self._map_at = now
         if remaining is None or read_at < self._map_at:
             return None                 # a reading from before this map says nothing about it
         if remaining > 0 and read_at >= self._map_at + self.GRACE:

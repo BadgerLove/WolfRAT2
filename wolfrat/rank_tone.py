@@ -97,22 +97,33 @@ def _helper_bytes() -> bytes:
         src = bundled_dll_path()
         if not src:
             raise RankToneError("the rank sound helper is missing from this build")
-        with open(src, "rb") as fh:
-            _bundled_bytes = fh.read()
+        try:
+            with open(src, "rb") as fh:
+                _bundled_bytes = fh.read()
+        except OSError as exc:
+            raise RankToneError("WolfRAT could not read its own rank sound helper "
+                                f"({exc.strerror or exc})") from exc
     return _bundled_bytes
 
 
 def materialize_dll(data_dir: str) -> tuple[str, str]:
-    """Copy the bundled helper to data_dir/wolfrat_ranktone_<sha8>.dll."""
+    """Copy the bundled helper to data_dir/wolfrat_ranktone_<sha8>.dll.
+
+    A copy Windows refuses (an antivirus, a folder WolfRAT may not write to)
+    is a RankToneError in plain words (review 2026-12-15, Server 1)."""
     data = _helper_bytes()
     name = LOADED_PREFIX + hashlib.sha256(data).hexdigest()[:8] + ".dll"
     dest = os.path.join(data_dir, name)
-    if not os.path.exists(dest):
-        os.makedirs(data_dir, exist_ok=True)
-        tmp = dest + ".tmp"
-        with open(tmp, "wb") as fh:
-            fh.write(data)
-        os.replace(tmp, dest)
+    try:
+        if not os.path.exists(dest):
+            os.makedirs(data_dir, exist_ok=True)
+            tmp = dest + ".tmp"
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, dest)
+    except OSError as exc:
+        raise RankToneError(f"Windows would not let WolfRAT write {name} into its folder "
+                            f"({exc.strerror or exc}); an antivirus may have blocked it") from exc
     return dest, name
 
 

@@ -332,3 +332,99 @@ def test_page_fits_1024x768(qapp, tmp_path):
     for group in panel.findChildren(QGroupBox):
         assert group.height() >= group.minimumSizeHint().height()
     tabs.hide()
+
+
+# ---- review 2026-12-15 (01-server): the fixes ----------------------------------
+
+def test_a_second_round_never_renames_over_the_first_backup(tmp_path):
+    """01-server 11: taking grass out again told the player to rename over the
+    true original."""
+    path = game(tmp_path)
+    first = C.build(path, all_on())
+    (tmp_path / "jointops_before_wolfrat.exe").write_bytes(b"the true original")
+    open(path, "wb").write(open(first.exe_path, "rb").read())          # swapped in
+    second = C.build(path, all_on(grass=False))
+    step = second.steps[1]
+    assert "jointops_before_wolfrat_2.exe" in step and "Keep jointops_before_wolfrat.exe" in step
+
+
+def test_grass_that_cannot_be_read_is_greyed_not_nothing_to_build(qapp, tmp_path):
+    """01-server 21: 'This exe already has everything ticked here' was untrue."""
+    from wolfrat.client_patcher_panel import ClientPatcherPanel
+    first = C.build(game(tmp_path), all_on(grass=False))
+    data = bytearray(open(first.exe_path, "rb").read())
+    img = P.Image(bytes(data))
+    off = img.offset(0x7DEA3C, 4)
+    data[off:off + 4] = struct.pack("<f", 96.0)                          # a radius WolfRAT did not write
+    folder = tmp_path / "odd"
+    folder.mkdir()
+    panel = ClientPatcherPanel(None)
+    panel.choose(game(folder, data=bytes(data)))
+    grass = panel.boxes["grass"]
+    assert panel.state.grass is None and not grass.isEnabled() and not grass.isChecked()
+    assert "something else" in panel.notes["grass"].text()
+
+
+def test_vehicle_v2_says_it_is_not_yet_proven(qapp, tmp_path):
+    """01-server 25: public note 02, 'Version 2 ... in-game test owed'."""
+    from wolfrat.client_patcher_panel import ClientPatcherPanel
+    panel = ClientPatcherPanel(None)
+    panel.choose(game(tmp_path))
+    vehicle = panel.boxes["vehicle"]
+    assert "not yet proven in game" in vehicle.text() and "not yet tested" in vehicle.toolTip()
+    assert vehicle.isChecked()                     # default unchanged: listed for Dale instead
+    assert "not yet proven" not in panel.boxes["laa"].text()
+
+
+def test_old_2gb_values_on_a_client(qapp, tmp_path):
+    """01-server 26."""
+    from wolfrat import server_patches as sp
+    from wolfrat.client_patcher_panel import ClientPatcherPanel
+    old = {**CLIENT, **{va: "00000080" for va in sp.OLD_2GB_SITES}}
+    path = game(tmp_path, data=fake_exe(old, laa=False))
+    assert C.read_state(path).old_2gb and not C.default_choice(C.read_state(path)).revert_2gb
+    panel = ClientPatcherPanel(None)
+    panel.choose(path)
+    assert not panel.old_2gb_row.isHidden() and not panel.old_2gb_box.isChecked()
+    panel.old_2gb_box.setChecked(True)
+    panel.build()
+    exe = sp.Exe(open(panel.result.exe_path, "rb").read())
+    assert P.OLD_2GB_WORDS in panel.result.changed
+    assert all(exe.read(va, 4) == sp.OLD_2GB_OFF for va in sp.OLD_2GB_SITES)
+    panel.choose(game(tmp_path / ".." / tmp_path.name, "plain.exe"))
+    assert panel.old_2gb_row.isHidden()
+
+
+def test_a_cut_short_exe_is_not_called_recognised(qapp, tmp_path):
+    """01-server 36: a 1 MB stump read as 'recognised'."""
+    from wolfrat.client_patcher_panel import ClientPatcherPanel
+    whole = fake_exe(CLIENT, laa=False)
+    panel = ClientPatcherPanel(None)
+    for cut in (0x300, 0x100000, len(whole) - 1):
+        stump = tmp_path / f"cut{cut}.exe"
+        stump.write_bytes(whole[:cut])
+        with pytest.raises(P.PatchError):
+            C.read_state(str(stump))
+        panel.choose(str(stump))
+        assert panel.state is None and not panel.build_btn.isEnabled()
+
+
+def test_read_again_and_plain_messages(qapp, tmp_path):
+    """01-server 57, 59, 60."""
+    from wolfrat import server_patches as sp
+    from wolfrat.client_patcher_panel import ClientPatcherPanel
+    from wolfrat.server_patcher_panel import STEAM_NOTE
+    path = game(tmp_path)
+    panel = ClientPatcherPanel(None)
+    panel.choose(path)
+    assert panel.boxes["vehicle"].isEnabled()
+    first = C.build(path, all_on(grass=False))
+    open(path, "wb").write(open(first.exe_path, "rb").read())
+    panel.reread_btn.click()
+    assert not panel.boxes["vehicle"].isEnabled()                       # now "already in"
+    panel.choose(str(tmp_path / "moved.exe"))
+    assert "not there" in panel.status_lbl.text() and "\\\\" not in panel.status_lbl.text()
+    data = bytearray(fake_exe({}, laa=False))
+    struct.pack_into("<I", data, 0x80 + 8, sp.BUILD_STAMP_1757)
+    panel.choose(game(tmp_path, "steam.exe", bytes(data)))
+    assert panel.status_lbl.text() == STEAM_NOTE

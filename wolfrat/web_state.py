@@ -127,10 +127,18 @@ def next_entry(entries):
     marked = next((entry for entry in entries if entry.is_next), None)
     if marked is not None:
         return marked, False
-    for index, entry in enumerate(entries):
-        if entry.is_current:
-            return entries[(index + 1) % len(entries)], True
-    return None, False
+    current = [index for index, entry in enumerate(entries) if entry.is_current]
+    if len(current) != 1:
+        # none, or several rows tagged current: no honest guess (review 02-now-playing 5)
+        return None, False
+    index = current[0]
+    entry = entries[index]
+    if getattr(entry, "double_time", False) and not getattr(entry, "is_flipped", False):
+        # An x2 map in its first half: the same map plays again, sides swapped
+        # (novaworld-net-re.md 5.70.4 step 3; the list's (2x) / (IS FLIPPED)
+        # tags, Kong.c L38659-38680).
+        return entry, True
+    return entries[(index + 1) % len(entries)], True
 
 
 def plain_map_name(filename) -> str:

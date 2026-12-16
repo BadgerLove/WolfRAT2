@@ -137,7 +137,8 @@ class QtAdminDispatcher(QObject):
         error: BaseException | None,
     ) -> None:
         from wolfrat.protocol import wire_log
-        wire_log(f"[DISPATCH] _deliver: context={pending.context} error={error} accepted={getattr(result, 'accepted', None)} verified={getattr(result, 'verified', None)}")
+        # Only failures are written to the wire log: two debug lines per
+        # admin action were 1 line in 20 of it (review 03-console 9).
         if error is not None:
             wire_log(f"[DISPATCH] FAILED (error): {pending.context} failed: {error}")
             self._report_failure(
@@ -173,7 +174,6 @@ class QtAdminDispatcher(QObject):
             wire_log(f"[DISPATCH] FAILED (verification): {message}")
             self._report_failure(pending, message)
             return
-        wire_log(f"[DISPATCH] SUCCESS: {pending.context}")
         if pending.on_success is not None:
             try:
                 pending.on_success(result)
