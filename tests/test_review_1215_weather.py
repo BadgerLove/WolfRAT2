@@ -276,3 +276,133 @@ def test_a_failed_swap_deletes_the_temp_file(tmp_path, monkeypatch):
     with pytest.raises(sky.SkyError):
         sky.install_block(tmp_path)
     assert not (tmp_path / "server.wac.wolfrat-new").exists()
+
+
+# ---- 14 #7: no "Sky: Blood Moon." when nothing can show ----------------------
+
+def _g_writes(server):
+    return [n for n in range(214, 249) if server.g(n) not in (0,)]
+
+
+@pytest.mark.parametrize("case", ["retail exe", "not installed", "script not loaded"])
+def test_a_map_sky_is_not_announced_when_it_cannot_show(qtbot, tmp_path, case):
+    server = FakeSkyServer(capable=case != "retail exe", script=case != "script not loaded")
+    page, server, said, logged, now = make_page(qtbot, tmp_path, server=server,
+                                                 installed=case != "not installed")
+    page._map_rules["Map One"] = "bloodmoon"
+    settle(page, server, now, seconds=20)                    # ping times out on 'not loaded'
+    assert said == []
+    assert server.applied == []
+    assert page.keeper.active is None
+    if case == "script not loaded":
+        assert page._script == "no"
+        page._scene_clicked("toxic")                         # the button refuses too
+        assert said == [] and "next map load" in page.now_lbl.text()
+
+
+def test_the_map_sky_is_announced_once_the_script_answers(qtbot, tmp_path):
+    page, server, said, logged, now = make_page(qtbot, tmp_path)
+    page._map_rules["Map One"] = "bloodmoon"
+    page._pump()                                               # before the ping is answered
+    assert said == []
+    settle(page, server, now)
+    assert said == ["Sky: Blood Moon."]
+    assert server.held["fogcolor"] is not None
+
+
+# ---- 14 #11: "Keep it for" is saved when changed -----------------------------
+
+def test_sky_minutes_are_saved_when_changed(qtbot, tmp_path):
+    page, *_ = make_page(qtbot, tmp_path)
+    page.minutes_spin.setValue(17)
+    saved = json.loads((tmp_path / "wolfrat_sky.json").read_text(encoding="utf-8"))
+    assert saved["minutes"] == 17
+    from wolfrat.sky_page import SkyPage
+    reopened = SkyPage(tmp_path / "wolfrat_sky.json")
+    qtbot.addWidget(reopened)
+    reopened._timer.stop()
+    assert reopened.minutes_spin.value() == 17
+
+
+# ---- 14 #12: a coloured strike never gets stuck ------------------------------
+
+def test_a_strike_is_dropped_when_the_script_check_fails(qtbot, tmp_path):
+    server = FakeSkyServer(script=False)
+    page, server, said, logged, now = make_page(qtbot, tmp_path, server=server)
+    assert page.coloured_strike("Mod", (255, 0, 0)) is None     # accepted while checking
+    settle(page, server, now, seconds=20)
+    assert page._script == "no"
+    assert page._strike is None
+    assert all(c.code != sky.CMD_LIGHTNING for c in page.sender.queued())
+    assert any("strike dropped" in line for line in logged)
+    # the next one gets the real reason, not 'wait for the last strike'
+    assert "wait for the last strike" not in (page.coloured_strike("Mod", (0, 0, 255)) or "")
+
+
+def test_a_strike_is_dropped_after_15_seconds_with_nobody_to_run_the_script(qtbot, tmp_path):
+    server = FakeSkyServer()
+    server.players = 0                                        # the script sits still
+    page, server, said, logged, now = make_page(qtbot, tmp_path, server=server)
+    page.server_tick(server, True, "Map One", 0, True)
+    assert page.coloured_strike("Mod", (255, 0, 0)) is None
+    settle(page, server, now, seconds=10)
+    assert page._strike is not None                           # still waiting
+    settle(page, server, now, seconds=8)
+    assert page._strike is None
+    assert page.coloured_strike("Mod", (0, 255, 0)) is None   # a new one is taken
+
+
+# ---- 14 #13 and #6: chat lines fit, coloured ---------------------------------
+
+def test_sky_list_lines_keep_one_spare_for_the_comma():
+    import random
+    rng = random.Random(7)
+    worst = 0
+    for _ in range(3000):
+        names = ["".join(rng.choice("abcdefghij") for _ in range(rng.randint(3, 24)))
+                 for _ in range(rng.randint(1, 30))]
+        lines = sky.chat_lines("Skies:", names)
+        worst = max([worst] + [len(line) for line in lines])
+        assert "".join(lines).replace(",", "").replace(" ", "").replace("Skies:", "") == \
+            "".join(names)                                     # nothing lost
+    assert worst <= 59
+
+
+def _sky_and_weather_lines():
+    keeper = sky.SkyKeeper(clock=lambda: 0.0)
+    lines = []
+    long_name = sky.Scene("x" * 24, "X" * 24, sky.Look({"fog": (1, 2, 3)}), builtin=False)
+    for scene in list(sky.BUILTIN_SCENES) + [long_name]:
+        lines += [keeper.show(scene, "mod", 240).announce, keeper.show(scene, "mod").announce]
+    lines += [keeper.off().announce, "Sky: back to normal for the last minute.",
+              "Sky demo over: back to normal.", sky.CHAT_USAGE, sky.LIGHTNING_USAGE]
+    lines += sky.chat_lines("Skies:", [s.key for s in sky.BUILTIN_SCENES] + ["x" * 24] * 3)
+    lines += ["Weather: custom weather rolling in for 240 min.", "The weather is clearing.",
+              "Clear skies for 240 min.", "Earthquake!", "The map's own weather is back.",
+              "Weather: the sky is clouding over...", "Weather: blizzard moving in."]
+    return [line for line in lines if line]
+
+
+def test_every_weather_and_sky_line_goes_out_coloured_and_fits():
+    """14 #6 (core-chat wired send_chat to app.say_public, tone INFO): each line
+    gets a colour, and fits 59 on a stock server (the code is stripped there)
+    and 118 on a long chat server (the code counts)."""
+    from wolfrat import chat_markup, chat_out
+    from wolfrat.protocol import split_chat
+    for line in _sky_and_weather_lines():
+        out = chat_out.coloured(line, chat_out.INFO)
+        assert out.startswith("<c") and chat_out.has_colour(out)
+        stock = chat_out.for_admin(out, extended=False)
+        assert len(stock) <= 59 and not chat_out.has_colour(stock), line
+        assert len(chat_out.for_admin(out, extended=True)) <= 118
+        assert len(split_chat(stock)) == 1, line                 # never split into a stray word
+        assert len(chat_markup.visible(out).split()) <= 23
+
+
+def test_the_weather_tab_is_wired_to_say_public_with_a_colour():
+    """The wiring core-chat added in app.py (read from the source: the main
+    window is too big to build here)."""
+    text = (ROOT / "wolfrat" / "app.py").read_text(encoding="utf-8")
+    start = text.index("self.weather_tab = WeatherTab(")
+    block = text[start:start + 600]
+    assert "say_public(" in block and "tone=chat_out.INFO" in block and "exempt=True" in block

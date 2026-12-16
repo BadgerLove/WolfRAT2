@@ -206,6 +206,7 @@ class SkyPage(QWidget):
         self.minutes_spin.setSuffix(" min")
         self.minutes_spin.setSpecialValueText("until the map changes")
         self.minutes_spin.setValue(int(settings.get("minutes", 0) or 0))
+        self.minutes_spin.valueChanged.connect(self._save)     # 14-weather 11
         row.addWidget(self.minutes_spin, 1)
         scenes_box.addLayout(row)
         row = QHBoxLayout()
@@ -486,7 +487,22 @@ class SkyPage(QWidget):
             return "This server's exe cannot send sky colours (it needs the sky-colour patch)."
         if not self._installed:
             return "Install the sky lines in server.wac first (button above)."
+        if self._script == "no":
+            # the same refusal as !sky (chat_problem): nothing would show (14-weather 7)
+            return ("The sky lines are in server.wac but the server has not loaded them yet: "
+                    "they start working at the next map load.")
         return None
+
+    def can_show(self) -> bool:
+        """True when a look sent now really reaches the players: a server this
+        WolfRAT can write to, an exe that can do sky colours, the lines in
+        server.wac, and the script has answered WolfRAT's ping on this map.
+        The keeper's automatic steps (map skies, timed steps, the last-minute
+        hand-back) and their chat lines wait for this: a retail or other-mod
+        server, or one without the lines, never hears "Sky: Blood Moon." for a
+        sky nobody sees (review-1215 14-weather 7)."""
+        return (self._memory is not None and self._writable and self._ready_text() is None
+                and self._script == "yes")
 
     def _do(self, step: sky.Step, who: str = "WolfRAT"):
         if step.command is not None:
@@ -734,20 +750,49 @@ class SkyPage(QWidget):
         back = tuple(showing) if showing is not None else home
         command = sky.lightning_command(rgb, label="strike")
         self.sender.push(command, replace_looks=False)
+        # the keeper names the map from its first tick; before that, the server's
+        map_now = self.keeper.map_name if self.keeper.map_name is not None else self._context[0]
         self._strike = {"stage": "colour", "command": command, "back": back, "far": far,
-                        "map": self.keeper.map_name, "at": None}
+                        "map": map_now, "at": None, "asked": self._clock()}
         self._log(f"{sender} called down {sky.to_hex(rgb)} lightning"
                   f"{' (distant)' if far else ''}.")
         if self._poll_now:
             self._poll_now()
         return None
 
+    STRIKE_WAIT = 15.0          # seconds a coloured strike may wait for the script
+
+    def _expire_strike(self, memory=None) -> None:
+        """A coloured strike still waiting for its colour to go out is dropped
+        when the script check fails or after STRIKE_WAIT seconds, so the next
+        !lightning red is not told 'wait for the last strike' until the map
+        changes (review-1215 14-weather 12)."""
+        strike = self._strike
+        if strike is None or strike["stage"] != "colour":
+            return
+        asked = strike.get("asked")
+        waited = self._clock() - (asked if asked is not None else self._clock())
+        failed = self._script == "no" or self._memory is None
+        if not failed and waited < self.STRIKE_WAIT:
+            return
+        if self.sender.last_sent is strike["command"] and memory is not None:
+            if not self.sender.take_back(memory, sky.CMD_LIGHTNING):
+                return                  # the script took it this moment: let it finish
+        self.sender.discard(strike["command"])
+        self._strike = None
+        why = "the server's script did not answer" if failed or self._script != "yes" \
+            else f"it waited {int(self.STRIKE_WAIT)} s"
+        self._log(f"Sky: coloured lightning strike dropped ({why}).")
+
     def _strike_tick(self, memory):
         strike = self._strike
         if strike is None:
             return
         if strike["map"] != self.keeper.map_name:
-            self._strike = None             # the map load put the lightning back by itself
+            # the map load put the lightning back by itself; a colour not sent
+            # yet must not reach the new map either
+            self.sender.discard(strike["command"])
+            self._strike = None
             return
         now = self._clock()
         if strike["stage"] == "colour":
@@ -841,13 +886,21 @@ class SkyPage(QWidget):
             minutes_left = self.time_left()
         except Exception:
             minutes_left = None
-        timed = self._timed_step(map_name, minutes_left, settled and memory is not None)
+        # The keeper's own steps (and their chat lines) only when a look would
+        # really show (14-weather 7); before that it only follows map changes.
+        ready = settled and self.can_show()
+        timed = self._timed_step(map_name, minutes_left, ready)
         steps = self.keeper.tick(
-            map_name=map_name, players=players, settled=settled and memory is not None,
+            map_name=map_name, players=players, settled=ready,
             map_scene=self.map_scene(map_name), minutes_left=minutes_left,
             end_last_minute=self.last_minute_cb.isChecked(), timed=timed)
         for step in steps:
             self._do_step_in_poll(step)
+        try:
+            self._expire_strike(memory if self._writable else None)
+        except Exception as exc:
+            self._strike = None
+            self._log(f"Sky: lightning strike stopped ({exc}).")
         if memory is None or not self._writable or not self._capable or not self._installed:
             return
         if not settled:

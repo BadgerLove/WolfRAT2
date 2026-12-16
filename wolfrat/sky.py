@@ -581,6 +581,14 @@ class Sender:
     def queued(self) -> list:
         return list(self._queue)
 
+    def discard(self, command: Command) -> bool:
+        """Take one queued command back out (never sent).  True when it was there."""
+        for index, queued in enumerate(self._queue):
+            if queued is command:
+                del self._queue[index]
+                return True
+        return False
+
     def pump(self, memory, home: Callable[[str], RGB],
              only_ping: bool = False) -> Optional[Command]:
         """Send the next command if G248 is free.  Returns what was sent.
@@ -720,11 +728,15 @@ def parse_chat(args: list, scenes: Iterable[Scene]) -> SkyRequest:
 
 
 def chat_lines(prefix: str, names: list, limit: int = 59) -> list:
-    """Split a list of names into chat lines of at most `limit` characters."""
+    """Split a list of names into chat lines of at most `limit` characters,
+    the comma that ends a full line included (one character kept spare for
+    it: review-1215 14-weather 13 found a 60-character line).  The colour
+    code is not counted: a stock server shows the plain words (59), a long
+    chat server takes the code inside its 118 (chat_out.for_admin)."""
     lines, line = [], prefix
     for name in names:
         piece = (" " if line.endswith(":") else ", ") + name if line else name
-        if len(line) + len(piece) > limit:
+        if line and len(line) + len(piece) > limit - 1:
             lines.append(line + ",")
             line = name
         else:
