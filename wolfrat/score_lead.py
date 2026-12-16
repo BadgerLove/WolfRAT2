@@ -151,6 +151,16 @@ class LeadWatch:
         self._last_said = float("-inf")
         self._first_done = False
 
+    def rebase(self, mode: str, scores: dict) -> None:
+        """Remember these numbers without announcing anything: the list
+        changed because a player left, not because anyone scored (10 #10)."""
+        if mode != self._mode:
+            self.reset()
+            self._mode = mode
+        scores = dict(scores)
+        leader, _top, _second = leader_of(scores)
+        self._scores, self._announced, self._candidate = scores, leader, None
+
     def update(self, mode: str, scores: dict) -> list:
         now = self._clock()
         if mode not in MODES:

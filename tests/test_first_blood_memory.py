@@ -486,7 +486,7 @@ def sprees(qtbot, tmp_path, monkeypatch, game):
         if outcome["fail"]:
             on_failure = a[0] if a else k.get("on_failure")
             if on_failure is not None:
-                on_failure("send failed")
+                on_failure(outcome["fail"] if isinstance(outcome["fail"], str) else "send failed")
         elif on_success is not None:
             on_success(None)
 
@@ -647,7 +647,9 @@ def test_memory_lost_mid_map_hands_first_blood_to_the_list(sprees, game):
     assert len(lines) == 1 and "Ham" in lines[0]
 
 
-def test_a_failed_send_from_memory_waits_for_the_next_kill(sprees, game):
+def test_a_failed_send_is_never_handed_to_the_next_killer(sprees, game):
+    # Review 2026-12-15, 10 #1: the old rule ('waits for the next kill') gave
+    # Dale's first blood to Ham.  A refused line ends first blood for the round.
     change_to_cold_water_gap(sprees)
     game.join(1, "Dale", team=1)
     game.join(2, "Ham", team=2)
@@ -655,13 +657,29 @@ def test_a_failed_send_from_memory_waits_for_the_next_kill(sprees, game):
     sprees.outcome["fail"] = True
     game.kill(1, 2, at(1))
     sprees._memory_tick()
-    assert sprees._first_blood_ready and not sprees._first_blood_pending
+    assert not sprees._first_blood_ready and not sprees._first_blood_pending
     sprees.outcome["fail"] = False
     game.spawn(2)
     game.kill(2, 1, at(9))
     sprees._memory_tick()
-    assert "Ham" in first_blood(sprees.said)[-1]
-    assert not sprees._first_blood_ready
+    assert not any("Ham" in line for line in first_blood(sprees.said))
+
+
+def test_a_first_blood_lost_to_the_link_is_tried_again_for_the_same_player(sprees, game, qtbot):
+    change_to_cold_water_gap(sprees)
+    game.join(1, "Dale", team=1)
+    game.join(2, "Ham", team=2)
+    sprees._memory_tick()
+    sprees.outcome["fail"] = "not connected"
+    game.kill(1, 2, at(1))
+    sprees._memory_tick()
+    sprees.outcome["fail"] = False
+    game.spawn(2)
+    game.kill(2, 1, at(9))
+    sprees._memory_tick()                              # Ham's kill: not his first blood
+    qtbot.waitUntil(lambda: len(first_blood(sprees.said)) == 2, timeout=8000)
+    assert "Dale" in first_blood(sprees.said)[-1]
+    assert not any("Ham" in line for line in first_blood(sprees.said))
 
 
 def test_no_memory_reading_when_first_blood_is_off(sprees):
