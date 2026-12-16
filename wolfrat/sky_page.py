@@ -141,6 +141,9 @@ class SkyPage(QWidget):
         self._ping_map: Optional[str] = None
         self._context = (None, 0, False)  # map, players, settled
         self._strike = None                # a coloured lightning strike in progress
+        # True while the Weather tab decides whether a sky from before a WolfRAT
+        # restart is still on (14-weather 8): no automatic step until then
+        self.waiting_for_restart = False
 
         self._build(settings)
         self.no_server(NO_SERVER)
@@ -809,6 +812,72 @@ class SkyPage(QWidget):
                              replace_looks=False)
             self._strike = None
 
+    # ------------------------------- after a WolfRAT restart (14-weather 8)
+    def restart_state(self) -> dict:
+        """What the Weather tab saves beside the settings: the sky WolfRAT
+        shows (a page / mod / map-rule scene, with its time left) and the map's
+        own lightning colour as read before WolfRAT first changed it.  Timed
+        steps and the demo are left out: the timed step comes due again by
+        itself after a restart, and a demo is over in minutes."""
+        state: dict = {}
+        active = self.keeper.active
+        if active is not None and active.source in ("page", "mod", "map") \
+                and self.keeper.map_name:
+            left = None if active.until is None else max(0.0, active.until - self._clock())
+            state["sky"] = {"scene": active.scene.key, "label": active.scene.label,
+                            "look": active.scene.look.to_json(), "source": active.source,
+                            "until": None if left is None else time.time() + left,
+                            "who": active.who}
+        home = self.keeper.homes.get("lightning")
+        if home is not None and self.keeper.map_name:
+            state["lightning_home"] = list(home)
+        return state
+
+    def take_up(self, saved: dict, same: Optional[bool], map_name: Optional[str]) -> str:
+        """After a restart: ``same`` True = this very map load (show what was
+        on), None = this map, but WolfRAT cannot tell whether it is the same
+        load (say 'unknown'), False = another load (nothing to do: the load put
+        the map's own sky back).  Returns a line for the log, or "".
+
+        The lightning colour WolfRAT read before it first changed it is kept
+        in both the True and None cases, so the colour WolfRAT itself put on is
+        never taken for the map's own (Off would leave it coloured)."""
+        if same is False or not isinstance(saved, dict):
+            return ""
+        if self.keeper.map_name not in (None, map_name):
+            return ""
+        self.keeper.map_name = map_name
+        home = saved.get("lightning_home")
+        if isinstance(home, list) and len(home) == 3 and "lightning" not in self.keeper.homes:
+            try:
+                self.keeper.homes["lightning"] = tuple(sky.clamp(int(c), 0, 255) for c in home)
+            except (TypeError, ValueError):
+                pass
+        shown = saved.get("sky")
+        if not isinstance(shown, dict) or self.keeper.active is not None:
+            return ""
+        if same is None:
+            self.keeper.unknown = True
+            self._show_now()
+            return ("Sky: unknown after the restart - WolfRAT may have had "
+                    f"{shown.get('label') or 'a sky'} on; it can't tell if this is the same "
+                    "map load.")
+        scene = self.scene(str(shown.get("scene") or ""))
+        if scene is None:
+            look = sky.Look.from_json(shown.get("look"))
+            if look.is_empty():
+                self.keeper.unknown = True
+                self._show_now()
+                return "Sky: the sky WolfRAT had on before the restart is no longer on the page."
+            scene = sky.Scene("custom", str(shown.get("label") or "Custom sky")[:24], look,
+                              builtin=False)
+        until = shown.get("until")
+        left = None if not isinstance(until, (int, float)) else float(until) - time.time()
+        source = shown.get("source") if shown.get("source") in ("page", "mod", "map") else "page"
+        self.keeper.resume(map_name, scene, source, left, str(shown.get("who") or ""))
+        self._show_now()
+        return f"Sky: picked up {scene.label} after the restart (same map load)."
+
     # --------------------------------------------- called by the Weather tab
     def wants_write(self) -> bool:
         return (self.sender.busy() or self.keeper.active is not None or self.keeper.demo_running()
@@ -888,7 +957,7 @@ class SkyPage(QWidget):
             minutes_left = None
         # The keeper's own steps (and their chat lines) only when a look would
         # really show (14-weather 7); before that it only follows map changes.
-        ready = settled and self.can_show()
+        ready = settled and self.can_show() and not self.waiting_for_restart
         timed = self._timed_step(map_name, minutes_left, ready)
         steps = self.keeper.tick(
             map_name=map_name, players=players, settled=ready,

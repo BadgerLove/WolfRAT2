@@ -688,6 +688,12 @@ class WeatherSchedule:
         self._active = None
         self._until = None
 
+    def resume(self, weather: Weather, seconds_left: Optional[float]) -> None:
+        """Hold a weather WolfRAT put on before it was restarted, without
+        writing now: the next ``tick`` re-asserts it as usual (14-weather 8)."""
+        self._active = weather
+        self._until = None if seconds_left is None else self._clock() + max(0.0, seconds_left)
+
     def tick(self, controller: WeatherController) -> Optional[str]:
         """Returns "ended" when a timed weather just ran out, else None."""
         if self._active is None:
@@ -697,6 +703,76 @@ class WeatherSchedule:
             return "ended"
         controller.apply(self._active)
         return None
+
+
+# ---------------------------------------------------------------------------
+# After a WolfRAT restart (review-1215 14-weather 8)
+# ---------------------------------------------------------------------------
+#
+# What WolfRAT holds on the server (a weather, a sky) lived in its memory only:
+# restarted mid-map it said "No weather set by WolfRAT" / "the map's own sky"
+# while players still saw its storm.  A small record beside the settings
+# (wolfrat_weather_now.json) says what was on, on which map load, and is taken
+# up again only when it is plainly the SAME load - first blood's rule
+# (first_blood_state): the same map file, the same server process, and the
+# map's end (now + GameTime minutes left) within SAME_LOAD_TOLERANCE.  When
+# that cannot be told (no GameTime: co-op, WolfRAT not connected) the pages say
+# "unknown after a restart" instead of guessing.
+
+NOW_FILE = "wolfrat_weather_now.json"
+SAME_LOAD_TOLERANCE = 120.0           # seconds between the two map-end estimates
+END_DRIFT = 90.0                      # an estimate that moved more is written again
+
+
+def weather_to_json(weather: Weather) -> dict:
+    return {"precip": weather.precip_percent, "snow": weather.snow,
+            "overcast": weather.overcast_percent, "fog": weather.fog_metres,
+            "wind": weather.cloud_speed, "fade": weather.fade_seconds, "dry": weather.dry}
+
+
+def weather_from_json(data) -> Optional[Weather]:
+    """A saved weather, or None when the entry is unusable."""
+    if not isinstance(data, dict):
+        return None
+    try:
+        def number(key, low, high, default=None):
+            value = data.get(key, default)
+            return None if value is None else max(low, min(high, int(value)))
+        return Weather(precip_percent=number("precip", 0, 100, 0),
+                       snow=bool(data.get("snow", False)),
+                       overcast_percent=number("overcast", 0, 100, 0),
+                       fog_metres=number("fog", 20, 5000),
+                       cloud_speed=number("wind", 0, 255),
+                       fade_seconds=number("fade", 1, 600, 20),
+                       dry=bool(data.get("dry", False)))
+    except (TypeError, ValueError):
+        return None
+
+
+def map_end_estimate(minutes_left: Optional[int], now: float) -> Optional[float]:
+    """When the running map ends, as a clock time, from GameTime's whole
+    minutes left (good to about a minute); None when unknown or untimed."""
+    if minutes_left is None or minutes_left <= 0:
+        return None
+    return now + int(minutes_left) * 60
+
+
+def same_load(record: Optional[dict], map_name: Optional[str], pid: Optional[int],
+              end_at: Optional[float]) -> Optional[bool]:
+    """Is the saved record from the map load running now?  True / False, or
+    None when it cannot be told (same map file and process, but a map end is
+    unknown on one side)."""
+    if not isinstance(record, dict) or not map_name:
+        return False
+    saved = str(record.get("map") or "").strip().casefold()
+    if not saved or saved != str(map_name).strip().casefold():
+        return False
+    if record.get("pid") is not None and pid is not None and record.get("pid") != pid:
+        return False                     # the server was restarted: a fresh load
+    saved_end = record.get("end_at")
+    if not isinstance(saved_end, (int, float)) or end_at is None:
+        return None
+    return abs(float(saved_end) - float(end_at)) <= SAME_LOAD_TOLERANCE
 
 
 # ---------------------------------------------------------------------------

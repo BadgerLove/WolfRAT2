@@ -490,3 +490,126 @@ def test_help_says_about_20_seconds_after_the_map_has_loaded():
     assert "within a few seconds" not in weather_tab._HELP
     assert "about 20 seconds after the map has loaded" in weather_tab._HELP.replace("20 \"\n", "20 ")
     assert weather_tab.WeatherTab.SETTLE_SECONDS == 20
+
+
+# ---- 14 #8: after a WolfRAT restart mid-map ---------------------------------
+
+def test_same_load_rule():
+    from wolfrat import weather as w
+    record = {"map": "TD-SulphurCreek.bms", "pid": 77, "end_at": 10_000.0}
+    assert w.same_load(record, "td-sulphurcreek.BMS", 77, 10_060.0) is True
+    assert w.same_load(record, "TD-SulphurCreek.bms", 77, 10_000.0 + 600) is False   # came round again
+    assert w.same_load(record, "TD-SulphurCreek.bms", 78, 10_000.0) is False         # server restarted
+    assert w.same_load(record, "TD-Adale.bms", 77, 10_000.0) is False
+    assert w.same_load(record, "TD-SulphurCreek.bms", 77, None) is None               # no GameTime
+    assert w.same_load(dict(record, end_at=None), "TD-SulphurCreek.bms", 77, 10_000.0) is None
+    assert w.weather_from_json(w.weather_to_json(w.PRESETS["storm"])) == w.PRESETS["storm"]
+    assert w.weather_from_json({"precip": "lots"}) is None
+
+
+def _restart(qtbot, tmp_path, rig, minutes):
+    """A second WolfRAT on the same settings folder and the same server."""
+    from tests.test_weather_dynamic_tab import make
+    tab, said, _ = make(qtbot, tmp_path, rig.server, context=lambda: dict(rig.where))
+    tab._dynamic._clock = lambda: rig.clock[0]
+    tab.sky_page.time_left = lambda: minutes
+    tab.sky_page.last_minute_cb.setChecked(False)
+
+    def poll(seconds=5):
+        rig.clock[0] += seconds
+        rig.server.tick(seconds)
+        tab._poll()
+    return tab, said, poll
+
+
+def _rig(qtbot, tmp_path, monkeypatch):
+    from tests.test_map_end import Rig
+    return Rig(qtbot, tmp_path, monkeypatch, box=False)
+
+
+def test_a_held_weather_is_taken_up_after_a_restart_on_the_same_map_load(qtbot, tmp_path,
+                                                                         monkeypatch):
+    from wolfrat import weather as w
+    rig = _rig(qtbot, tmp_path, monkeypatch)
+    assert rig.tab._start(w.PRESETS["storm"], "storm", 10, "WolfRAT")
+    rig.poll()
+    saved = json.loads((tmp_path / w.NOW_FILE).read_text(encoding="utf-8"))
+    assert saved["map"] == "TD-SulphurCreek.bms" and saved["weather"]["precip"] == 100
+    assert saved["end_at"] is not None and saved["pid"] == 77
+
+    tab, said, poll = _restart(qtbot, tmp_path, rig, minutes=12)
+    assert tab._schedule.active is None
+    # the old record is kept while the new WolfRAT decides
+    assert json.loads((tmp_path / w.NOW_FILE).read_text(encoding="utf-8"))["weather"]
+    poll(30)
+    assert tab._schedule.active == w.PRESETS["storm"]
+    assert 500 < tab._schedule.seconds_left() <= 600
+    assert "Holding" in tab.active_lbl.text()
+    assert not any("rolling in" in line for line in said)          # nothing announced again
+    logs = [tab.log_list.item(i).text() for i in range(tab.log_list.count())]
+    assert any("picked up" in line for line in logs)
+
+
+def test_another_load_of_the_same_map_is_not_taken_for_the_old_one(qtbot, tmp_path, monkeypatch):
+    from wolfrat import weather as w
+    rig = _rig(qtbot, tmp_path, monkeypatch)
+    rig.tab._start(w.PRESETS["storm"], "storm", None, "WolfRAT")
+    rig.poll()
+    tab, said, poll = _restart(qtbot, tmp_path, rig, minutes=25)    # 13 min more left: new load
+    poll(30)
+    assert tab._schedule.active is None
+    assert tab.active_lbl.text() == "No weather set by WolfRAT."
+
+
+def test_no_gametime_after_a_restart_says_unknown(qtbot, tmp_path, monkeypatch):
+    from wolfrat import weather as w
+    rig = _rig(qtbot, tmp_path, monkeypatch)
+    rig.tab._start(w.PRESETS["fog"], "fog", None, "WolfRAT")
+    rig.poll()
+    tab, said, poll = _restart(qtbot, tmp_path, rig, minutes=None)
+    poll(30)
+    assert tab._resume_pending                                     # waits for GameTime
+    for _ in range(14):
+        poll(5)
+    assert not tab._resume_pending
+    assert tab._schedule.active is None
+    assert "Unknown after a restart" in tab.active_lbl.text()
+    assert "map's own" not in tab.active_lbl.text()
+
+
+def test_a_shown_sky_and_the_maps_own_lightning_survive_a_restart(qtbot, tmp_path, monkeypatch):
+    rig = _rig(qtbot, tmp_path, monkeypatch)
+    page = rig.page
+    page.keeper.map_name = "TD-SulphurCreek.bms"
+    page.keeper.show(page.scene("toxic"), "mod", 10, "Mod")
+    page.keeper.homes["lightning"] = (85, 85, 90)          # read before WolfRAT changed it
+    rig.poll()
+    tab, said, poll = _restart(qtbot, tmp_path, rig, minutes=12)
+    poll(30)
+    keeper = tab.sky_page.keeper
+    assert keeper.active is not None and keeper.active.scene.key == "toxic"
+    assert keeper.active.source == "mod" and keeper.active.until is not None
+    assert keeper.homes["lightning"] == (85, 85, 90)          # not the colour WolfRAT put on
+    assert "Toxic" in tab.sky_page.now_lbl.text()
+    assert "map's own" not in tab.sky_page.now_lbl.text()
+    assert said == []
+
+
+def test_a_sky_that_cannot_be_matched_to_the_load_is_unknown_not_the_maps_own(qtbot, tmp_path,
+                                                                              monkeypatch):
+    rig = _rig(qtbot, tmp_path, monkeypatch)
+    page = rig.page
+    page.keeper.map_name = "TD-SulphurCreek.bms"
+    page.keeper.show(page.scene("bloodmoon"), "page", None)
+    page.keeper.homes["lightning"] = (85, 85, 90)
+    rig.poll()
+    tab, said, poll = _restart(qtbot, tmp_path, rig, minutes=None)
+    for _ in range(20):
+        poll(5)
+    keeper = tab.sky_page.keeper
+    assert keeper.active is None and keeper.unknown
+    assert "Unknown after a restart" in keeper.describe()
+    assert keeper.homes["lightning"] == (85, 85, 90)
+    # a map change makes it known again: the load put the map's own sky back
+    keeper.tick(map_name="TD-Adale.bms", players=1, settled=False, map_scene=None)
+    assert keeper.describe() == "The map's own sky."

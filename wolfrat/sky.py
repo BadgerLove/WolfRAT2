@@ -787,10 +787,26 @@ class SkyKeeper:
         self._demo_flash_at: Optional[float] = None
         self._demo_before: Optional[Active] = None
         self._pending: list = []
+        # WolfRAT was restarted on this map with a sky of its own showing (or
+        # it cannot tell): don't call it "the map's own" (14-weather 8)
+        self.unknown = False
+
+    def resume(self, map_name: Optional[str], scene: Scene, source: str,
+               seconds_left: Optional[float] = None, who: str = "") -> None:
+        """Take up a sky WolfRAT put on before it was restarted, on this same
+        map load.  Nothing is sent or announced now: the look is on the server
+        already; the usual resend (RESEND_SECONDS) and the timer carry on."""
+        self.map_name = map_name
+        until = None if seconds_left is None else self._clock() + max(0.0, seconds_left)
+        self.active = Active(scene, source, until, who)
+        self._showing = True
+        self._last_sent_at = self._clock()
+        self.unknown = False
 
     # -- requests ----------------------------------------------------------
     def show(self, scene: Scene, source: str, minutes: Optional[int] = None, who: str = "") -> Step:
         self.stop_demo(quiet=True)
+        self.unknown = False
         until = self._clock() + minutes * 60 if minutes else None
         self.active = Active(scene, source, until, who)
         self.off_for_this_map = False
@@ -800,6 +816,7 @@ class SkyKeeper:
 
     def off(self, who: str = "", quiet: bool = False) -> Step:
         self.stop_demo(quiet=True)
+        self.unknown = False
         self.active = None
         self.off_for_this_map = True
         self.timed_blocked = True
@@ -870,6 +887,7 @@ class SkyKeeper:
             first = self.map_name is None
             self.map_name = map_name
             self.homes = {}
+            self.unknown = False                      # the load put the map's own back
             self.off_for_this_map = False
             self.timed_on = False
             self.timed_blocked = False
@@ -996,6 +1014,9 @@ class SkyKeeper:
             done, total = self.demo_progress()
             name = self.active.scene.label if self.active else "..."
             return f"Demo {done}/{total}: {name}"
+        if self.active is None and self.unknown:
+            return ("Unknown after a restart: WolfRAT may have put a sky on this map before it "
+                    "was restarted. Pick a scene or the map's own sky to be sure.")
         if self.active is None:
             return "The map's own sky."
         tail = ""
