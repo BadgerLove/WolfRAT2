@@ -77,7 +77,11 @@ class PrivateWelcomePanel(QWidget):
         self._log = log or (lambda _text: None)
         self.send_private: Callable[[str, str], bool] = lambda _name, _text: False
         self.helper_ready: Callable[[], bool] = lambda: False
-        self._watch = pw.JoinWatch(clock)
+        # Why the last send_private answered False, in plain words (09 #14).
+        self.why_not_sent: Callable[[], str] = lambda: ""
+        # The first 30 s of lists after a start or a server switch are 'already
+        # here' (09 #12: a list taken while players load back is short).
+        self._watch = pw.JoinWatch(clock, warmup=pw.JOIN_WARMUP_SECONDS)
         self._players: list = []
         self._pending: dict = {}
         self._sent = 0
@@ -229,7 +233,8 @@ class PrivateWelcomePanel(QWidget):
                 "On, but WolfRAT can't send private lines right now: it needs to run on the "
                 "same PC as the server and be connected. It starts sending as soon as it can.")
         else:
-            sent = f" Sent to {self._sent} player(s) since WolfRAT started." if self._sent else ""
+            sent = (f" Queued for {self._sent} player(s) since WolfRAT started."
+                    if self._sent else "")
             self.state_lbl.setText(
                 f"On. Players get it {self.settings.seconds} s after they join.{sent}")
         folder = self._server_dir()
@@ -316,6 +321,15 @@ class PrivateWelcomePanel(QWidget):
             self._sent += 1
             self._show_state()
 
+    def server_changed(self):
+        """WolfRAT now reads another server: its players are 'already here'
+        and welcomes queued for the old server's players are dropped."""
+        for timer in self._pending.values():
+            timer.stop()
+            timer.deleteLater()
+        self._pending.clear()
+        self._watch.reset()
+
     def _send_to(self, name) -> bool:
         lines = [pw.render(line, name) for line in self.settings.used_lines()
                  if not pw.line_problem(line)]
@@ -323,10 +337,19 @@ class PrivateWelcomePanel(QWidget):
             return False
         for line in lines:
             if not self.send_private(name, line):
-                self._log(f"Private welcome not sent to {name}: WolfRAT can't send private "
-                          "lines right now (it needs to run on the same PC as the server).")
+                # The real reason (09 #5 / #14): it used to blame 'not on the
+                # same PC' for every cause, even on the server's own PC.
+                why = ""
+                try:
+                    why = str(self.why_not_sent() or "")
+                except Exception:
+                    why = ""
+                self._log(f"Private welcome not sent to {name}: "
+                          + (why or "the private-line helper did not take the line") + ".")
                 return False
-        self._log(f"Private welcome sent to {name} ({len(lines)} line(s)).")
+        # Handed to the server's helper; it still drops the line if the player
+        # leaves in the next moment (ranktone.c), so 'queued', not 'seen'.
+        self._log(f"Private welcome queued for {name} ({len(lines)} line(s)).")
         return True
 
     def _try_now(self):

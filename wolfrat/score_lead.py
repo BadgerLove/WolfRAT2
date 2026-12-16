@@ -4,8 +4,11 @@ Deathmatch (Dale, 2026-09-23).  No Qt.
 Scores:
 * CTF / Flagball - each team's captures, read from the server on this PC
   (jo_players.read_team_caps; proven live 2026-09-23).
-* Team Deathmatch - each team's kills, summed from the admin-port player list.
-* Deathmatch - each player's kills from the same list.
+* Team Deathmatch - each team's kills as they are made, from the admin-port
+  player list (SpreeTab._tdm_scores: a player leaving or switching team takes
+  nothing away, review 2026-12-15 10 #10).
+* Deathmatch - each player's kills from the same list; a list where a player
+  left is only remembered (LeadWatch.rebase).
 
 Rules (Dale): a tie is nobody's lead.  CTF / Flagball change slowly, so every
 new leader is announced at once, plus the first flag / goal of the map.  In
@@ -13,7 +16,9 @@ TDM / DM the lead can swap every few seconds, so a new leader must hold it
 for 10 seconds and there is at most one lead line every 30 seconds (was 30 s
 and a minute; Dale 2026-11-08: too slow).  The first
 reading after a map change is only remembered (it can still be the last
-map's scores).  Every line fits JO's 59-character chat.
+map's scores).  The lines are sent like the sprees (SpreeTab._say): through
+WolfRAT's helper, 118 characters in colour, else server chat.  ``pick_line``
+and ``CHAT_LIMIT`` (59) are the old stock-chat picker, kept for its tests.
 """
 
 from __future__ import annotations
@@ -150,6 +155,16 @@ class LeadWatch:
         self._since = 0.0
         self._last_said = float("-inf")
         self._first_done = False
+
+    def rebase(self, mode: str, scores: dict) -> None:
+        """Remember these numbers without announcing anything: the list
+        changed because a player left, not because anyone scored (10 #10)."""
+        if mode != self._mode:
+            self.reset()
+            self._mode = mode
+        scores = dict(scores)
+        leader, _top, _second = leader_of(scores)
+        self._scores, self._announced, self._candidate = scores, leader, None
 
     def update(self, mode: str, scores: dict) -> list:
         now = self._clock()

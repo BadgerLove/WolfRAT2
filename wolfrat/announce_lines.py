@@ -69,7 +69,8 @@ SPREE_END_WITHOUT = "{player}'s {kills}-kill spree is over"
 SPREE_END_MIN = 3
 
 # ---- Advance and Secure lines (they were in app.py) --------------------------------
-ZONE_LINE_PLAYER = "{player} takes {zone} for the {team} - first zone!"
+# Fits 59 with a 15-letter name, Charlie and 'Joint Ops' on a stock server (10 #19).
+ZONE_LINE_PLAYER = "{player} takes {zone} for {team}: first zone!"
 ZONE_LINE_TEAM = "{team} take {zone} - first zone of the map!"
 LEAD_LINES = [
     "{team} take the lead! ({owned} of {total} zones)",
@@ -197,17 +198,29 @@ def fit(line: str, limit: int) -> str:
     while len(line) > limit:
         tags = list(chat_markup.TAG_RE.finditer(line))
         if not tags:
-            return line[:limit].rstrip()
+            return _cut_words(line, limit)
         last = tags[-1]
         line = tidy(line[:last.start()] + line[last.end():])
     return line
+
+
+def _cut_words(text: str, limit: int) -> str:
+    """``text`` within ``limit``, cut after a whole word when one ends in the
+    second half (10 #19: 'first zon', 'KILLING SPREE! (3 K')."""
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    space = cut.rstrip().rfind(" ")
+    if text[limit:limit + 1] != " " and space >= limit // 2:
+        cut = cut[:space]
+    return cut.rstrip()
 
 
 def render(line: str, limit: int, colour: bool) -> str:
     """What is sent: in colour within ``limit``, or the plain words within it."""
     if colour:
         return fit(line, limit)
-    return chat_markup.visible(line)[:limit].rstrip()
+    return _cut_words(chat_markup.visible(line), limit)
 
 
 def fits(line: str, limit: int, colour: bool) -> bool:

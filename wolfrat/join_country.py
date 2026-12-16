@@ -65,7 +65,10 @@ def place_options(verdict: Verdict) -> list:
 
 
 def decide(player: str, ip: str, verdict: Optional[Verdict], template: str,
-           mention_vpn: bool = False, vpn_template: str = DEFAULT_VPN_TEMPLATE) -> Decision:
+           mention_vpn: bool = False, vpn_template: str = DEFAULT_VPN_TEMPLATE,
+           limit: int = CHAT_MAX_LEN) -> Decision:
+    """``limit``: the line's length on this server (59 stock; the long chat
+    limit when the owner has ticked it, 09 #19)."""
     if not ip:
         return Decision(WAIT, reason="no IP yet (the server must be on this PC)")
     if is_private(ip):
@@ -77,7 +80,7 @@ def decide(player: str, ip: str, verdict: Optional[Verdict], template: str,
     if verdict.proxy or verdict.hosting:
         if not mention_vpn:
             return Decision(SKIP, reason="on a VPN - kept quiet")
-        return Decision(SAY, fill(vpn_template or DEFAULT_VPN_TEMPLATE, player)[:CHAT_MAX_LEN], "on a VPN")
+        return Decision(SAY, fill(vpn_template or DEFAULT_VPN_TEMPLATE, player)[:limit], "on a VPN")
     options = place_options(verdict)
     if not options:
         return Decision(SKIP, reason="lookup gave no country")
@@ -85,9 +88,9 @@ def decide(player: str, ip: str, verdict: Optional[Verdict], template: str,
     region = ascii_only(verdict.region)
     for place in options:
         line = fill(template or DEFAULT_TEMPLATE, player, place, country, region)
-        if len(line) <= CHAT_MAX_LEN:
+        if len(line) <= limit:
             return Decision(SAY, line, place)
-    return Decision(SAY, line[:CHAT_MAX_LEN], place)     # very long name: the shortest, cut
+    return Decision(SAY, line[:limit], place)     # very long name: the shortest, cut
 
 
 @dataclass
@@ -104,12 +107,16 @@ class CountryAnnouncer:
     request(name)                               ask the Bans tab's one checker
                                                 (it skips cached / queued IPs)
     say(text), log(text)
+    present(name) -> bool                       still on the server (09 #8)
     """
 
     def __init__(self, connection: Callable[[str], tuple], request: Callable[[str], None],
                  say: Callable[[str], None], log: Callable[[str], None] = lambda _t: None,
-                 clock: Callable[[], float] = time.time):
+                 clock: Callable[[], float] = time.time,
+                 present: Callable[[str], bool] = lambda _name: True):
         self._connection, self._request = connection, request
+        self._present = present
+        self.limit = CHAT_MAX_LEN     # the line's length on this server (09 #19)
         self._say, self._log, self._clock = say, log, clock
         self._pending: dict[str, _Pending] = {}
         self.template = DEFAULT_TEMPLATE
@@ -131,8 +138,15 @@ class CountryAnnouncer:
     def tick(self) -> None:
         now = self._clock()
         for key, item in list(self._pending.items()):
+            if not self._present(item.name):
+                # Left before it was due: nothing said about someone gone (09 #8).
+                self._finish(key, item.name, "skipped - left before it was due")
+                continue
             ip, verdict = self._connection(item.name)
-            decision = decide(item.name, ip, verdict, self.template, self.mention_vpn, self.vpn_template)
+            # A '<' in a name would start a colour code inside the line (09 #16).
+            shown = item.name.replace("<", "(").replace(">", ")")
+            decision = decide(shown, ip, verdict, self.template, self.mention_vpn,
+                              self.vpn_template, self.limit)
             if decision.state == WAIT:
                 if now >= item.give_up:
                     self._finish(key, item.name, f"skipped - {decision.reason}, gave up")

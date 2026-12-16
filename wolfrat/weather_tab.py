@@ -75,8 +75,8 @@ _HELP = (
     "connection the tab stays greyed out."
     "<br><br><b>Good to know</b>"
     "<br>• Weather fades in and out over the fade time - it is not instant."
-    "<br>• A map change resets the sky; WolfRAT puts your weather back within "
-    "a few seconds for as long as it is active."
+    "<br>• A map change resets the sky; WolfRAT puts your weather back about 20 "
+    "seconds after the map has loaded, for as long as it is active."
     "<br>• Fog can only come closer than the map's own view distance, never "
     "further."
     "<br>• <b>Wind</b> is how fast the clouds race across the sky. The game has no wind "
@@ -173,6 +173,14 @@ class WeatherTab(QWidget):
         # page): wants_write() / server_tick(memory, writable) / no_server(text)
         self._server_tickers = []
         self._load_settings()
+        # What WolfRAT had on the server when it last ran (14-weather 8): taken
+        # up on the first settled poll, only on the same map load.
+        self._now_file = self.runtime.path(weather.NOW_FILE)
+        self._now_saved = safe_store.load_data(self._now_file, label=self._NOW_LABEL)
+        self._now_written: Optional[dict] = None
+        self._resume_pending = bool(self._now_saved.get("map"))
+        self._resume_since: Optional[float] = None
+        self._weather_unknown = False          # "unknown after a restart" on the Manual page
 
         self._build_ui()
         self._timer = QTimer(self)
@@ -223,10 +231,13 @@ class WeatherTab(QWidget):
         self.dynamic_page.refresh_sky_choices()
         self.sky_page.timeline_steps = self.dynamic_page.steps_for
         self.sky_page.live_context = self._server_context
+        # its automatic steps wait for the restart decision (14-weather 8)
+        self.sky_page.waiting_for_restart = self._resume_pending
         self.sky_page.map_loads = lambda: self._map_watch.loads
         self.pages.currentChanged.connect(self._page_shown)
         self.wildlife_page = WildlifePage(self._settings.get("wildlife"))
         self.wildlife_page.changed.connect(self._wildlife_changed)
+        self._wildlife_last = self.wildlife_page.config()     # what the log compares with
         self.pages.addTab(self.wildlife_page, "🦈 Wildlife")
 
         # Some servers sit on a 1024x768 desktop: each column scrolls on its
@@ -444,6 +455,100 @@ class WeatherTab(QWidget):
         wire_log(f"[WEATHER] {message}")
 
     _LABEL = "Weather settings, map rules and timed steps (wolfrat_weather.json)"
+    _NOW_LABEL = "What WolfRAT had on the server (wolfrat_weather_now.json)"
+    RESUME_WAIT = 60.0       # seconds to wait for GameTime before saying 'unknown'
+
+    # --------------------------------------- after a restart (14-weather 8)
+    def _restart_tick(self, controller, map_name: Optional[str], settled: bool) -> None:
+        """Once, on the first settled poll after WolfRAT starts: was the saved
+        weather / sky put on THIS map load?  Yes: hold it again (nothing
+        announced, nothing written now).  Can't tell: say 'unknown after a
+        restart'.  Another load: nothing (the load put the map's own back)."""
+        if not self._resume_pending or not settled or not map_name or self._memory is None:
+            return
+        now = time.monotonic()
+        if self._resume_since is None:
+            self._resume_since = now
+        try:
+            minutes = self.sky_page.time_left()
+        except Exception:
+            minutes = None
+        end_at = weather.map_end_estimate(minutes, time.time())
+        saved = self._now_saved
+        same = weather.same_load(saved, map_name, getattr(self._memory, "pid", None), end_at)
+        if same is None and now - self._resume_since < self.RESUME_WAIT:
+            return                              # GameTime may come in a moment
+        self._resume_pending = False
+        self.sky_page.waiting_for_restart = False
+        lines = []
+        held = weather.weather_from_json(saved.get("weather"))
+        if held is not None and self._schedule.active is None:
+            if same is True:
+                until = (saved.get("weather") or {}).get("until")
+                left = None if not isinstance(until, (int, float)) else until - time.time()
+                if left is not None and left <= 0:
+                    if self._writable:
+                        self._schedule.clear(controller)
+                    lines.append("Weather: the held weather ran out while WolfRAT was off - "
+                                 "cleared.")
+                    self._announce("The weather is clearing.")
+                else:
+                    self._schedule.resume(held, left)
+                    lines.append(f"Weather: picked up {held.describe()} after the restart "
+                                 "(same map load).")
+            elif same is None:
+                self._weather_unknown = True
+                lines.append("Weather: unknown after the restart - WolfRAT may have had "
+                             f"{held.describe()} on; it can't tell if this is the same map load.")
+        try:
+            line = self.sky_page.take_up(saved, same, map_name)
+        except Exception as exc:                       # never takes the weather down
+            line = f"Sky: could not take up the sky after the restart ({exc})."
+        if line:
+            lines.append(line)
+        for line in lines:
+            self.log(line)
+        self._now_written = None                       # write today's record from here on
+
+    def _remember_now(self, map_name: Optional[str]) -> None:
+        """Keep wolfrat_weather_now.json up to date: the held weather (not a
+        timed step's: that comes due again by itself), the Sky page's state,
+        the map, the server process and the map's end.  Written only when it
+        changes; never before the restart decision (it would wipe the record
+        that decision needs)."""
+        if self._resume_pending or self._memory is None or not map_name:
+            return
+        held = self._schedule.active
+        record = {"map": map_name, "pid": getattr(self._memory, "pid", None)}
+        if held is not None and held is not self._timed_weather:
+            left = self._schedule.seconds_left()
+            record["weather"] = dict(weather.weather_to_json(held),
+                                     until=None if left is None else time.time() + left)
+        try:
+            record.update(self.sky_page.restart_state())
+        except Exception as exc:                       # pragma: no cover - belt and braces
+            wire_log(f"[SKY] restart state: {exc}")
+        try:
+            minutes = self.sky_page.time_left()
+        except Exception:
+            minutes = None
+        end_at = weather.map_end_estimate(minutes, time.time())
+        last = self._now_written or {}
+        same_place = last.get("map") == map_name and last.get("pid") == record["pid"]
+        old_end = last.get("end_at") if same_place else None
+        if end_at is None or (old_end is not None and abs(old_end - end_at) <= weather.END_DRIFT):
+            end_at = old_end
+        record["end_at"] = end_at
+        compare = {k: v for k, v in record.items() if k != "weather"}
+        compare["weather"] = {k: v for k, v in (record.get("weather") or {}).items()
+                              if k != "until"}
+        if "sky" in compare:
+            compare["sky"] = {k: v for k, v in record["sky"].items() if k != "until"}
+        last_compare = (self._now_written or {}).get("_compare")
+        if compare == last_compare:
+            return
+        if safe_store.save(self._now_file, record, label=self._NOW_LABEL):
+            self._now_written = dict(record, _compare=compare)
 
     def _load_settings(self):
         """safe_store + one check per value (review-1215 14-weather 2,
@@ -620,6 +725,12 @@ class WeatherTab(QWidget):
         except weather.WeatherError as exc:
             self._problem(str(exc))
             return
+        try:
+            map_now, _players, settled_now = self._server_context()
+            self._restart_tick(controller, map_now, settled_now)
+        except weather.WeatherError as exc:
+            self._problem(str(exc))
+            return
         held = self._schedule.active
         try:
             # A manual weather waits out a map load, then goes back on.
@@ -658,7 +769,13 @@ class WeatherTab(QWidget):
         )
         self.fog_slider.setMaximum(max(100, reading.map_fog_metres))
         active = self._schedule.active
-        if active is None:
+        if active is not None or self._map_changed_since_unknown():
+            self._weather_unknown = False
+        if active is None and self._weather_unknown:
+            self.active_lbl.setText("Unknown after a restart: WolfRAT may have set the weather on "
+                                    "this map before it was restarted. 'Sky right now' above "
+                                    "is what the server has.")
+        elif active is None:
             self.active_lbl.setText("No weather set by WolfRAT.")
         else:
             left = self._schedule.seconds_left()
@@ -676,6 +793,19 @@ class WeatherTab(QWidget):
                 ticker.server_tick(self._memory, self._writable)
             except Exception as exc:                  # never takes the weather down
                 wire_log(f"[LIVE] {exc}")
+        try:
+            self._remember_now(self._map_watch.name)
+        except Exception as exc:                      # never takes the weather down
+            wire_log(f"[WEATHER] could not note what is on the server: {exc}")
+
+    def _map_changed_since_unknown(self) -> bool:
+        """A map load since 'unknown after a restart' was said: the load put
+        the map's own weather back, so it is known again."""
+        loads = self._map_watch.loads
+        if not self._weather_unknown:
+            self._unknown_loads = loads
+            return False
+        return loads != getattr(self, "_unknown_loads", loads)
 
     # --------------------------------------------------------- timed steps
     def _timeline_tick(self, controller):
@@ -790,13 +920,27 @@ class WeatherTab(QWidget):
         self.wildlife_page.set_status(status.text)
 
     def _wildlife_changed(self):
-        self._save()
+        """The page's switches or its attack distance (sent once the slider is
+        let go).  The log says what changed (14-weather 9: a slider move said
+        'Hunting sharks switched off' at every metre)."""
         config = self.wildlife_page.config()
+        before = self._wildlife_last
+        self._wildlife_last = dict(config)
+        self._save()
         self._sharks.reset()
         self._sharks_logged = 0
-        self.log("Hunting sharks switched " + ("on" if config["enabled"] else "off")
-                 + f" (attack distance {config['attack_m']} m)"
-                 + (", AI ignores sharks." if config["ai_ignore"] else "."))
+        lines = []
+        if bool(before.get("enabled")) != config["enabled"]:
+            lines.append("Hunting sharks switched " + ("on" if config["enabled"] else "off")
+                         + f" (attack distance {config['attack_m']} m).")
+        elif before.get("attack_m") != config["attack_m"]:
+            lines.append(f"Shark attack distance now {config['attack_m']} m"
+                         + ("." if config["enabled"] else " (hunting is off)."))
+        if bool(before.get("ai_ignore")) != config["ai_ignore"]:
+            lines.append("AI ignores sharks." if config["ai_ignore"]
+                         else "AI may target sharks again.")
+        for line in lines or ["Wildlife settings saved."]:
+            self.log(line)
         self._poll()
 
     # ------------------------------------------------------------- dynamic
@@ -869,7 +1013,7 @@ class WeatherTab(QWidget):
             self.dynamic_page.set_lightning_text(text if config.lightning else "")
             info = controller.map_info()
             snow = weather_dynamic.is_snow_map(info.terrain, info.says_snow, config.snow_terrains)
-            rule = weather_dynamic.map_rule_for(map_name, config.map_rules)
+            rule = self.dynamic_page.rule_for(map_name)       # exact map (14 #4)
             if self.dynamic_page.show_current_map(map_name, info, snow, rule):
                 self._save()
             decision = self._dynamic.tick(
@@ -878,6 +1022,7 @@ class WeatherTab(QWidget):
                 manual_active=self._schedule.active is not None,
                 sky_is_dry=reading.precip_percent < 2, sky_is_snow=reading.snow,
                 map_is_snow=snow if info.terrain else None,
+                known_maps=self.dynamic_page.known_maps(),
             )
             status = decision.status
             if self._dynamic.front is None and config.enabled and (
@@ -950,6 +1095,7 @@ class WeatherTab(QWidget):
         controller = self._ensure(writable=True)
         if controller is None:
             return False
+        self._weather_unknown = False             # the owner / a mod has set it now
         try:
             if sky == weather.CLEAR:
                 self._schedule.clear(controller)
@@ -1103,7 +1249,8 @@ class WeatherTab(QWidget):
             wire_log(f"[WHISPER] could not add the private-reply lines to server.wac: {exc}")
             return
         if result != "unchanged":
-            wire_log(f"[WHISPER] private replies {result} in {folder}\server.wac - live from the next map")
+            wire_log(f"[WHISPER] private replies {result} in "
+                     f"{os.path.join(folder, 'server.wac')} - live from the next map")
 
     def link_state(self) -> server_link.LinkState:
         """What the Server tab's 'Link WolfRAT to the server' box shows."""

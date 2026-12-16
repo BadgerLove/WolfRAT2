@@ -428,6 +428,6 @@ def test_a_refused_welcome_does_not_mark_the_player_welcomed(submitted, monkeypa
                                  DesktopRuntime.isolated(tempfile.mkdtemp()))
     tab._welcome_enabled = True
     tab._send_welcome("", "Bob")                          # an emptied welcome box
-    assert "Bob" not in tab._seen_players
+    assert not tab._is_seen("Bob")
     tab._send_welcome("Welcome Z\xe9nek!", "Z\xe9nek")     # an accented name now goes out
-    assert tab.server.sent == ["Welcome Z\xe9nek!"] and "Z\xe9nek" in tab._seen_players
+    assert tab.server.sent == ["Welcome Z\xe9nek!"] and tab._is_seen("Z\xe9nek")

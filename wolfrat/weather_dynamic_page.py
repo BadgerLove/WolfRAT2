@@ -397,7 +397,15 @@ class DynamicPage(QWidget):
         return {name: list(steps) for name, steps in self._timelines.items() if steps}
 
     def steps_for(self, map_name) -> list:
-        return timeline.steps_for(map_name, self._timelines)
+        return timeline.steps_for(map_name, self._timelines, self.known_maps())
+
+    def known_maps(self) -> list:
+        """The server's map files, as the list shows them (exact names)."""
+        return [f for f, _ in self._maps]
+
+    def rule_for(self, map_name) -> str:
+        """This map's rule: its exact name, or a typed name that fits only it."""
+        return dyn.map_rule_for(map_name, self._map_rules, self.known_maps())
 
     def refresh_sky_choices(self):
         current = self.step_sky.currentData() if self.step_sky.count() else ""
@@ -422,13 +430,13 @@ class DynamicPage(QWidget):
         return labels.get(key, f"{key} (not on the Sky page)")
 
     def _timeline_key(self, name: str) -> str:
-        """The name this map's steps are kept under (an older typed name that
-        matches it, or the map's own name for a new list)."""
-        if self._timelines:
-            found = dyn.map_rule_for(name, {k: k for k in self._timelines})
-            if found in self._timelines:
-                return found
-        return name
+        """The name this map's steps are kept under: the key that is exactly
+        this map (case and extension ignored), or the map's own name for a new
+        list.  Never a look-alike's list (review-1215 14-weather 4: picking
+        MegaCity2 showed and edited MegaCity's steps).  A list kept under a
+        typed name has its own row in the table."""
+        same = dyn.same_map_keys(name, self._timelines)
+        return same[0] if same else name
 
     def _map_selected(self):
         rows = self.map_table.selectionModel().selectedRows()
@@ -613,22 +621,22 @@ class DynamicPage(QWidget):
         needle = self.map_search.text().strip()
         key = dyn.map_key(needle)
         only = self.only_rules_cb.isChecked()
-        real_keys = {dyn.map_key(f) for f, _ in self._maps}
+        real_names = {dyn.exact_name(f) for f, _ in self._maps}
         rows = []
         typed_names = sorted(set(self._map_rules) | set(self._timelines))
         for typed in typed_names:
-            if dyn.map_key(typed) not in real_keys:
-                rule = dyn.map_rule_for(typed, self._map_rules)
+            if dyn.exact_name(typed) not in real_names:
+                rule = self._map_rules.get(typed, dyn.MAP_NORMAL)
                 rows.append((typed, f"{typed}   (typed name)", rule))
         for file_name, title in self._maps:
-            rule = dyn.map_rule_for(file_name, self._map_rules)
+            rule = self.rule_for(file_name)
             label = file_name if not title or title == file_name else f"{file_name}   -   {title}"
             rows.append((file_name, label, rule))
         shown = []
         for name, label, rule in rows:
             if only and rule == dyn.MAP_NORMAL and not self.steps_for(name):
                 continue
-            if key and key not in dyn.map_key(label) and dyn.map_rule_for(name, {needle: "x"}) != "x":
+            if key and key not in dyn.map_key(label) and not dyn.loose_match(needle, name):
                 continue
             shown.append((name, label, rule))
 
@@ -668,12 +676,23 @@ class DynamicPage(QWidget):
         if not names:
             self.map_hint.setText("Select one or more maps first (or type a name that is not in the list).")
             return
+        still = []
         for name in names:
-            # drop any older rule that was steering this map, then set the new one
-            for existing in [k for k in self._map_rules
-                             if dyn.map_rule_for(name, {k: "x"}) == "x"]:
+            # replace only this map's own rule (its exact name): a look-alike's
+            # rule stays (review-1215 14-weather 4: setting MegaCity2 deleted
+            # MegaCity's rule)
+            for existing in dyn.same_map_keys(name, self._map_rules):
                 del self._map_rules[existing]
             if rule != dyn.MAP_NORMAL:
                 self._map_rules[name] = rule
+            else:
+                typed = dyn.rule_key(name, list(self._map_rules), self.known_maps())
+                if typed is not None:
+                    still.append((name, typed))
         self._fill_maps()
+        if still:
+            name, typed = still[0]
+            self.map_hint.setText(
+                f"{name} still follows the typed name \"{typed}\". Select that row and "
+                "set it to Auto to stop it.")
         self._emit()
