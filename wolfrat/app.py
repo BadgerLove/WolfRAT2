@@ -9072,6 +9072,19 @@ class ModsTab(QWidget):
             return
         self.roster = ModRoster.from_config(cfg)
         label = self._MODS_LABEL
+        # Saved by WolfRAT 2.10.44 or older with a mark for a letter outside
+        # plain English: this WolfRAT reads the letter itself, so the name no
+        # longer matches.  Not matched loosely (a look-alike would become a
+        # moderator, review-1215 verify N-B3): the owner is told (N-S3).
+        saved = list(cfg.get('mods') or []) + list(cfg.get('mod_ranks') or {})
+        marked = sorted({n for n in saved if isinstance(n, str) and '�' in n})
+        if marked:
+            safe_store.report_value(
+                label, self._config_path(),
+                f"{len(marked)} moderator name(s) were saved by an older WolfRAT with a mark "
+                f"where a letter was ({', '.join(marked[:5])}). WolfRAT now reads those "
+                f"letters as they are, so their commands are not recognised: remove them on "
+                f"the Mods tab and add them again by their name on the server.")
         self._vote_enabled = safe_store.pick(cfg, 'vote_enabled', True, bool, label=label)
         self._vote_threshold = safe_store.pick(cfg, 'vote_threshold', 51, int, lo=51, hi=90, label=label)
         self._skip_enabled = safe_store.pick(cfg, 'skip_enabled', True, bool, label=label)

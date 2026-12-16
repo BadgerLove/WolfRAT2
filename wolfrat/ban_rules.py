@@ -188,13 +188,27 @@ def ip_pattern_size(pattern: str) -> int:
 WIDE_RANGE = 65536               # wider than a /16 asks first (12-bans 3.17)
 
 
+_OLD_MARK = "�"     # what WolfRAT up to 2.10.44 saved for a letter outside plain English
+
+
+def _same_letters(saved: str, name: str) -> bool:
+    """``saved == name``, except that a mark saved by an older WolfRAT stands
+    for any one letter outside plain English: that WolfRAT read every such
+    byte as the mark, this one reads the letter itself (review-1215 verify
+    N-S3: an accented name ban no longer matched).  Only ever bans more."""
+    if _OLD_MARK not in saved:
+        return saved == name
+    return len(saved) == len(name) and all(
+        a == b or (a == _OLD_MARK and b >= "\x80") for a, b in zip(saved, name))
+
+
 def name_matches(pattern: str, name: str, exact: bool = False) -> bool:
     p, n = pattern.strip().lower(), (name or "").strip().lower()
     if not p or not n:
         return False
     if p.endswith("*") and not exact:
-        return n.startswith(p[:-1]) if p[:-1] else False
-    return p == n
+        return _same_letters(p[:-1], n[:len(p) - 1]) if p[:-1] else False
+    return _same_letters(p, n)
 
 
 def entry_matches(entry: BanEntry, name: str, ip: str) -> bool:

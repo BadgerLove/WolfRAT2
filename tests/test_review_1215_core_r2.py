@@ -193,3 +193,30 @@ def test_a_curly_quote_password_is_refused_plainly():
         admin_commands._setting_value("ServerPassword", "it\u2019s")
     assert "can only hold plain letters" in str(caught.value)
     assert "changes" not in str(caught.value)
+
+
+# ---- N-S3: names saved by an older WolfRAT with the replacement mark -------------------
+
+def test_an_old_accented_name_ban_still_matches_the_player():
+    from wolfrat import ban_rules
+    assert ban_rules.name_matches("Z\ufffdnek", "Z\u00e9nek")
+    assert ban_rules.name_matches("z\ufffdnek", "Z\u00c9NEK")
+    assert ban_rules.name_matches("Z\ufffd*", "Z\u00e9nek")
+    assert not ban_rules.name_matches("Z\ufffdnek", "Zenek")         # a plain letter is not it
+    assert not ban_rules.name_matches("Z\ufffdnek", "Z\u00e9\u00e9nek")
+    assert ban_rules.name_matches("Zenek", "zenek") and not ban_rules.name_matches("Zenek", "Z\u00e9nek")
+
+
+def test_an_old_marked_moderator_name_is_reported_not_matched(qtbot, tmp_path):
+    from wolfrat.app import MissionsStore, ModsTab
+    from wolfrat.mod_ranks import ADMIN
+    from wolfrat.runtime import DesktopRuntime
+    from tests.test_own_chat_lines import FakeServer
+    rt = DesktopRuntime.isolated(tmp_path)
+    (tmp_path / "wolfrat_mods.json").write_text(json.dumps(
+        {"mods": ["Z\ufffdnek"], "mod_ranks": {"Z\ufffdnek": ADMIN}}), encoding="utf-8")
+    tab = ModsTab(FakeServer(), MissionsStore(rt), rt)
+    qtbot.addWidget(tab)
+    notes = [p.message for p in safe_store.problems()]
+    assert any("Z\ufffdnek" in m and "add them again" in m for m in notes), notes
+    assert "z\u00e9nek" not in tab.mods
