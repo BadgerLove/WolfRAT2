@@ -6678,6 +6678,7 @@ class StatsStore:
 
 
 DEFAULT_WELCOME = "Welcome to the server, {player}! Enjoy your stay."
+PREVIEW_NAME = "Badger"             # the fixed name every WolfRAT preview uses (Dale)
 WELCOME_DELAY_MS = 40000            # a welcome 40 s after the player appears
 WELCOME_RETRY_MS = 10000            # one tried again after a lost link
 WELCOME_KEEP_SECONDS = 600          # ... for up to 10 minutes
@@ -7078,7 +7079,7 @@ class MessagesTab(QWidget):
         if preview is not None:
             # The welcome's own colour when the line has none (green, chat_out).
             preview.show_line(chat_out.coloured(
-                wire_text.fold(text.replace('{player}', SpreeTab.PREVIEW_NAME)), chat_out.WELCOME)
+                wire_text.fold(text.replace('{player}', PREVIEW_NAME)), chat_out.WELCOME)
                 if text.strip() else "")
 
     def _show_recur_warning(self, text):
