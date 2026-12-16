@@ -30,6 +30,7 @@ class FakeServer:
         self.sent = []
         self.pending = []
         self.logged = []
+        self.chat = []
         self.game_state = {}
 
     def _log(self, text):
@@ -40,6 +41,47 @@ class FakeServer:
         future = Future()
         self.pending.append(future)
         return future
+
+    def send_chat(self, message):
+        self.chat.append(message)
+        return "ok"
+
+
+@pytest.fixture
+def chat_now(monkeypatch):
+    """The app's dispatcher runs a chat send at once (as test_review_1215_chat);
+    every other Console command keeps the real queued path. The fake takes
+    submit_admin's keywords (automatic= / exempt= arrive via **_kw)."""
+    from wolfrat import app as app_module, chat_out, manual_mode
+    from wolfrat import admin_commands as ac
+    manual_mode.state.reset()
+    chat_out.route.reset()
+    ac.set_extended_chat(False)
+    real = app_module._admin_dispatcher
+
+    class Dispatcher:
+        def __init__(self, owner):
+            self.owner = owner
+
+        def submit(self, operation, *, context, policy, on_success, on_failure, **_kw):
+            if context != "Console chat":
+                return real(self.owner).submit(operation, context=context, policy=policy,
+                                               on_success=on_success, on_failure=on_failure)
+            try:
+                result = operation()
+            except Exception as error:
+                if on_failure is not None:
+                    on_failure(str(error))
+                return None
+            if on_success is not None:
+                on_success(result)
+            return None
+
+    monkeypatch.setattr(app_module, "_admin_dispatcher", Dispatcher)
+    yield
+    manual_mode.state.reset()
+    chat_out.route.reset()
+    ac.set_extended_chat(False)
 
 
 def make(qapp):
@@ -105,12 +147,63 @@ def test_a_server_refusal_is_said_once_and_the_text_kept(qapp):
 def test_refused_commands_never_look_sent_and_use_plain_words(qapp):
     tab, server = make(qapp)
     for text, words in (("PLAYER KICK 3", "PLAYER PUNT"), ("GOTO 3", "Missions tab"),
-                        ("CHAT SEND dobry wieczór", "plain letters"), ("QUIT", "never sent")):
+                        ("CHAT SEND " + "word " * 30, "Too many words"), ("QUIT", "never sent")):
         tab.cmd_input.setText(text)
         tab._send_command()
         assert words in lines(tab)[-1], (text, lines(tab)[-1])
         assert lines(tab)[-1].split("] ", 1)[1].startswith("Not sent:")
     assert server.sent == []
+
+
+def test_a_console_chat_line_goes_out_through_say_public_as_typed(qapp, chat_now):
+    # 03-console 10: one send path; typed by the owner = exactly as typed (KEEP).
+    tab, server = make(qapp)
+    tab.cmd_input.setText("CHAT SEND <c40e040>server restarts in 5")
+    tab._send_command()
+    assert server.chat == ["<c40e040>server restarts in 5"]
+    assert server.sent == []                      # not the raw execute path
+    assert "Sent to all players" in lines(tab)[-1]
+    assert tab.cmd_input.isEnabled() and tab.cmd_input.text() == ""
+
+
+def test_a_plain_console_chat_line_gets_no_colour_added(qapp, chat_now):
+    from wolfrat import admin_commands as ac
+    ac.set_extended_chat(True)
+    tab, server = make(qapp)
+    tab.cmd_input.setText("CHAT SEND hello all")
+    tab._send_command()
+    assert server.chat == ["hello all"]           # KEEP: the default colour is Dale's call
+
+
+def test_a_console_chat_line_is_never_held_in_manual_mode(qapp, chat_now):
+    from wolfrat import manual_mode
+    tab, server = make(qapp)
+    manual_mode.state.choose(manual_mode.MANUAL)
+    assert manual_mode.quiet()
+    tab.cmd_input.setText("CHAT SEND typed by the owner")
+    tab._send_command()
+    assert server.chat == ["typed by the owner"]
+
+
+def test_an_empty_console_chat_line_is_refused_and_the_box_opens(qapp, chat_now):
+    tab, server = make(qapp)
+    tab.cmd_input.setText("CHAT SEND")
+    tab._send_command()
+    assert server.chat == [] and server.sent == []
+    assert "Not sent" in lines(tab)[-1]
+    assert tab.cmd_input.isEnabled() and tab.cmd_input.text() == "CHAT SEND"
+
+
+def test_a_failed_console_chat_line_keeps_the_text(qapp, chat_now):
+    tab, server = make(qapp)
+
+    def broken(_message):
+        raise ConnectionError("link dropped")
+    server.send_chat = broken
+    tab.cmd_input.setText("CHAT SEND hello")
+    tab._send_command()
+    assert "Not sent: link dropped" in lines(tab)[-1]
+    assert tab.cmd_input.isEnabled() and tab.cmd_input.text() == "CHAT SEND hello"
 
 
 def test_two_pasted_lines_are_refused_at_the_box(qapp):
