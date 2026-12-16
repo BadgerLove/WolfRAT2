@@ -6,6 +6,7 @@ Replaces the original WolfRAT v0.95 (2005, MFC70)
 import sys
 import os
 import json
+import re
 import html as _html
 import time
 import random
@@ -33,6 +34,7 @@ from wolfrat import weather
 from wolfrat import start_game
 from wolfrat import coop_guard
 from wolfrat import score_lead
+from wolfrat import private_welcome
 from wolfrat import announce_lines
 from wolfrat import chat_markup
 from wolfrat import chat_out
@@ -6525,6 +6527,25 @@ class StatsStore:
         self._db = None
 
 
+DEFAULT_WELCOME = "Welcome to the server, {player}! Enjoy your stay."
+WELCOME_DELAY_MS = 40000            # a welcome 40 s after the player appears
+WELCOME_RETRY_MS = 10000            # one tried again after a lost link
+WELCOME_KEEP_SECONDS = 600          # ... for up to 10 minutes
+MESSAGE_LOG_LINES = 1000            # Message Log / Spree Activity Log caps (09 #18, 10 #17)
+WELCOMED_ROWS = 200                 # 'Recently welcomed' rows kept
+_PLACEHOLDER_RE = re.compile(r"\{[^{}]*\}")
+
+
+def unknown_placeholders(text, known) -> list:
+    """The {...} in ``text`` that are not one of ``known`` (sent as typed)."""
+    return [p for p in _PLACEHOLDER_RE.findall(str(text or "")) if p not in known]
+
+
+def cap_log(widget, lines=MESSAGE_LOG_LINES):
+    """A QTextEdit / QPlainTextEdit keeps its last ``lines`` lines only."""
+    widget.document().setMaximumBlockCount(lines)
+
+
 class MessagesTab(QWidget):
     """Server messaging - direct, recurring, and welcome messages."""
 
@@ -6545,14 +6566,35 @@ class MessagesTab(QWidget):
         self._recurring_index = 0
         self._recurring_timer = QTimer(self)
         self._recurring_timer.timeout.connect(self._send_next_recurring)
-        self._seen_players = set()
+        # A tick that found no connection: the line goes out on the next
+        # player list (= connected again), once; nothing piles up (09 #13).
+        self._recurring_waiting = False
+        # 'Seen' = welcomed (or decided never to be): lower-case names, kept per
+        # server (09 #20).  Names saved before that are seen on every server.
+        self._seen_legacy = set()
+        self._seen_by_server = {}
         # Welcomes on their way (not seen until sent), names whose welcome the
         # server refused this run, names whose where-from line was queued.
         self._welcome_pending = set()
         self._welcome_refused = set()
         self._country_queued = set()
+        # Join detection (review 2026-12-15, 09 #6 / #7 / #8 / #12): a welcome
+        # goes to a player who ARRIVES, never to everyone already on the server
+        # when WolfRAT starts, switches server, or the Manual question is
+        # answered 'Full'.
+        self._join_clock = time.monotonic
+        self._joins = private_welcome.JoinWatch(
+            lambda: self._join_clock(), warmup=private_welcome.JOIN_WARMUP_SECONDS)
+        self._present = set()           # the latest player list
+        self._had_list = False
+        self._server_key = None
+        self._welcome_gen = 0           # bumped on a server switch: old timers do nothing
+        self._welcome_retry = {}        # name -> since: link lost / not on the list when due
+        self._held_joins = {}           # name -> since: arrived while the question was up
+        self._welcome_due = {}          # server key -> names owed a welcome (kept over a restart)
+        self._carried = set()           # owed from before this start, this server
         self._welcome_enabled = True
-        self._welcome_message = "Welcome to the server, {player}! Enjoy your stay."
+        self._welcome_message = DEFAULT_WELCOME
         self._kd_enabled = True
         self._player_stats = {}
         self._recurring_interval_idx = 2
@@ -6567,6 +6609,7 @@ class MessagesTab(QWidget):
             request=lambda name: self.bans_tab.look_up(name) if self.bans_tab else None,
             say=self._send_country,
             log=lambda text: self.log_text.append(f"[{time.strftime('%H:%M:%S')}] {text}"),
+            present=self._still_here,
         )
         self._country_timer = QTimer(self)
         self._country_timer.timeout.connect(self._country_tick)
@@ -6593,9 +6636,18 @@ class MessagesTab(QWidget):
         label = self._MESSAGES_LABEL
         pick = safe_store.pick
         self._recurring_messages = safe_store.str_list(cfg.get('recurring'))
-        self._welcome_enabled = pick(cfg, 'welcome_enabled', False, bool, label=label)
+        self._recurring_index = pick(cfg, 'recurring_index', 0, int, lo=0, hi=100000, label=label)
+        # Same default as a first start (09 #4): a file that lacks the key
+        # came from a hand edit, and the welcome only greets arrivals now.
+        self._welcome_enabled = pick(cfg, 'welcome_enabled', True, bool, label=label)
         self._welcome_message = pick(cfg, 'welcome_msg', self._welcome_message, str, label=label)
-        self._seen_players = set(safe_store.str_list(cfg.get('seen_players')))
+        self._seen_legacy = {n.lower() for n in safe_store.str_list(cfg.get('seen_players'))}
+        for field, target in (('seen_by_server', self._seen_by_server),
+                              ('welcome_due', self._welcome_due)):
+            value = cfg.get(field)
+            if isinstance(value, dict):
+                for key, names in value.items():
+                    target[str(key)] = set(safe_store.str_list(names))
         self._kd_enabled = pick(cfg, 'kd_enabled', True, bool, label=label)
         self._recurring_interval_idx = pick(cfg, 'recurring_interval_idx', 2, int, lo=0, hi=5, label=label)
         self._recurring_running = pick(cfg, 'recurring_running', False, bool, label=label)
@@ -6610,11 +6662,19 @@ class MessagesTab(QWidget):
             interval_idx = self.interval_combo.currentIndex() if hasattr(self, 'interval_combo') else getattr(self, '_recurring_interval_idx', 2)
             is_running = self._recurring_timer.isActive() if hasattr(self, '_recurring_timer') else getattr(self, '_recurring_running', False)
 
+            due = {key: set(names) for key, names in self._welcome_due.items()}
+            if self._server_key is not None:
+                due[self._server_key] = (set(self._welcome_pending) | set(self._welcome_retry)
+                                         | set(self._carried))
             cfg = {
                 'recurring': self._recurring_messages,
+                'recurring_index': self._recurring_index,
                 'welcome_enabled': self._welcome_enabled,
                 'welcome_msg': self._welcome_message,
-                'seen_players': sorted(self._seen_players),
+                'seen_players': sorted(self._seen_legacy),
+                'seen_by_server': {key: sorted(names)
+                                   for key, names in self._seen_by_server.items() if names},
+                'welcome_due': {key: sorted(names) for key, names in due.items() if names},
                 'kd_enabled': self._kd_enabled,
                 'recurring_interval_idx': interval_idx,
                 'recurring_running': is_running,
@@ -6642,6 +6702,7 @@ class MessagesTab(QWidget):
         self.log_text = QTextEdit()
         self.log_text.setReadOnly(True)
         self.log_text.setMaximumHeight(120)
+        cap_log(self.log_text)
         log_layout.addWidget(self.log_text)
         log_group.setLayout(log_layout)
 
@@ -6678,8 +6739,7 @@ class MessagesTab(QWidget):
         # dashes): said before Add what will be sent instead (review 2026-12-15).
         self.recur_text_warn = _text_warning_label()
         recur_layout.addWidget(self.recur_text_warn)
-        self.recur_input.textChanged.connect(
-            lambda text: _show_text_warning(self.recur_text_warn, text))
+        self.recur_input.textChanged.connect(self._show_recur_warning)
 
         # Timer controls
         timer_layout = QHBoxLayout()
@@ -6718,12 +6778,7 @@ class MessagesTab(QWidget):
         welcome_layout.addWidget(self.welcome_input)
         self.welcome_text_warn = _text_warning_label()
         welcome_layout.addWidget(self.welcome_text_warn)
-        self.welcome_input.textChanged.connect(
-            lambda text: _show_text_warning(self.welcome_text_warn, text))
-        _show_text_warning(self.welcome_text_warn, self._welcome_message)
-        # The two lines Dale types follow the Chat tab's long-chat tick box.
-        self._follow_chat_limit(chat_limit())
-        on_chat_limit_changed(self._follow_chat_limit)
+        self.welcome_input.textChanged.connect(lambda _text: self._show_welcome_warning())
 
         # Second line: where they're from, read from the Bans tab's connection checks.
         self.country_cb = QCheckBox("Then say where they're from (a second line everyone sees)")
@@ -6763,6 +6818,10 @@ class MessagesTab(QWidget):
         self.country_last.setStyleSheet("color: #e8c840;")
         welcome_layout.addWidget(self.country_last)
         self._country_edited()
+        # The lines Dale types follow the Chat tab's long-chat tick box (the
+        # where-from boxes too, 09 #19).
+        self._follow_chat_limit(chat_limit())
+        on_chat_limit_changed(self._follow_chat_limit)
 
         welcome_layout.addWidget(QLabel("Recently welcomed:"))
         self.welcome_log = QListWidget()
@@ -6785,7 +6844,7 @@ class MessagesTab(QWidget):
 
     def _add_recurring(self):
         msg = self.recur_input.text().strip()
-        if msg and msg not in self._recurring_messages:
+        if msg and chat_markup.visible(msg).strip() and msg not in self._recurring_messages:
             self._recurring_messages.append(msg)
             self.recur_list.addItem(msg)
             self.recur_input.clear()
@@ -6796,7 +6855,65 @@ class MessagesTab(QWidget):
         if row >= 0:
             self._recurring_messages.pop(row)
             self.recur_list.takeItem(row)
+            count = len(self._recurring_messages)
+            if count:
+                # The line that was next stays next.
+                position = self._recurring_index % (count + 1)
+                if row < position:
+                    position -= 1
+                self._recurring_index = position % count
+            else:
+                self._recurring_index = 0
+                if self._recurring_timer.isActive():
+                    self._toggle_recurring()          # nothing left to send: Stopped
             self._save_config()
+
+    def _welcome_row(self, text):
+        self.welcome_log.addItem(f"[{time.strftime('%H:%M:%S')}] {text}")
+        while self.welcome_log.count() > WELCOMED_ROWS:
+            self.welcome_log.takeItem(0)
+
+    def _line_notes(self, text, known=()):
+        """What the owner should know about a line he typed, before it is sent:
+        letters the game hasn't got, {...} that is not a placeholder, and a
+        line that goes out as two (with a 16-letter name)."""
+        notes = []
+        problem = wire_text.problem(text) if str(text or "").strip() else ""
+        if problem:
+            notes.append(problem)
+        unknown = unknown_placeholders(text, known)
+        if unknown:
+            notes.append(f"{', '.join(unknown)} is not a placeholder here: it is sent as typed.")
+        sample = str(text or "")
+        for placeholder in known:
+            sample = sample.replace(placeholder, "X" * 16)
+        limit = chat_limit()
+        length = len(chat_markup.visible(sample)) if limit <= CHAT_MAX_LEN else len(
+            chat_out.coloured(sample, chat_out.WELCOME))
+        if sample.strip() and length > limit:
+            named = " with a 16-letter name" if known and any(p in text for p in known) else ""
+            notes.append(f"{length} characters{named}, more than this server's {limit}: "
+                         "it goes out as two lines.")
+        return notes
+
+    def _show_welcome_warning(self):
+        """Under the welcome box, as it is typed (09 #2 / #15)."""
+        if not hasattr(self, 'welcome_text_warn'):
+            return
+        text = self.welcome_input.text()
+        notes = []
+        if not text.strip() or not chat_markup.visible(text).strip():
+            if self._welcome_enabled:
+                notes.append("The box is empty: nobody is welcomed until you type a line.")
+        else:
+            notes = self._line_notes(text, ("{player}",))
+        self.welcome_text_warn.setText(" ".join(notes))
+        self.welcome_text_warn.setVisible(bool(notes))
+
+    def _show_recur_warning(self, text):
+        notes = self._line_notes(text) if str(text or "").strip() else []
+        self.recur_text_warn.setText(" ".join(notes))
+        self.recur_text_warn.setVisible(bool(notes))
 
     def _on_interval_changed(self):
         self._save_config()
@@ -6818,6 +6935,7 @@ class MessagesTab(QWidget):
     def _toggle_recurring(self):
         if self._recurring_timer.isActive():
             self._recurring_timer.stop()
+            self._recurring_waiting = False
             self.start_recur_btn.setText("Start")
             self.recur_status.setText("Stopped")
             self.recur_status.setStyleSheet("color: #6a6a20;")
@@ -6833,13 +6951,25 @@ class MessagesTab(QWidget):
             self.refresh_recur_status()
             self.recur_status.setStyleSheet("color: #e8c840; font-weight: bold;")
             self._save_config()
-            self._send_next_recurring()  # send first one immediately
+            # The first one now - or, at start-up before the link is up, as soon
+            # as it is (09 #13: it used to fail into the Console at once).
+            self._send_next_recurring()
 
     def _send_next_recurring(self):
         if not self._recurring_messages:
             return
         if manual_mode.skip("Timed messages"):
             return
+        if not getattr(self.server, "is_connected", True):
+            # No link (starting, a map change, a drop): this tick's line waits
+            # for the next player list; later ticks add nothing (09 #13).
+            if not self._recurring_waiting:
+                self.log_text.append(
+                    f"[{time.strftime('%H:%M:%S')}] Timed messages: not connected - the "
+                    "next line goes out when WolfRAT is connected again")
+            self._recurring_waiting = True
+            return
+        self._recurring_waiting = False
         msg = self._recurring_messages[self._recurring_index % len(self._recurring_messages)]
         say_public(
             self, msg, tone=chat_out.INFO, context="Send recurring message",
@@ -6852,6 +6982,7 @@ class MessagesTab(QWidget):
             f"[{time.strftime('%H:%M:%S')}] RECURRING: {message}"
         )
         self._recurring_index += 1
+        self._save_config()         # the place in the rotation survives a restart (09 #13)
 
     def _recurring_failed(self, message, reason):
         """One line the server (or the check before it) refused must not stop
@@ -6861,9 +6992,12 @@ class MessagesTab(QWidget):
         retry = connection_trouble(reason)
         self.log_text.append(
             f"[{time.strftime('%H:%M:%S')}] RECURRING not sent: {message} - {reason}"
-            + (" (tried again next time)" if retry else ""))
+            + (" (tried again when connected)" if retry else ""))
+        if retry and self._recurring_timer.isActive():
+            self._recurring_waiting = True          # once, on the next player list
         if not retry:
             self._recurring_index += 1
+            self._save_config()
 
     def _game_server_dir(self) -> str:
         weather_tab = getattr(self.server, '_weather_tab', None)
@@ -6872,6 +7006,7 @@ class MessagesTab(QWidget):
     def _toggle_welcome(self, checked):
         self._welcome_enabled = checked
         self._save_config()
+        self._show_welcome_warning()
 
     def _follow_chat_limit(self, limit):
         # Never below what the box already holds: Qt cuts the text to a new
@@ -6880,6 +7015,14 @@ class MessagesTab(QWidget):
         self.recur_input.setMaxLength(max(limit, len(self.recur_input.text())))
         self.recur_input.setPlaceholderText(f"Add a recurring message (max {limit} chars)...")
         self.welcome_input.setMaxLength(max(limit, len(self.welcome_input.text())))
+        # The where-from line too (09 #19): its place is picked to fit the line
+        # this server shows (the colour code counts on a long-chat server).
+        for box in (self.country_input, self.country_vpn_input):
+            box.setMaxLength(max(limit, len(box.text())))
+        self.country.limit = limit if limit <= CHAT_MAX_LEN else limit - len(
+            chat_out.coloured("", chat_out.WELCOME))
+        self._show_welcome_warning()
+        self._show_recur_warning(self.recur_input.text())
 
     def _update_welcome_msg(self, text):
         self._welcome_message = text
@@ -6936,66 +7079,172 @@ class MessagesTab(QWidget):
         if hasattr(self, 'country_last'):
             self.country_last.setText(f"Last: {self.country.last}")
 
+    # ---- first-time joiners ------------------------------------------------
+    def _key(self):
+        return self._server_key if self._server_key is not None else ""
+
+    def _is_seen(self, name):
+        low = str(name).lower()
+        return low in self._seen_legacy or low in self._seen_by_server.get(self._key(), ())
+
+    def _mark_seen(self, name):
+        self._seen_by_server.setdefault(self._key(), set()).add(str(name).lower())
+        self._carried.discard(name)
+        self._welcome_retry.pop(name, None)
+
+    def _still_here(self, name):
+        """On the latest player list (True before the first list: tests, and a
+        line queued by hand)."""
+        return not self._had_list or name in self._present
+
+    def _note_server(self):
+        """The server WolfRAT reads now (manual_mode's key, set before the
+        socket opens).  A different one: its players are 'already here', and
+        welcomes queued for the old server's players are dropped."""
+        key = manual_mode.state.key or ""
+        if key == self._server_key:
+            return
+        first = self._server_key is None
+        if not first:
+            self._welcome_due[self._server_key] = (
+                set(self._welcome_pending) | set(self._welcome_retry) | set(self._carried))
+            self._welcome_gen += 1
+            self._welcome_pending.clear()
+            self._welcome_retry.clear()
+            self._held_joins.clear()
+            self._welcome_refused.clear()
+            self._country_queued.clear()
+            self.country.clear()
+            self._joins.reset()
+            self._present = set()
+            self.private_welcome.server_changed()
+            self.log_text.append(
+                f"[{time.strftime('%H:%M:%S')}] Another server: players already on it are "
+                "not welcomed, only players who join from now on")
+        self._server_key = key
+        self._carried = set(self._welcome_due.pop(key, set()))
+
     def check_new_players(self, players):
-        """Called when player list updates. Detects first-time joiners."""
+        """Called with every player list (5 s): welcome players who ARRIVE.
+
+        Review 2026-12-15 (09 #6 / #7 / #8 / #12 / #13 / #20):
+          * the lists of the first 30 s after WolfRAT starts or switches server
+            are 'already here' (no burst of welcomes on a first start, after a
+            restart while players load back, or after the Manual question);
+          * back within 10 minutes is the same visit (a map change, a reconnect);
+          * a welcome promised before a restart is still given once;
+          * seen only once sent; a lost link tries again for 10 minutes.
+        """
+        self._note_server()
         self.private_welcome.players_updated(players)   # every join, its own page
+        names = []
+        for p in players:
+            name = str(p.get('name', '') or '').strip()
+            if name and name not in names:
+                names.append(name)
+        self._present = set(names)
+        self._had_list = True
+        joined = self._joins.update(names)
+        if self._recurring_waiting and self._recurring_timer.isActive():
+            self._send_next_recurring()                 # connected again: the waiting line
+        now = self._join_clock()
+        arrivals = list(joined)
+        # Owed from before a restart: still here, so give it now (once).
+        for name in names:
+            if name in self._carried and name not in arrivals:
+                arrivals.append(name)
+        if not self._joins.learning():
+            self._carried &= self._present          # gone while WolfRAT was down: next visit
+        for name, since in list(self._welcome_retry.items()):
+            if now - since > WELCOME_KEEP_SECONDS:
+                self._welcome_retry.pop(name, None)
+            elif name in self._present and name not in arrivals:
+                arrivals.append(name)
         if not (self._welcome_enabled or self._country_enabled):
+            self._welcome_retry.clear()
+            self._carried.clear()
             return
         if manual_mode.state.mode == manual_mode.UNDECIDED:
-            # The admin has not answered yet: hold, do not mark anyone as
-            # seen. Full then welcomes them as usual; Manual marks them below.
+            # The question is up: hold who ARRIVES (never who was already
+            # here); a 'Full' answer welcomes them, 'Manual' marks them seen.
+            for name in arrivals:
+                self._held_joins.setdefault(name, now)
             return
-        for p in players:
-            name = p.get('name', '').strip()
-            if (name and name not in self._seen_players
-                    and name not in self._welcome_pending
-                    and name not in self._welcome_refused):
-                if manual_mode.skip("Welcome messages"):
-                    self._seen_players.add(name)
-                    # Seen, so a later switch to Full does not welcome
-                    # everyone who is already playing.
-                    self._save_config()
-                    continue
-                if self._country_enabled and name not in self._country_queued:
-                    # Once a run: a welcome tried again after a lost link does
-                    # not repeat the where-from line.
-                    self._country_queued.add(name)
-                    if self.bans_tab is not None and self.bans_tab.returning_player(name):
-                        self.log_text.append(
-                            f"[{time.strftime('%H:%M:%S')}] Where from: {name} - skipped, "
-                            "the Bans tab has seen them before"
-                        )
-                    else:
-                        # After the welcome (40 s), so the two lines arrive in order.
-                        self.country.queue(name, 42 if self._welcome_enabled else 40)
-                        if not self._country_timer.isActive():
-                            self._country_timer.start(2000)
-                if not self._welcome_enabled:
-                    self._seen_players.add(name)
-                    self._save_config()
-                    continue
-                # Seen (and saved) only once the welcome went out (review
-                # 2026-12-15, 09 #2 / #5): a refused line no longer marks him
-                # as welcomed for good.
-                self._welcome_pending.add(name)
-                msg = self._welcome_message.replace('{player}', name)
-                self.welcome_log.addItem(f"[{time.strftime('%H:%M:%S')}] {name} (sending in 40s)")
-                self.log_text.append(f"[{time.strftime('%H:%M:%S')}] WELCOME QUEUED: {name}")
-                timer = QTimer(self)
-                timer.setSingleShot(True)
-                timer.timeout.connect(
-                    lambda m=msg, n=name: self._send_welcome(m, n)
+        for name, since in list(self._held_joins.items()):
+            if name in self._present and now - since <= WELCOME_KEEP_SECONDS and name not in arrivals:
+                arrivals.append(name)
+        self._held_joins.clear()
+        for name in arrivals:
+            retry = name in self._welcome_retry
+            self._arrived(name, WELCOME_RETRY_MS if retry else WELCOME_DELAY_MS)
+
+    def _arrived(self, name, delay_ms):
+        if (self._is_seen(name) or name in self._welcome_pending
+                or name in self._welcome_refused):
+            self._carried.discard(name)
+            return
+        if manual_mode.skip("Welcome messages"):
+            # The other WolfRAT welcomes him: seen here too.
+            self._mark_seen(name)
+            self._save_config()
+            return
+        if self._country_enabled and name not in self._country_queued:
+            # Once a run: a welcome tried again after a lost link does
+            # not repeat the where-from line.
+            self._country_queued.add(name)
+            if self.bans_tab is not None and self.bans_tab.returning_player(name):
+                self.log_text.append(
+                    f"[{time.strftime('%H:%M:%S')}] Where from: {name} - skipped, "
+                    "the Bans tab has seen them before"
                 )
-                timer.timeout.connect(timer.deleteLater)
-                timer.start(40000)
+            else:
+                # After the welcome (40 s), so the two lines arrive in order.
+                self.country.queue(name, delay_ms / 1000 + 2 if self._welcome_enabled else 40)
+                if not self._country_timer.isActive():
+                    self._country_timer.start(2000)
+        if not self._welcome_enabled:
+            self._mark_seen(name)
+            self._save_config()
+            return
+        # Seen (and saved) only once the welcome went out (review
+        # 2026-12-15, 09 #2 / #5): a refused line no longer marks him
+        # as welcomed for good.
+        self._welcome_retry.pop(name, None)
+        self._welcome_pending.add(name)
+        self._save_config()                  # owed, even over a restart
+        self._welcome_row(f"{name} (sending in {delay_ms // 1000}s)")
+        self.log_text.append(f"[{time.strftime('%H:%M:%S')}] WELCOME QUEUED: {name}")
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        generation = self._welcome_gen
+        timer.timeout.connect(lambda n=name, g=generation: self._welcome_due_now(n, g))
+        timer.timeout.connect(timer.deleteLater)
+        timer.start(delay_ms)
+
+    def _welcome_text(self, name):
+        # A '<' in a name would start a colour code in the line (09 #16).
+        return self._welcome_message.replace('{player}', chat_markup.safe_name(name))
+
+    def _welcome_due_now(self, name, generation):
+        if generation != self._welcome_gen or name not in self._welcome_pending:
+            return                                # another server since, or done
+        self._send_welcome(self._welcome_text(name), name)
 
     def _send_welcome(self, msg, name):
         """Actually send the welcome message after the delay."""
         if manual_mode.skip("Welcome messages"):
             # Held, not refused: the other WolfRAT welcomes him.
             self._welcome_pending.discard(name)
-            self._seen_players.add(name)
+            self._mark_seen(name)
             self._save_config()
+            return
+        if not self._still_here(name):
+            # Not on the latest list (09 #8): left, or the list is between
+            # maps.  Not welcomed and not seen; if he is still about within
+            # 10 minutes it goes then, otherwise at his next visit.
+            self._welcome_pending.discard(name)
+            self._welcome_retry[name] = self._join_clock()
+            self._welcome_row(f"{name} (not on the server when due - waits)")
             return
         say_public(
             self, msg, tone=chat_out.WELCOME, context=f"Send welcome to {name}",
@@ -7006,24 +7255,26 @@ class MessagesTab(QWidget):
 
     def _welcome_failed(self, name, reason):
         """Not welcomed: never marked as seen.  A lost connection (map change)
-        tries again on a later player list; a refused text is not tried again
-        until WolfRAT restarts (so a bad text cannot repeat every 5 s)."""
+        tries again on a later player list (for 10 minutes); a refused text is
+        not tried again until WolfRAT restarts (so a bad text cannot repeat
+        every 5 s)."""
         reason = str(reason)
         self._welcome_pending.discard(name)
-        if not connection_trouble(reason):
+        if connection_trouble(reason):
+            self._welcome_retry.setdefault(name, self._join_clock())
+        else:
             self._welcome_refused.add(name)
-        self.welcome_log.addItem(
-            f"[{time.strftime('%H:%M:%S')}] {name} (not sent: {reason})")
+            self._carried.discard(name)
+        self._save_config()
+        self._welcome_row(f"{name} (not sent: {reason})")
         self.log_text.append(
             f"[{time.strftime('%H:%M:%S')}] WELCOME NOT SENT: {name} - {reason}")
 
     def _welcome_sent(self, name):
         self._welcome_pending.discard(name)
-        self._seen_players.add(name)
+        self._mark_seen(name)
         self._save_config()
-        self.welcome_log.addItem(
-            f"[{time.strftime('%H:%M:%S')}] {name} (sent)"
-        )
+        self._welcome_row(f"{name} (sent)")
         self.log_text.append(
             f"[{time.strftime('%H:%M:%S')}] WELCOME SENT: {name}"
         )
@@ -14030,6 +14281,8 @@ class MainWindow(QMainWindow):
         self.messages_tab.private_welcome.send_private = (
             lambda name, text: self._helper_line(
                 name, text, chat_out.WELCOME, context="Private welcome"))
+        self.messages_tab.private_welcome.why_not_sent = (
+            lambda: getattr(self, "private_problem", ""))
         self.messages_tab.private_welcome.helper_ready = self.rank_tone.ready
         # Any tab can send one player a private line the same way (through the server).
         # Sent exactly as written and never held: the phone's private line (typed by
@@ -14278,14 +14531,20 @@ class MainWindow(QMainWindow):
         when it has none of its own (``chat_out.KEEP`` = as written), folded to
         what the game can show, and held in Manual mode like any automatic
         line unless ``exempt`` (review 2026-12-15 patterns 3, 6, 10).  False =
-        not sent (the caller says so or falls back)."""
+        not sent (the caller says so or falls back; ``private_problem`` says
+        why in plain words, 09 #14)."""
         if manual_mode.held(context, exempt=exempt):
+            self.private_problem = "held: Manual mode"
             return False
         helper = getattr(self, "rank_tone", None)
         if helper is None:
+            self.private_problem = "the private-line helper could not start (see the Server tab)"
             return False
         line = wire_text.fold(chat_out.coloured(text, tone))
-        return bool(helper.queue_line(name, line, tone=-1, everyone=everyone))
+        sent = bool(helper.queue_line(name, line, tone=-1, everyone=everyone))
+        self.private_problem = "" if sent else (
+            getattr(helper, "last_problem", "") or "the private-line helper did not take it")
+        return sent
 
     # ---- Manual mode ----------------------------------------------------
     def _manual_mode_before_connect(self, host, port):

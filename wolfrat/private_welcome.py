@@ -30,6 +30,11 @@ MAX_LINES = 3                      # the chat shows three; a 4th only in J histo
 NAME_ROOM = 16                     # JO names are up to 16 characters ("%-16s")
 MIN_SECONDS, MAX_SECONDS, DEFAULT_SECONDS = 5, 300, 30
 REVISIT_SECONDS = 600              # back within 10 minutes = the same visit
+# After WolfRAT starts (or switches server) the lists of the first 30 s are
+# 'already here': a list taken while players are still loading back after a
+# map change is short, and the rest would all look new (review 2026-12-15,
+# 09 #7 / #12).
+JOIN_WARMUP_SECONDS = 30
 PLACEHOLDER = "{player}"
 
 FIRST_LINE_HINT = "<c40c0ff>Welcome<co> to the server, {player}!"
@@ -118,18 +123,34 @@ class JoinWatch:
     """Who just joined, from the player list WolfRAT reads every 5 s."""
 
     def __init__(self, clock: Callable[[], float] = time.monotonic,
-                 revisit: float = REVISIT_SECONDS):
+                 revisit: float = REVISIT_SECONDS, warmup: float = 0.0):
         self._clock = clock
         self._revisit = revisit
+        self._warmup = warmup
         self._last_seen: dict = {}
         self._learned = False
+        self._learn_until: Optional[float] = None
+
+    def reset(self) -> None:
+        """Another server: start again as if WolfRAT had just started."""
+        self._last_seen.clear()
+        self._learned = False
+        self._learn_until = None
+
+    def learning(self) -> bool:
+        """Still in the 'already here' time after a start / reset."""
+        if not self._learned:
+            return True
+        return self._learn_until is not None and self._clock() < self._learn_until
 
     def update(self, names: Iterable[str]) -> list:
         now = self._clock()
         present = [name for name in names if name]
-        if not self._learned:
-            # The first list after WolfRAT starts: these were already playing.
-            self._learned = True
+        if not self._learned or (self._learn_until is not None and now < self._learn_until):
+            # The first list(s) after WolfRAT starts: these were already playing.
+            if not self._learned:
+                self._learned = True
+                self._learn_until = now + self._warmup if self._warmup > 0 else None
             for name in present:
                 self._last_seen[name] = now
             return []

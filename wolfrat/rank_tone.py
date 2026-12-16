@@ -150,20 +150,29 @@ def tone_line(text: str) -> bytes:
 
 
 def find_slot(mem, name: str) -> Optional[tuple[int, bytes]]:
-    """(slot index, the slot's exact name bytes) of the player called ``name``."""
+    """(slot index, the slot's exact name bytes) of the player called ``name``.
+
+    The exact spelling first; only when nobody has it, the same letters in
+    another case (review 2026-12-15, 09 #17: with 'dale' and 'Dale' both on,
+    'dale's line went to 'Dale')."""
     capacity = struct.unpack("<i", mem.read(CAPACITY_VA, 4))[0]
     base = struct.unpack("<I", mem.read(SLOTPTR_VA, 4))[0]
     if not base or not 0 < capacity <= 256:
         return None
-    wanted = name.strip().lower()
+    exact = name.strip()
+    wanted = exact.lower()
+    loose = None
     for index in range(capacity):
         head = mem.read(base + index * SLOT_STRIDE, NAME_OFFSET + NAME_LEN)
         if not head[ACTIVE_OFFSET]:
             continue
         raw = head[NAME_OFFSET:NAME_OFFSET + NAME_LEN].split(b"\0", 1)[0]
-        if raw.decode("latin-1", "replace").strip().lower() == wanted:
+        text = raw.decode("latin-1", "replace").strip()
+        if text == exact:
             return index, raw
-    return None
+        if loose is None and text.lower() == wanted:
+            loose = (index, raw)
+    return loose
 
 
 # --------------------------------------------------------------- the feature
@@ -194,6 +203,8 @@ class RankTone:
         self._next_try = 0.0
         self._seq = 0
         self.problem = ""
+        # Why the last queue_line answered False, in plain words (09 #14).
+        self.last_problem = ""
 
     # ---- the Weather tab's ticker contract ----------------------------------
     def wants_write(self) -> bool:
@@ -301,13 +312,23 @@ class RankTone:
     # ---- sending ----------------------------------------------------------------
     def queue_line(self, name: str, text: str, tone: int = TONE_STAT, everyone: bool = True) -> bool:
         """Queue ``text``: with the sound for ``name``, plain for everyone else
-        (``everyone``).  False = not sent; use the normal chat instead."""
+        (``everyone``).  False = not sent; use the normal chat instead, and
+        ``last_problem`` says why."""
+        self.last_problem = ""
         if not self._enabled() or not self.ready():
+            if self._memory is None:
+                self.last_problem = ("WolfRAT is not reading a game server on this PC "
+                                     "(private lines need the server on this PC)")
+            else:
+                self.last_problem = ("the private-line helper is not loaded in the server yet"
+                                     + (f" ({self.problem})" if self.problem else ""))
             return False
         mem = self._memory
         try:
             found = find_slot(mem, name)
             if found is None:
+                self.last_problem = ("the player is not on the server any more "
+                                     "(or his name there is spelt differently)")
                 return False
             slot, raw_name = found
             for i in range(QUEUE):
@@ -322,9 +343,11 @@ class RankTone:
                 mem.write(entry + _E["text"], tone_line(text).ljust(TEXT, b"\0"))
                 mem.write(entry + _E["state"], struct.pack("<i", QUEUED))   # last: hands it over
                 return True
-            return False                               # queue full
+            self.last_problem = f"the helper's queue of {QUEUE} lines is full"
+            return False
         except Exception as exc:
             self._log(f"rank sound not sent: {exc}")
+            self.last_problem = f"reading the server failed ({exc})"
             return False
 
     def stats(self) -> Optional[dict]:
