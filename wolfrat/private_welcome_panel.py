@@ -323,15 +323,25 @@ class PrivateWelcomePanel(QWidget):
             return False
         for line in lines:
             if not self.send_private(name, line):
-                self._log(f"Private welcome not sent to {name}: WolfRAT can't send private "
-                          "lines right now (it needs to run on the same PC as the server).")
+                if manual_mode.quiet() and not manual_mode.acting_by_hand():
+                    self._log(f"Private welcome not sent to {name}: held, this WolfRAT "
+                              "is in Manual mode.")
+                else:
+                    self._log(f"Private welcome not sent to {name}: WolfRAT can't send "
+                              "private lines right now (it needs to run on the same PC "
+                              "as the server).")
                 return False
         self._log(f"Private welcome sent to {name} ({len(lines)} line(s)).")
         return True
 
     def _try_now(self):
+        """The owner's click: never held in Manual mode (review-1215 verify N-S8)."""
         name = self.try_combo.currentText().strip()
-        if name and self._send_to(name):
+        if not name:
+            return
+        with manual_mode.by_hand():
+            sent = self._send_to(name)
+        if sent:
             self._show_state()
 
 
