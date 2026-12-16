@@ -9573,6 +9573,13 @@ class ModsTab(QWidget):
         # commands this server answers.  None = nothing private can be sent.
         self.private_line = None
         self.player_commands = None
+        # Without the helper (2026-12-16): (name, lines) -> True when the same
+        # lines went out from the server script's fixed table (whisper.py);
+        # (name) -> True when the short 'can't send that privately' did;
+        # () -> the helper's state in plain words for the log.
+        self.private_fallback = None
+        self.private_note = None
+        self.private_status = None
         # (kind, name, who) after the server took a kick, ban or warning: the
         # phone page's alerts (MainWindow points it at the web server).
         self.on_admin_event = None
@@ -9724,6 +9731,30 @@ class ModsTab(QWidget):
             self.mod_log.addItem(
                 f"[{time.strftime('%H:%M:%S')}] ERROR: {message}"
             )
+
+    def _private_fallback_answer(self, command, sender, lines):
+        """!mycmd / !mmr when the helper did not take the answer: the script's
+        fixed lines (``lines``), else the short note, else nothing; the log and
+        the Mods page say which, and why in plain words."""
+        how = "nothing said"
+        if lines and self.private_fallback is not None and self.private_fallback(sender, lines):
+            how = "sent from the server script's fixed lines"
+        elif self.private_note is not None and self.private_note(sender):
+            how = "told 'can't send that privately right now'"
+        why = ""
+        if self.private_status is not None:
+            try:
+                why = str(self.private_status() or "")
+            except Exception:
+                why = ""
+        if how == "nothing said":
+            wire_log(f"[MODS] {command}: no private chat for {sender} - nothing said")
+        else:
+            wire_log(f"[MODS] {command}: {sender} {how} (the private-line helper is not in the server)")
+        if hasattr(self, "mod_log"):
+            self.mod_log.addItem(
+                f"[{time.strftime('%H:%M:%S')}] {command} from {sender}: {how}."
+                + (f" {why}" if why else ""))
 
     def _reply_privately(self, sender, kind, public_text, context):
         """Whisper when the server can (whisper.py); public chat otherwise."""
@@ -10759,7 +10790,9 @@ class ModsTab(QWidget):
         # !mycmd - anyone: the chat commands they may use, to them only (Dale,
         # 2026-11-19).  Through the rank-sound helper (mycmd.py, rank_tone.py),
         # never public chat, so nobody sees who holds which rank.  Without the
-        # helper (server not on this PC) nothing is said at all.
+        # helper in the server: the same list from the server script's fixed
+        # lines (63 characters a line, from the next map), else a short
+        # 'can't send that privately' (2026-12-16); never public.
         if cmd == '!mycmd':
             if sender == 'web_admin':
                 return
@@ -10783,7 +10816,9 @@ class ModsTab(QWidget):
                 wire_log(f"[MODS] !mycmd: {sent} private line(s) to {sender}"
                          f" ({rank.name if rank else 'no rank'})")
             else:
-                wire_log(f"[MODS] !mycmd: no private chat for {sender} - nothing said")
+                self._private_fallback_answer(
+                    "!mycmd", sender,
+                    mycmd.reply_lines(rank, players, whisper.LINE_LIMIT))
             return
 
         # !mmr - a player's own rating, to that player only (mmr_reply.py).  Never
@@ -10810,7 +10845,9 @@ class ModsTab(QWidget):
             if sent:
                 wire_log(f"[MODS] !mmr: {sent} private line(s) to {sender}")
             else:
-                wire_log(f"[MODS] !mmr: no private chat for {sender} - nothing said")
+                # The rating is a number the server script cannot hold (its
+                # lines are fixed when the map loads): the short note only.
+                self._private_fallback_answer("!mmr", sender, None)
             return
 
         # !list - available to ALL players, shows current map rotation
@@ -14921,6 +14958,12 @@ class MainWindow(QMainWindow):
             self.whisperer.tick()
         except Exception as exc:                       # never let the timer die
             wire_log(f"[WHISPER] tick failed: {exc}")
+        self._private_table_ticks = getattr(self, "_private_table_ticks", 0) + 1
+        if self._private_table_ticks % 20 == 1:        # every 5 s
+            try:
+                self._private_table_refresh()
+            except Exception as exc:                   # never let the timer die
+                wire_log(f"[WHISPER] fixed private lines: {exc}")
 
     def _queue_web_command(self, text):
         """Web server thread: hand a typed phone command to this window's thread."""
@@ -15435,20 +15478,44 @@ class MainWindow(QMainWindow):
         # same helper carries !mycmd's private answers, so it is loaded whether
         # or not the rank sound is ticked (the career panel still decides the
         # sound itself before it queues a rank-up line).
+        def _rank_tone_log(text):
+            # Once per server process (rank_tone.py): the Server page shows it
+            # too, so the owner sees why !mycmd and the welcome are quiet
+            # (2026-12-16).
+            _career_log(text)
+            if text.startswith(("rank sound ready", "rank sound unavailable")):
+                try:
+                    self.server_tab.log("Private lines and rank-up sound: " + text[len("rank sound "):])
+                except Exception:
+                    pass
+
         self.rank_tone = self._page("Rank sounds and private lines", lambda: rank_tone.RankTone(
             str(self.runtime.data_dir),
             enabled=lambda: True,
             quiet=manual_mode.quiet,
-            log=_career_log,
+            log=_rank_tone_log,
         ), widget=False)
         self.weather_tab.add_server_ticker(self.rank_tone)
         # !mycmd: the answer goes to the one player through the helper, no sound.
         self.mods_tab.private_line = lambda name, text: self._helper_line(
             name, text, chat_out.REPLY, context="Private reply")
+        # Without the helper: the same answer from the server script's fixed
+        # lines, or a short 'can't send that privately' (2026-12-16).
+        self.mods_tab.private_fallback = lambda name, lines: self._private_fallback(
+            name, lines, "Private reply")
+        self.mods_tab.private_note = lambda name: self._private_note(name, "Private reply")
+        self.mods_tab.private_status = lambda: (
+            self.rank_tone.status_text() if self.rank_tone is not None else "")
         # The private welcome too: the same helper, no sound, to the one player.
         self.messages_tab.private_welcome.send_private = (
             lambda name, text: self._helper_line(
                 name, text, chat_out.WELCOME, context="Private welcome"))
+        self.messages_tab.private_welcome.send_fallback = (
+            lambda name: self._private_fallback(
+                name, self._welcome_fixed_lines(), "Private welcome", chat_out.WELCOME)
+            if self._welcome_fixed_lines() else False)
+        self.messages_tab.private_welcome.helper_status = (
+            lambda: self.rank_tone.status_text() if self.rank_tone is not None else "")
         self.messages_tab.private_welcome.why_not_sent = (
             lambda: getattr(self, "private_problem", ""))
         self.messages_tab.private_welcome.helper_ready = self.rank_tone.ready
@@ -15720,6 +15787,86 @@ class MainWindow(QMainWindow):
         self.private_problem = "" if sent else (
             getattr(helper, "last_problem", "") or "the private-line helper did not take it")
         return sent
+
+    # ---- fixed private lines while the helper is not in the server ---------
+    # 2026-12-16 (!mycmd silent on NY): the TAC mod's onHook held the game call
+    # the helper needs.  !mycmd, !mmr and the private welcome then come from a
+    # small table of fixed lines in the server script (whisper.py): at most 63
+    # characters a line, live from the next map, never text the running map
+    # did not compile.
+    PRIVATE_NOTE = "Can't send that privately right now, sorry."
+
+    @staticmethod
+    def _fixed_lines(lines, tone) -> tuple:
+        """Lines as the script table holds them: coloured like the helper's."""
+        return tuple(wire_text.fold(chat_out.coloured(str(line), tone)) for line in lines)
+
+    def _welcome_fixed_lines(self) -> tuple:
+        """The private welcome as fixed lines, or () when it has none that the
+        script can hold (a {player} name or a line over 63 characters)."""
+        panel = getattr(getattr(self, "messages_tab", None), "private_welcome", None)
+        return private_welcome.script_lines(getattr(panel, "settings", None))
+
+    def _mycmd_fixed_lines(self, rank) -> tuple:
+        mods = self.mods_tab
+        source = getattr(mods, "player_commands", None)
+        players = source() if source is not None else list(mycmd.PLAYER_COMMANDS)
+        return self._fixed_lines(mycmd.reply_lines(rank, players, whisper.LINE_LIMIT),
+                                 chat_out.REPLY)
+
+    def _private_table(self):
+        """The fixed lines the server script should hold: () while the helper
+        works, the table while it is refused, None while that is not known
+        yet (Manual mode, starting, no server): the file is left as it is."""
+        helper = getattr(self, "rank_tone", None)
+        if helper is None or manual_mode.quiet():
+            return None
+        if helper.ready():
+            return ()
+        if not helper.problem:
+            return None
+        entries = [("note", self._fixed_lines([self.PRIVATE_NOTE], chat_out.REPLY))]
+        welcome = self._welcome_fixed_lines()
+        if welcome:
+            entries.append(("welcome", welcome))
+        entries.append(("mycmd", self._mycmd_fixed_lines(None)))
+        for rank in self.mods_tab.roster.ranks():
+            entries.append((f"mycmd {rank.name}", self._mycmd_fixed_lines(rank)))
+        return whisper.clean_table(entries)
+
+    def _private_table_refresh(self) -> None:
+        """Every 5 s: keep the table in server.wac's whisper block in step
+        with the helper and what the answers are now; learn what it holds."""
+        folder = self.weather_tab._server_dir()
+        if not folder or not whisper.installed(folder):
+            return                         # not linked: WolfRAT does not touch server.wac
+        table = self._private_table()
+        result = whisper.install(folder, table)
+        _number, current = whisper.read_table(folder)
+        self.whisperer.learn_table(current)
+        if result != "unchanged":
+            text = (f"Fixed private lines ({len(current)}) put in the server script for "
+                    "!mycmd, !mmr and the welcome while WolfRAT's private-line helper is "
+                    "not in the server - they work from the next map." if current else
+                    "Fixed private lines taken out of the server script: the private-line "
+                    "helper is in the server again.")
+            wire_log(f"[WHISPER] {text}")
+            self.server_tab.log(text)
+
+    def _private_fallback(self, name, lines, context, tone=chat_out.REPLY) -> bool:
+        """``lines`` to ``name`` from the script's fixed table, held in Manual
+        mode like the helper's own line.  False: not in the table the map runs."""
+        if manual_mode.held(context):
+            return False
+        whisperer = getattr(self, "whisperer", None)
+        if whisperer is None:
+            return False
+        return bool(whisperer.whisper_lines(name, self._fixed_lines(lines, tone)))
+
+    def _private_note(self, name, context) -> bool:
+        """The one fixed 'can't send that privately' line, so a player is not
+        met with silence."""
+        return self._private_fallback(name, [self.PRIVATE_NOTE], context)
 
     # ---- Manual mode ----------------------------------------------------
     def _manual_mode_before_connect(self, host, port):

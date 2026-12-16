@@ -26,6 +26,9 @@ from typing import Callable, Iterable, Optional
 from wolfrat import mycmd, safe_store, server_wac, wire_text
 
 LINE_LIMIT = mycmd.LINE_LIMIT      # 118: one helper line, colour codes included
+# What the server script's fixed copy can carry while the helper is not in the
+# server (whisper.py, 2026-12-16): a ptext line, colour codes included.
+SCRIPT_LIMIT = server_wac.WAC_STRING_MAX
 MAX_LINES = 3                      # the chat shows three; a 4th only in J history
 NAME_ROOM = 16                     # JO names are up to 16 characters ("%-16s")
 MIN_SECONDS, MAX_SECONDS, DEFAULT_SECONDS = 5, 300, 30
@@ -96,6 +99,21 @@ def line_problem(line: str) -> Optional[str]:
         named = " with a 16-letter name" if PLACEHOLDER in text else ""
         return f"Too long: {room} of {LINE_LIMIT} characters{named}, colour codes count."
     return None
+
+
+def script_lines(settings: Optional[Settings]) -> tuple:
+    """The welcome as the server script's fixed copy carries it while the
+    helper is not in the server (whisper.py, 2026-12-16): coloured and folded
+    like a helper line, or () when it can't be carried (off, empty, a
+    {player} name, or a line the script cannot hold)."""
+    from wolfrat import chat_out, whisper
+    if settings is None or not settings.enabled:
+        return ()
+    used = settings.used_lines()
+    if not used or any(PLACEHOLDER in line for line in used):
+        return ()
+    lines = tuple(wire_text.fold(chat_out.coloured(line, chat_out.WELCOME)) for line in used)
+    return () if whisper.entry_problem(lines) else lines
 
 
 def render(line: str, name: str) -> str:

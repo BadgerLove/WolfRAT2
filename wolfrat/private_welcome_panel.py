@@ -77,6 +77,11 @@ class PrivateWelcomePanel(QWidget):
         self._log = log or (lambda _text: None)
         self.send_private: Callable[[str, str], bool] = lambda _name, _text: False
         self.helper_ready: Callable[[], bool] = lambda: False
+        # Without the helper (2026-12-16): (name) -> True when the welcome went
+        # out from the server script's fixed lines; and the helper's state in
+        # plain words for this page.
+        self.send_fallback: Callable[[str], bool] = lambda _name: False
+        self.helper_status: Callable[[], str] = lambda: ""
         # Why the last send_private answered False, in plain words (09 #14).
         self.why_not_sent: Callable[[], str] = lambda: ""
         # The first 30 s of lists after a start or a server switch are 'already
@@ -229,9 +234,22 @@ class PrivateWelcomePanel(QWidget):
         elif not self.settings.used_lines():
             self.state_lbl.setText("On, but every line is empty: type a line.")
         elif not self.helper_ready():
+            # The real reason (2026-12-16: on NY the TAC mod's onHook held the
+            # game call; this line still said 'needs the same PC').
+            try:
+                status = str(self.helper_status() or "")
+            except Exception:
+                status = ""
+            fits = bool(pw.script_lines(self.settings))
+            backup = (" Until then the welcome goes out from the server's script, from the "
+                      "next map." if fits else
+                      " The server's script can carry it meanwhile only without "
+                      f"{pw.PLACEHOLDER}, in plain letters, with lines of up to "
+                      f"{pw.SCRIPT_LIMIT} characters (colour codes count).")
             self.state_lbl.setText(
-                "On, but WolfRAT can't send private lines right now: it needs to run on the "
-                "same PC as the server and be connected. It starts sending as soon as it can.")
+                "On, but WolfRAT can't send private lines right now. "
+                + (status or "It needs to run on the same PC as the server and be connected.")
+                + backup)
         else:
             sent = (f" Queued for {self._sent} player(s) since WolfRAT started."
                     if self._sent else "")
@@ -335,8 +353,19 @@ class PrivateWelcomePanel(QWidget):
                  if not pw.line_problem(line)]
         if not lines:
             return False
-        for line in lines:
+        for number, line in enumerate(lines):
             if not self.send_private(name, line):
+                # Nothing sent yet: the server script's fixed copy, if it
+                # holds this welcome (2026-12-16).
+                if number == 0 and not manual_mode.quiet():
+                    try:
+                        sent = bool(self.send_fallback(name))
+                    except Exception:
+                        sent = False
+                    if sent:
+                        self._log(f"Private welcome whispered to {name} from the server's "
+                                  "script (the private-line helper is not in the server).")
+                        return True
                 # The real reason (09 #5 / #14): it used to blame 'not on the
                 # same PC' for every cause, even on the server's own PC.
                 # Held for Manual mode says so (review-1215 verify N-S8).
