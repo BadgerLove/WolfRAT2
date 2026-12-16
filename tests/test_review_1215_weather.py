@@ -14,7 +14,7 @@ from wolfrat import sky
 from wolfrat import weather_dynamic as d
 
 ROOT = Path(__file__).resolve().parent.parent
-LIVE_MAPS = [line.strip().lstrip("﻿") for line in
+LIVE_MAPS = [line.strip().lstrip(chr(0xFEFF)) for line in
              (ROOT / "tests" / "data" / "live_map_names_2026-12-15.txt").read_text(
                  encoding="utf-8").splitlines() if line.strip()]
 
@@ -166,3 +166,113 @@ def test_old_saved_files_keep_working(qtbot, tmp_path):
     assert page.map_scene("MegaCity2.bms") is None
     assert page.map_scene("Zed Valley") .key == "toxic"
     assert page.map_scene("AS-ZedValley.npj").key == "toxic"     # typed, fits one map
+
+
+# ---- 14 #3: Install never deletes the rest of server.wac ------------------
+
+OWNER_TAIL = "// my own script\r\nif eq(G11, 1) then\r\nset(G11, 0)\r\nendif\r\n"
+
+
+@pytest.mark.parametrize("begin", [sky.BEGIN, "// >>> Sky colour TEST", "// >>> Fog colour TEST"])
+def test_install_refuses_a_begin_line_without_its_end(tmp_path, begin):
+    wac = tmp_path / "server.wac"
+    original = ("// top\r\n" + begin + "\r\nfogcolor(1, 2, 3)\r\n" + OWNER_TAIL).encode("latin-1")
+    wac.write_bytes(original)
+    with pytest.raises(sky.SkyError) as caught:
+        sky.install_block(tmp_path)
+    assert "line 2" in str(caught.value) and "no end line" in str(caught.value)
+    assert wac.read_bytes() == original                      # nothing changed
+    with pytest.raises(sky.SkyError):
+        sky.install_block(tmp_path, remove=True)
+    assert wac.read_bytes() == original
+    assert not (tmp_path / "server.wac.wolfrat-new").exists()
+
+
+def test_a_whole_block_still_installs_and_updates_keeping_the_owners_lines(tmp_path):
+    wac = tmp_path / "server.wac"
+    wac.write_bytes(("// top\r\n// >>> Sky colour TEST\r\nfog(1)\r\n// <<< Sky colour TEST\r\n"
+                     + OWNER_TAIL).encode("latin-1"))
+    assert sky.install_block(tmp_path) in ("installed", "updated")
+    text = wac.read_text(encoding="latin-1")
+    assert sky.BEGIN in text and sky.END in text and "my own script" in text
+    assert "Sky colour TEST" not in text
+
+
+def test_every_change_writes_a_fresh_dated_backup(tmp_path, monkeypatch):
+    wac = tmp_path / "server.wac"
+    wac.write_bytes(OWNER_TAIL.encode("latin-1"))
+    stamps = iter(["20261216-010000", "20261216-010500", "20261216-011000"])
+    monkeypatch.setattr(sky.time, "strftime", lambda _fmt: next(stamps))
+    sky.install_block(tmp_path)                                  # install
+    first = (tmp_path / "server.wac.bak-wolfrat-sky").read_bytes()
+    assert first == OWNER_TAIL.encode("latin-1")
+    after_install = wac.read_bytes()
+    sky.install_block(tmp_path, remove=True)                     # remove
+    dated = sorted(p.name for p in tmp_path.iterdir() if ".bak-wolfrat-sky-" in p.name)
+    assert dated == ["server.wac.bak-wolfrat-sky-20261216-010000",
+                     "server.wac.bak-wolfrat-sky-20261216-010500"]
+    assert (tmp_path / dated[1]).read_bytes() == after_install  # the copy just before removing
+    assert (tmp_path / "server.wac.bak-wolfrat-sky").read_bytes() == first   # first kept
+
+
+def test_install_button_shows_the_refusal(qtbot, tmp_path):
+    page, server, said, logged, now = make_page(qtbot, tmp_path, installed=False)
+    wac = tmp_path / "server" / "server.wac"
+    wac.write_bytes((sky.BEGIN + "\r\n" + OWNER_TAIL).encode("latin-1"))
+    page._install()
+    assert "no end line" in page.server_lbl.text()
+    assert "my own script" in wac.read_text(encoding="latin-1")
+
+
+# ---- 14 #15: read-only server.wac -------------------------------------------
+
+def _read_only(path):
+    import stat
+    os.chmod(path, stat.S_IREAD)
+
+
+def _writable(path):
+    import stat
+    os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
+
+
+def test_sky_install_into_a_read_only_server_wac_says_so_and_leaves_no_temp(tmp_path):
+    wac = tmp_path / "server.wac"
+    wac.write_bytes(OWNER_TAIL.encode("latin-1"))
+    _read_only(wac)
+    try:
+        with pytest.raises(sky.SkyError) as caught:
+            sky.install_block(tmp_path)
+    finally:
+        _writable(wac)
+    assert "read-only" in str(caught.value) and "administrator" not in str(caught.value)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["server.wac"]
+
+
+def test_lightning_addon_into_a_read_only_server_wac(tmp_path):
+    from wolfrat import weather
+    wac = tmp_path / "server.wac"
+    wac.write_bytes(OWNER_TAIL.encode("latin-1"))
+    _read_only(wac)
+    try:
+        with pytest.raises(weather.WeatherError) as caught:
+            weather.install_addon(tmp_path)
+    finally:
+        _writable(wac)
+    assert "read-only" in str(caught.value)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["server.wac"]
+
+
+def test_a_failed_swap_deletes_the_temp_file(tmp_path, monkeypatch):
+    from wolfrat import weather
+
+    def refuse(_src, _dst):
+        raise PermissionError("Access is denied")
+
+    monkeypatch.setattr(weather.os, "replace", refuse)
+    with pytest.raises(weather.WeatherError) as caught:
+        weather.install_addon(tmp_path)
+    assert "administrator" in str(caught.value)              # not read-only: the old advice
+    with pytest.raises(sky.SkyError):
+        sky.install_block(tmp_path)
+    assert not (tmp_path / "server.wac.wolfrat-new").exists()

@@ -368,6 +368,66 @@ def _strip(text: str, begin: str, end: str) -> str:
     return text
 
 
+def unclosed_marker(text: str) -> Optional[str]:
+    """A begin line of ours (or of an old TEST block) with no end line after
+    it, in the owner's words; None when every block is whole.  Taking such a
+    block out would delete everything to the end of the file - the owner's
+    own script and WolfRAT's lightning and private-reply lines with it
+    (review-1215 14-weather 3)."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    for begin, end in ((BEGIN, END),) + OLD_BLOCKS:
+        at = 0
+        while True:
+            start = text.find(begin, at)
+            if start < 0:
+                break
+            stop = text.find(end, start + len(begin))
+            following = text.find(begin, start + len(begin))
+            if stop < 0 or (0 <= following < stop):
+                line = text.count("\n", 0, start) + 1
+                return (f"server.wac line {line} starts a block (\"{begin[3:].strip()}\") "
+                        f"that has no end line (\"{end}\") after it. WolfRAT changed "
+                        "nothing, so none of your own lines are lost. Put the end line "
+                        "back, or take that block out by hand, then try again.")
+            at = stop + len(end)
+    return None
+
+
+BACKUP_FIRST = ".bak-wolfrat-sky"          # the very first install's copy, kept for good
+BACKUP_DATED = ".bak-wolfrat-sky-"         # + YYYYMMDD-HHMMSS: one before every change
+BACKUPS_KEPT = 10                          # dated copies kept (the oldest go)
+
+
+def _backup(path: str, original: bytes) -> None:
+    """A fresh dated copy of server.wac before every change (the first-install
+    copy is kept as well).  Raises SkyError when it cannot be written: no
+    change without a copy to go back to."""
+    first = path + BACKUP_FIRST
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    dated = path + BACKUP_DATED + stamp
+    n = 1
+    while os.path.exists(dated):
+        n += 1
+        dated = f"{path}{BACKUP_DATED}{stamp}-{n}"
+    try:
+        if not os.path.exists(first):
+            with open(first, "wb") as handle:
+                handle.write(original)
+        with open(dated, "wb") as handle:
+            handle.write(original)
+    except OSError as exc:
+        raise SkyError(f"WolfRAT could not save a copy of server.wac first ({exc}), so it "
+                       "changed nothing.") from exc
+    folder, name = os.path.split(path)
+    try:
+        old = sorted(f for f in os.listdir(folder or ".")
+                     if f.startswith(name + BACKUP_DATED))
+        for stale in old[:-BACKUPS_KEPT]:
+            os.remove(os.path.join(folder, stale))
+    except OSError:
+        pass
+
+
 def block_installed(server_dir) -> bool:
     try:
         with open(os.path.join(str(server_dir), FILENAME), "rb") as handle:
@@ -408,6 +468,9 @@ def install_block(server_dir, remove: bool = False) -> str:
         with open(path, "rb") as handle:
             original = handle.read()
     text = original.decode("latin-1").replace("\r\n", "\n").replace("\r", "\n")
+    problem = unclosed_marker(text)
+    if problem:
+        raise SkyError(problem)
     had_ours = BEGIN in text
     base = _strip(text, BEGIN, END)
     for begin, end in OLD_BLOCKS:
@@ -420,25 +483,16 @@ def install_block(server_dir, remove: bool = False) -> str:
     raw = new_text.replace("\n", "\r\n").encode("latin-1")
     if raw == original:
         return "already" if not remove else "removed"
+    from wolfrat import weather          # the shared server.wac writer (no Qt)
     if original:
-        backup = path + ".bak-wolfrat-sky"
-        if not os.path.exists(backup):
-            try:
-                with open(backup, "wb") as handle:
-                    handle.write(original)
-            except OSError:
-                pass
-    temp = path + ".wolfrat-new"
+        if os.path.exists(path) and not os.access(path, os.W_OK):
+            # say so before any copy is made (14-weather 15)
+            raise SkyError(weather.wac_write_problem(path, PermissionError("read-only")))
+        _backup(path, original)
     try:
-        with open(temp, "wb") as handle:
-            handle.write(raw)
-        with open(temp, "rb") as handle:
-            if handle.read() != raw:
-                raise OSError("read-back mismatch")
-        os.replace(temp, path)
+        weather.write_wac(path, raw)
     except OSError as exc:
-        raise SkyError("WolfRAT could not write server.wac into the server folder "
-                       f"({exc}). Run WolfRAT as administrator.") from exc
+        raise SkyError(weather.wac_write_problem(path, exc)) from exc
     if remove:
         return "removed"
     return "updated" if had_ours or raw != original and BEGIN not in original.decode("latin-1") \

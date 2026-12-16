@@ -173,20 +173,47 @@ def install_addon(server_dir) -> str:
         if existing and not existing.endswith(b"\r\n"):
             existing += b"\r\n"
         existing += b"\r\n"
+    try:
+        write_wac(path, existing + block)
+    except OSError as exc:
+        raise WeatherError(wac_write_problem(path, exc)) from exc
+    return "installed"
+
+
+def wac_write_problem(path: str, exc: Exception) -> str:
+    """Why server.wac could not be written, in the owner's words: the file's
+    Read-only tick is named as such, not blamed on admin rights (review-1215
+    14-weather 15)."""
+    try:
+        read_only = os.path.exists(path) and not os.access(path, os.W_OK)
+    except OSError:
+        read_only = False
+    if read_only:
+        return ("server.wac is read-only, so WolfRAT changed nothing. Untick 'Read-only' "
+                "in the file's Properties (server folder), then try again.")
+    return ("WolfRAT could not write server.wac into the server folder "
+            f"({exc}). Run WolfRAT as administrator, or copy the file in by hand.")
+
+
+def write_wac(path: str, raw: bytes) -> None:
+    """Write server.wac through a temp file, read it back, swap it in.  On any
+    failure the temp file is deleted (no stray server.wac.wolfrat-new left in
+    the server folder, 14-weather 15) and the OSError goes to the caller."""
     temp = path + ".wolfrat-new"
     try:
         with open(temp, "wb") as handle:
-            handle.write(existing + block)
+            handle.write(raw)
         with open(temp, "rb") as handle:
-            if handle.read() != existing + block:
+            if handle.read() != raw:
                 raise OSError("read-back mismatch")
         os.replace(temp, path)
-    except OSError as exc:
-        raise WeatherError(
-            "WolfRAT could not write server.wac into the server folder "
-            f"({exc}). Run WolfRAT as administrator, or copy the file in by hand."
-        ) from exc
-    return "installed"
+    except OSError:
+        try:
+            if os.path.exists(temp):
+                os.remove(temp)
+        except OSError:
+            pass
+        raise
 
 
 class WeatherError(Exception):
