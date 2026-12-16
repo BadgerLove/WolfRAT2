@@ -37,6 +37,10 @@ from __future__ import annotations
 from typing import Iterable, Optional, Sequence
 
 CONTINUATION = "  "      # the game's mark for the wrapped part of a long line
+# A player name is at most 31 bytes: the slot's 32-byte name field with its
+# NUL (jo_players NAME_LEN; OpenNova docs divergence-ledger D-NET-1299, the
+# name copied 31 bytes deep).
+MAX_NAME = 31
 
 
 def is_continuation(line: str) -> bool:
@@ -103,9 +107,13 @@ def looks_spoken(line: str) -> bool:
     """True when a line could be a player's (a name and a colon in front).
 
     Lines without a colon are console / WolfRAT lines: they never need the
-    player list to be read."""
+    player list to be read.  Nor does a line whose first colon comes later
+    than any name can end (verify C7: it held the chat behind it for a list)."""
     text = str(line or "")
-    return not is_continuation(text) and ":" in text and bool(text.split(":", 1)[0].strip())
+    if is_continuation(text) or ":" not in text:
+        return False
+    front = text.split(":", 1)[0]
+    return bool(front.strip()) and len(front.rstrip(" ")) <= MAX_NAME
 
 
 def speaker_of(message) -> Optional[str]:

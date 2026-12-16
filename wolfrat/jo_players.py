@@ -152,7 +152,12 @@ class LocalServerPlayers:
     def _attach(self) -> bool:
         now = self._clock()
         if self._memory is not None:
-            if now < self._next_check:
+            # The admin link moved (Disconnect, Connect to another server:
+            # server_process.forget()): look again at once, not up to
+            # CHECK_SECONDS later, so no read of the old server reaches the
+            # new one (review-1215 verify N-S1).
+            moved = server_process.server_end() != self._held_end
+            if now < self._next_check and not moved:
                 return True
             self._next_check = now + CHECK_SECONDS
             try:

@@ -279,6 +279,11 @@ class ServerManager:
         self._chat_primed = False          # False: the next window is old chat, not new
         self._players_version = 0          # +1 per player list read
         self._recent_names: dict = {}      # name -> when last on a player list
+        # +1 each time the chat starts belonging to another server: memory chat
+        # read before that is the old server's and is refused (verify N-S1).
+        self._chat_epoch = 0
+        self._chat_last_window = 0.0       # monotonic time of the last chat window
+        self._chat_history: list = []      # the last CHAT_HISTORY raw lines seen, in order
         # Lines WolfRAT sent with CHAT SEND, waiting to come back in CHAT GET
         # (the server hands them back with no name in front).  A line that
         # matches one is marked "own": nothing reads it as a player's words
@@ -2462,13 +2467,25 @@ class ServerManager:
     def memory_chat_live(self) -> bool:
         return _time.monotonic() < self._memory_chat_until
 
-    def apply_memory_chat(self, lines: tuple[str, ...]) -> bool:
+    @property
+    def chat_epoch(self) -> int:
+        """Read by the memory feed BEFORE it reads the chat, and handed back
+        with the lines (``apply_memory_chat(lines, epoch=...)``)."""
+        return self._chat_epoch
+
+    def apply_memory_chat(self, lines: tuple[str, ...], epoch: Optional[int] = None) -> bool:
         """Chat read from the server's memory, in the CHAT GET reply's exact
         shape.  Goes through _apply_chat like a CHAT GET reply.  False (and
-        nothing done) while not connected."""
+        nothing done) while not connected, or when ``epoch`` (``chat_epoch``
+        when the read began) is from before a switch to another server: those
+        lines are the old server's, and as the new server's first window they
+        would make its own old commands look new (review-1215 verify N-S1)."""
         lines = tuple(lines)
         with self._lock:
             if self._closed or not self.is_connected:
+                self._memory_chat_until = 0.0
+                return False
+            if epoch is not None and epoch != self._chat_epoch:
                 self._memory_chat_until = 0.0
                 return False
             now = _time.monotonic()
@@ -2525,23 +2542,54 @@ class ServerManager:
     # The first window after starting, or after connecting to another server,
     # is old chat: it is kept (the phone shows it) but nobody acts on it.  A
     # reconnect to the same server (every map change) keeps the overlap, so
-    # commands typed in the first seconds of the new map are answered.
+    # commands typed in the first seconds of the new map are answered - but
+    # not after a long outage (CHAT_STALE_SECONDS): what was typed while
+    # WolfRAT was away is old then (verify N-S4).
 
     CHAT_HOLD_SECONDS = 8.0
     RECENT_NAME_SECONDS = 120.0
+    # A map change: the admin socket closes, JO freezes 5-15 s while the map
+    # loads, WolfRAT logs in again.  Longer than this with no chat window read
+    # is an outage.
+    CHAT_STALE_SECONDS = 45.0
+    CHAT_HISTORY = 200
 
     def _chat_connected_to(self, host, port) -> None:
-        """A new session: forget the chat window only if the server changed."""
+        """A new session: forget the chat window if the server changed (and
+        refuse memory chat read before now: verify N-S1), or treat the next
+        window as old if the last one was read too long ago (N-S4)."""
         server = (str(host).strip().lower(), int(port) if str(port).isdigit() else str(port))
+        now = _time.monotonic()
         with self._chat_lock:
+            # A map change (a reconnect) may start the server's chat again:
+            # a short new window of lines that were said before ('Bob: !1')
+            # must not look like an older window (N-S13 check, _apply_chat).
+            self._chat_history = []
             if self._chat_server == server:
+                if now - self._chat_last_window > self.CHAT_STALE_SECONDS:
+                    self._chat_queue = []
+                    self._chat_primed = False
                 return
             self._chat_server = server
+            self._chat_epoch += 1
+            self._memory_chat_until = 0.0
             self._last_raw_chat_lines = ()
             self._last_raw_chat_own = ()
             self._chat_queue = []
             self._chat_primed = False
             self._recent_names = {}
+
+    @staticmethod
+    def _inside(window: tuple, history: list) -> bool:
+        """True when ``window`` is one unbroken run of ``history``."""
+        size = len(window)
+        if not size or size > len(history):
+            return False
+        first = window[0]
+        for start in range(len(history) - size, -1, -1):
+            if history[start] == first and tuple(history[start:start + size]) == window:
+                return True
+        return False
 
     def _chat_players_changed(self) -> None:
         """A player list was read: lines waiting for it can be read now."""
@@ -2555,18 +2603,31 @@ class ServerManager:
                 if now - seen <= self.RECENT_NAME_SECONDS
             }
             fresh = self._drain_chat(now)
-        self._hand_out_chat(fresh)
+            # Handed out under the lock: two threads (memory feed, player
+            # list) never swap the order of their batches (verify C8).  The
+            # listeners are queued Qt signals in WolfRAT, so this is quick.
+            self._hand_out_chat(fresh)
 
     def _apply_chat(self, lines: tuple[str, ...]) -> None:
         lines = tuple(lines)
         now = _time.monotonic()
         with self._chat_lock:
+            self._chat_last_window = now
             overlap = 0
             maximum = min(len(self._last_raw_chat_lines), len(lines))
             for size in range(maximum, 0, -1):
                 if self._last_raw_chat_lines[-size:] == lines[:size]:
                     overlap = size
                     break
+            if (not overlap and self._last_raw_chat_lines
+                    and lines != self._last_raw_chat_lines
+                    and self._inside(lines, self._chat_history)):
+                # An older window arriving after a newer one (the memory /
+                # CHAT GET hand-over): every line in it has been seen.  Taken
+                # as new it would replay the whole window (verify N-S13).
+                return
+            self._chat_history.extend(lines[overlap:])
+            del self._chat_history[:-self.CHAT_HISTORY]
             # Which lines are WolfRAT's own.  Lines seen last time keep their
             # mark; each new line may use up one record of what was sent; a
             # wrapped tail belongs to the line before it.
@@ -2596,11 +2657,11 @@ class ServerManager:
                     (line, own, version, now) for line, own in new
                 )
                 fresh = self._drain_chat(now)
-        if old_window:
-            if self._on_chat:
-                self._on_chat([])
-            return
-        self._hand_out_chat(fresh, heartbeat=True)
+            if old_window:
+                if self._on_chat:
+                    self._on_chat([])
+                return
+            self._hand_out_chat(fresh, heartbeat=True)      # under the lock: C8
 
     def _drain_chat(self, now: float) -> list:
         """Turn queued lines into messages, in order, as far as they can be read.
@@ -2610,6 +2671,7 @@ class ServerManager:
         candidates = list(self._recent_names)
         fresh = []
         previous = self.chat_messages[-1] if self.chat_messages else None
+        head = None              # the last line in this batch that is not a wrapped tail
         while self._chat_queue:
             line, own, version, arrived = self._chat_queue[0]
             speaker, said = (None, line)
@@ -2632,11 +2694,15 @@ class ServerManager:
                     break            # wait for a player list read after this line
             self._chat_queue.pop(0)
             message = self._chat_message(line, own, previous, speaker=speaker, said=said)
-            if message.get("continued") and fresh and fresh[-1] is previous:
-                # The wrapped tail of a line in this same batch: its words are
-                # the end of that line (a reason, a long message).  A head
-                # handed out earlier is never changed after the fact.
-                previous["said"] = f"{previous.get('said', '')} {line.strip()}".strip()
+            if message.get("continued"):
+                if head is not None:
+                    # A wrapped tail of a line in this same batch: its words
+                    # are the end of that line (a reason, a long message),
+                    # every piece of it, the third too (verify N-S6).  A head
+                    # handed out earlier is never changed after the fact.
+                    head["said"] = f"{head.get('said', '')} {line.strip()}".strip()
+            else:
+                head = message
             fresh.append(message)
             previous = message
         return fresh

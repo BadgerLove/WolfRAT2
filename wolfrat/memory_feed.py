@@ -308,6 +308,10 @@ class MemoryFeed:
         if not server.is_connected:
             self._go_offline("Not connected.", quiet=not self._live)
             return False
+        # Before the handle is taken: if WolfRAT switches server while this
+        # read is on its way, the server manager refuses these lines (they
+        # are the old server's chat; review-1215 verify N-S1).
+        epoch = getattr(server, "chat_epoch", None)
         mem = self._reader.handle()
         if mem is None:
             self._go_offline(self._reader.status or "No server process on this PC.")
@@ -335,7 +339,9 @@ class MemoryFeed:
             return False
         self.last_chat_cost = time.perf_counter() - began
         if lines is not None:
-            if server.apply_memory_chat(lines):
+            taken = (server.apply_memory_chat(lines) if epoch is None
+                     else server.apply_memory_chat(lines, epoch=epoch))
+            if taken:
                 if not self._live:
                     self._live = True
                     self._said_why = set()

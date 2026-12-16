@@ -140,6 +140,92 @@ def test_reconnect_to_the_same_server_answers_the_first_lines_of_the_new_map():
     assert new_texts(handed) == ["Ham: before", "Dale: !stats"]
 
 
+class _FakeTime:
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+    def __getattr__(self, name):
+        import time
+        return getattr(time, name)
+
+
+def test_a_reconnect_after_a_long_outage_does_not_run_what_was_typed_meanwhile(monkeypatch):
+    """review-1215 verify N-S4: a map change keeps the overlap (above), a
+    ten-minute outage does not."""
+    from wolfrat import protocol
+    clock = _FakeTime()
+    monkeypatch.setattr(protocol, "_time", clock)
+    manager, handed = manager_with(NAMES, prime=False)
+    manager._chat_connected_to("10.0.0.1", 4010)
+    manager._apply_chat(("Ham: old",))
+    manager._apply_chat(("Ham: old", "Ham: here"))
+    clock.now += 600
+    manager._chat_connected_to("10.0.0.1", 4010)
+    manager._apply_chat(("Ham: old", "Ham: here", "Dale: !kick Griefer"))
+    assert new_texts(handed) == ["Ham: here"]
+    manager._apply_chat(("Ham: old", "Ham: here", "Dale: !kick Griefer", "Dale: !stats"))
+    assert new_texts(handed) == ["Ham: here", "Dale: !stats"]
+
+
+def test_a_short_map_change_still_answers_what_was_typed(monkeypatch):
+    from wolfrat import protocol
+    clock = _FakeTime()
+    monkeypatch.setattr(protocol, "_time", clock)
+    manager, handed = manager_with(NAMES, prime=False)
+    manager._chat_connected_to("10.0.0.1", 4010)
+    manager._apply_chat(("Ham: old",))
+    clock.now += 30                                      # JO loading the next map
+    manager._chat_connected_to("10.0.0.1", 4010)
+    manager._apply_chat(("Dale: !stats",))
+    assert new_texts(handed) == ["Dale: !stats"]
+
+
+def test_every_wrapped_piece_joins_the_head():
+    """review-1215 verify N-S6: the third piece used to join the second."""
+    manager, handed = manager_with(NAMES)
+    manager._apply_chat(("Griefer: aaa bbb", "  ccc ddd", "  eee BADWORD"))
+    messages = [m for batch in handed for m in batch]
+    assert messages[0]["speaker"] == "Griefer"
+    assert messages[0]["said"] == "aaa bbb ccc ddd eee BADWORD"
+    assert [m.get("continued") for m in messages[1:]] == [True, True]
+
+
+def test_an_older_window_after_a_newer_one_replays_nothing():
+    """review-1215 verify N-S13: the memory / CHAT GET hand-over can apply an
+    older window after a newer one; it used to hand out all 40 lines again."""
+    manager, handed = manager_with(NAMES)
+    chat = [f"Ham: line {i}" for i in range(44)] + ["Dale: !kick Griefer", "Ham: after"]
+    manager._apply_chat(tuple(chat[0:40]))
+    manager._apply_chat(tuple(chat[5:45]))
+    before = new_texts(handed)
+    assert before[-1] == "Dale: !kick Griefer"
+    manager._apply_chat(tuple(chat[0:40]))               # the older read, applied late
+    assert new_texts(handed) == before
+    manager._apply_chat(tuple(chat[6:46]))
+    assert new_texts(handed) == before + ["Ham: after"]
+
+
+def test_after_a_map_change_a_line_said_before_is_still_new():
+    """The N-S13 check must not eat a short new window of repeated lines once
+    the server's chat starts again on a new map."""
+    manager, handed = manager_with(NAMES, prime=False)
+    manager._chat_connected_to("10.0.0.1", 4010)
+    manager._apply_chat(("Ham: !1", "Dale: hi"))
+    manager._apply_chat(("Ham: !1", "Dale: hi", "Griefer: x"))
+    manager._chat_connected_to("10.0.0.1", 4010)          # map change
+    manager._apply_chat(("Ham: !1",))
+    assert new_texts(handed) == ["Griefer: x", "Ham: !1"]
+
+
+def test_a_colon_further_in_than_any_name_holds_nothing():
+    """verify C7: a name is at most 31 characters."""
+    assert cs.looks_spoken("x" * 31 + ": hi")
+    assert not cs.looks_spoken("The next map starts in 10 seconds, see you there: GL")
+
+
 def test_connecting_to_another_server_starts_over():
     manager, handed = manager_with(NAMES)
     manager._chat_connected_to("10.0.0.1", 4010)

@@ -175,6 +175,100 @@ def test_memory_chat_stops_and_chat_get_comes_back_after_the_switch(table):
     assert "LocalGuy: !kick 3" not in [m["text"] for m in manager.chat_messages]
 
 
+# ---- review-1215 verify N-S1: the old server's chat never becomes the new one's ---------
+
+B_OLD_CHAT = ("ModBob: !kick Griefer", "Alice: !1", "Carl: !vote MegaCity", "Dave: !skip")
+B_PLAYERS = [{"name": n, "id": str(i)} for i, n in
+             enumerate(("ModBob", "Alice", "Carl", "Dave", "Griefer"), 3)]
+
+
+def test_the_reader_lets_go_at_once_when_the_link_moves(table):
+    """Not up to CHECK_SECONDS later: a read in those seconds went to the new server."""
+    clock = Clock()
+    table[0] = rows_for(LOCAL)
+    sp.set_endpoint(LOCAL)
+    reader, _opened = reader_on(table, clock)
+    assert reader.handle() is not None              # opened
+    assert reader.handle() is not None              # checked: the next check is 2 s off
+    clock.now += 0.1                                # inside the 2 s check cycle
+    sp.forget()                                     # Connect pressed for another server
+    table[0] = []
+    assert reader.handle() is None
+    sp.set_endpoint(REMOTE)
+    assert reader.handle() is None
+
+
+def test_a_read_of_the_old_server_on_its_way_is_refused_after_the_switch(table):
+    from tests.test_memory_feed import FakeSession
+    from wolfrat.protocol import ServerManager
+    manager = ServerManager()
+    manager._session = FakeSession()
+    handed = []
+    manager.set_callbacks(on_chat=lambda new: handed.extend(new))
+    manager._chat_connected_to("127.0.0.1", 4010)
+    manager.players = [{"name": "LocalGuy", "id": "3"}]
+    a_chat = tuple(f"LocalGuy: hello {i}" for i in range(20)) + ("LocalGuy: !kick 3",)
+    assert manager.apply_memory_chat(a_chat[:5], epoch=manager.chat_epoch)
+    began = manager.chat_epoch                      # the feed starts its next read of A
+
+    manager._chat_connected_to("203.0.113.9", 4010)  # ... and WolfRAT switches to B
+    assert manager.apply_memory_chat(a_chat, epoch=began) is False
+    assert not manager.memory_chat_live             # B's chat comes by CHAT GET
+    assert not any(m["text"] == "LocalGuy: !kick 3" for m in manager.chat_messages)
+
+    handed.clear()
+    manager.players = B_PLAYERS
+    manager._chat_players_changed()
+    manager._apply_chat(B_OLD_CHAT)                 # B's first window: a baseline only
+    assert [m for m in handed if m.get("speaker")] == []
+    manager._apply_chat(B_OLD_CHAT + ("Alice: !2",))
+    assert [(m["speaker"], m["said"]) for m in handed if m.get("speaker")] == [("Alice", "!2")]
+
+
+@pytest.mark.parametrize("connect_time", [0.2, 0.5, 1.5])
+def test_whole_switch_with_the_real_feed_never_hands_the_old_chat_over(table, connect_time):
+    """The verifier's timing run (22 of 50 switches went wrong): the real
+    LocalServerPlayers + MemoryFeed + ServerManager, the click at every point
+    of the reader's 2 s check cycle."""
+    from tests.test_memory_feed import FakeSession
+    from wolfrat.protocol import ServerManager
+    for phase in range(10):
+        clock = Clock()
+        table[0] = rows_for(LOCAL)
+        sp.set_endpoint(LOCAL)
+        mem = FakeServerMemory()
+        reader, _opened = reader_on(table, clock, mem)
+        manager = ServerManager()
+        manager._session = FakeSession()
+        manager._chat_connected_to("127.0.0.1", 4010)
+        manager._apply_chat(())
+        feed = mf.MemoryFeed(manager, reader=reader, log=lambda _l: None, clock=clock,
+                             sleep=lambda _s: None)
+        windows = []
+        real_apply = manager._apply_chat
+        manager._apply_chat = lambda lines: (windows.append(tuple(lines)), real_apply(lines))
+        start = clock.now
+        switch_at = start + 3.0 + phase * 0.2
+        up_at = switch_at + connect_time
+        state = "A"
+        mem.add_chat("LocalGuy: !kick 3")
+        while clock.now < up_at + 3.0:
+            if state == "A" and clock.now >= switch_at:
+                state = "switching"
+                sp.forget()
+                table[0] = []
+                manager._session = None
+            if state == "switching" and clock.now >= up_at:
+                state = "B"
+                sp.set_endpoint(REMOTE)
+                manager._session = FakeSession()
+                manager._chat_connected_to("203.0.113.9", 4010)
+                windows.clear()
+            busy = feed.step()
+            clock.now += mf.TICK if busy else mf.IDLE_SLEEP
+        assert windows == [], (phase, connect_time)
+
+
 # ---- one build check before any fixed-address read -----------------------------------
 
 class BuildMemory(FakeServerMemory):
