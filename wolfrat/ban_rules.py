@@ -1,8 +1,10 @@
 """WolfRAT's own ban list - the rules, no Qt.
 
-Why this exists (2026-09-22): Joint Ops' built-in ban writes a CD-key id to
-``banlist.txt``.  Nobody has a CD key any more, so that ban is worthless and
-the admin port cannot even show the list.  Every other admin tool for these
+Why this exists (2026-09-22): Joint Ops' built-in ban writes the player's
+NovaWorld account ID (PCID) to ``banlist.txt``.  On a LAN server (TAC, ours)
+nobody has one, so that ban bans nobody there, and the admin port cannot even
+show the list.  (On a real NovaWorld server it works; WolfRAT adds it to a
+new ban when it is safe: game_ban.py, Dale 2026-12-16.)  Every other admin tool for these
 games (Babstats, HawkSync, Anaconda's) does the same thing instead: keep its
 own list of NAMES and IPs and punt a match the moment they appear.  This
 module is that list.

@@ -3,9 +3,11 @@ lines, import/export, a whitelist, and the player history page.
 
 The tab is fed by the main window: ``on_players`` every admin-port poll and
 ``on_chat`` for chat.  It punts through the ``punt`` callable it is given
-(never the JO ``PLAYER BAN`` - see ban_rules.py for why) and announces
-through ``announce``.  IPs come from ``jo_players.LocalServerPlayers`` when
-the server runs on this PC; without them name bans still work.
+and announces through ``announce``.  A new ban's kick also uses JO's own
+``PLAYER BAN`` when ``game_ban.check`` proves the player's account ID is his
+alone (``kick_banned``; Dale 2026-12-16).  IPs come from
+``jo_players.LocalServerPlayers`` when the server runs on this PC; without
+them name bans still work.
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboB
                              QTabWidget, QVBoxLayout, QWidget)
 
 from wolfrat import ban_rules as br
+from wolfrat import game_ban
 from wolfrat import manual_mode
 from wolfrat import idle_rules
 from wolfrat import ip_checks
@@ -50,15 +53,19 @@ EXPIRY_CHOICES = [("never", ""), ("1 hour", "1h"), ("1 day", "1d"), ("7 days", "
                   ("30 days", "30d"), ("90 days", "90d")]
 
 _HELP = (
-    "<b>How this works:</b> Joint Ops' own ban uses a CD-key id nobody has any "
-    "more, so WolfRAT keeps its <b>own</b> list. Anyone on it is removed the "
+    "<b>How this works:</b> Joint Ops' own ban works only on a real NovaWorld server "
+    "(by account ID), so WolfRAT keeps its <b>own</b> list. Anyone on it is removed the "
     "moment WolfRAT sees them (every 5 seconds), by <b>name</b> or by <b>IP</b>. "
     "IPs are read from the server running on this PC - the admin port never sends them.<br>"
     "<b>Firewall:</b> next to every IP entry is a ready PowerShell line. Copy it, "
     "run it <b>as administrator on the PC hosting the server</b>, and that address "
     "cannot even reach the game. Unblock the same way. WolfRAT never touches the "
     "firewall itself, so it needs no admin rights.<br>"
-    "<b>Whitelist</b> entries are never removed, whatever else matches."
+    "<b>Whitelist</b> entries are never removed, whatever else matches.<br>"
+    "<b>The game's own ban</b> (tick box under the players): on a real NovaWorld server, a ban "
+    "that never runs out also bans the player's account ID in the game, when WolfRAT can see on "
+    "this PC that the ID is his alone, so a new name doesn't get him back in. Nothing changes on "
+    "a LAN or TAC server (nobody has an account ID there)."
 )
 
 _HELP_SHORT = "WolfRAT's own ban list - by name or IP, removed on sight. Hover here for how it works."
@@ -135,6 +142,8 @@ class ImportDialog(QDialog):
 
 class BansTab(QWidget):
     _verdict_signal = pyqtSignal(object)     # worker thread -> Qt thread
+    _game_ban_signal = pyqtSignal(str)       # a game ban's answer (admin link's thread) -> the log
+    _game_banned_signal = pyqtSignal(str, str)   # (account ID, name) the game banned -> the record
 
     def __init__(self, settings_dir: str,
                  punt: Callable[[dict, str], None],
@@ -146,10 +155,14 @@ class BansTab(QWidget):
                  admin_name: str = "admin",
                  checker=None,
                  mods: Optional[Callable[[], Iterable[str]]] = None,
+                 kick_after_ban: Optional[Callable[[dict, str, str], None]] = None,
                  parent=None):
         super().__init__(parent)
         self._dir = str(settings_dir)
         self._punt, self._announce = punt, announce
+        # The Ban buttons' kick (player, why, expiry): the main window's
+        # kick_banned (the game's own ban too when safe); None = the plain punt.
+        self._kick_after_ban = kick_after_ban
         self._log_out = log or (lambda _t: None)
         self._reader = reader if reader is not None else LocalServerPlayers(clock=clock)
         self._clock = clock
@@ -158,6 +171,9 @@ class BansTab(QWidget):
         self._held_said: set = set()
         self.bans = self._load_bans()
         self.history = self._load_history()
+        self.game_bans = self._load_game_bans()
+        self._game_ban_signal.connect(self.log)
+        self._game_banned_signal.connect(self._note_game_banned)
         self.enforcer = Enforcer()
         self.checks, self.verdicts = self._load_checks()
         self._checker = checker if checker is not None else ip_checks.Checker(self._verdict_signal.emit)
@@ -212,10 +228,16 @@ class BansTab(QWidget):
     _LABELS = {BANS_FILE: "Your ban list (wolfrat_bans.json)",
                HISTORY_FILE: "Player history (wolfrat_player_history.json)",
                CHECKS_FILE: "Connection checks (wolfrat_ip_checks.json)",
-               IDLE_FILE: "Idle kick settings (wolfrat_idle.json)"}
+               IDLE_FILE: "Idle kick settings (wolfrat_idle.json)",
+               game_ban.GAME_BANS_FILE: "The game's own bans (wolfrat_game_bans.json)"}
 
     def _file(self, name: str) -> str:
         return os.path.join(self._dir, name)
+
+    def _load_game_bans(self) -> game_ban.Record:
+        return game_ban.Record.from_json(
+            safe_store.load_data(self._file(game_ban.GAME_BANS_FILE),
+                                 label=self._LABELS[game_ban.GAME_BANS_FILE]))
 
     def _load_bans(self) -> BanList:
         data = safe_store.load_data(self._file(BANS_FILE), label=self._LABELS[BANS_FILE])
@@ -321,6 +343,13 @@ class BansTab(QWidget):
             files.insert(1, (HISTORY_FILE, lambda: self.history.to_json(), self._merge_history,
                              self._adopt_history))
             self._history_saved_at = mono
+        # The game's own bans: only once there is something to keep (on a LAN /
+        # TAC server, with no account IDs, the file is never made).
+        game_bans = getattr(self, "game_bans", None)
+        game_file = self._file(game_ban.GAME_BANS_FILE)
+        if game_bans is not None and (game_bans.dirty or os.path.exists(game_file)):
+            files.append((game_ban.GAME_BANS_FILE, lambda: game_bans.to_json(), None, None))
+            game_bans.dirty = False
         for name, build, merge, adopt in files:
             payload = build()
             if not safe_store.save(self._file(name), payload, label=self._LABELS[name], indent=None,
@@ -420,6 +449,20 @@ class BansTab(QWidget):
             online_row.addWidget(widget)
         online_row.addWidget(QLabel("Reason:")); online_row.addWidget(self.online_reason, 1)
         online_row.addWidget(QLabel("For:")); online_row.addWidget(self.online_expiry)
+        # In the Ban row, not a line of its own: the page must still fit
+        # 1000x560 (test_pages_scroll_instead_of_squashing).
+        self.game_ban_cb = QCheckBox("Also use the game's own ban")
+        self.game_ban_cb.setToolTip(
+            "Also use the game's own ban (retail NovaWorld servers).\n"
+            "On a real NovaWorld server every player has an account ID. With this on, a ban that "
+            "never runs out also uses the game's own ban on that ID, so a new name doesn't get them "
+            "back in.\nWolfRAT only does it when it can see on this PC that the ID is the player's "
+            "alone. On a LAN or TAC server nobody has an ID, and nothing changes.\nThe game's ban "
+            "can't run out or be lifted from WolfRAT: to lift it, stop the server and delete the "
+            "player's line from banlist.txt in the server's folder.")
+        self.game_ban_cb.setChecked(self.game_bans.enabled)
+        self.game_ban_cb.toggled.connect(self._game_ban_toggled)
+        online_row.addWidget(self.game_ban_cb)
         online_layout.addLayout(online_row)
         splitter.addWidget(online_box)
 
@@ -934,6 +977,7 @@ class BansTab(QWidget):
                            else f"IPs: reading from the server on this PC ({len(self._ips)} known)")
         self._show_status()
         self.history.observe(self._online, self._ips, now)
+        self.game_bans.observe(self._slots, now)      # account IDs + names (none on LAN / TAC)
         self._act_on_checks()
         self._enforce(now)
         self._idle_tick(now)
@@ -941,7 +985,7 @@ class BansTab(QWidget):
         self._objective_tick()
         self._refresh_online()
         self._update_checks_status()
-        if self._dirty or self.history.dirty or self.verdicts.dirty:
+        if self._dirty or self.history.dirty or self.verdicts.dirty or self.game_bans.dirty:
             self._refresh_ban_table()
             self.save()
 
@@ -1103,7 +1147,59 @@ class BansTab(QWidget):
                 f" (and the address{'es' if len(also) > 1 else ''} {', '.join(also)})" if also else ""))
             self._dirty = True
             self._refresh_ban_table(); self.save()
+        for entry in gone:
+            if entry.kind == KIND_NAME and self.game_bans.game_banned(entry.value):
+                self.log(game_ban.undo_text(entry.value))
         return len(gone)
+
+    # ---- the game's own ban (Dale 2026-12-16; game_ban.py) ----------------------
+    def kick_banned(self, server, player, message: str = "", *, expiry: str = ""):
+        """The kick after a ban (Players tab, !ban, the phone, the bad-words
+        Ban, the Ban buttons here): JO's own ``PLAYER BAN`` too when
+        ``game_ban.check`` proves it safe, else the plain ``PLAYER PUNT`` as
+        before.  ``player`` is the admin port's PlayerEntry.  Returns the
+        admin Future."""
+        name = str(getattr(player, "name", "") or "")
+        now = self._clock()
+        try:
+            slots = list(self._reader.read() or ())
+            readable = bool(getattr(self._reader, "available", False))
+        except Exception:
+            slots, readable = [], False
+        ip = self.ip_of(name)
+        whitelisted = br.find_match(self.bans.whitelist, name, ip, now) is not None
+        banlist = None
+        if readable:
+            try:
+                banlist = game_ban.read_banlist(self._reader.exe_path())
+            except Exception:
+                banlist = None
+        verdict = game_ban.check(getattr(player, "server_id", None), name, slots, readable=readable,
+                                 record=self.game_bans, banlist=banlist, permanent=not expiry,
+                                 whitelisted=whitelisted)
+        if verdict.ok:
+            self.log(f"{name}: account ID {verdict.pcid} is theirs alone - using the game's own ban too")
+        elif self.game_bans.enabled:
+            self.log(f"{name}: game's own ban not used - {verdict.why}")
+        exe_path = ""
+        if verdict.ok:
+            try:
+                exe_path = self._reader.exe_path()
+            except Exception:
+                exe_path = ""
+        return game_ban.kick(server, player, message, verdict, note=self._game_ban_signal.emit,
+                             banned=self._game_banned_signal.emit, exe_path=exe_path)
+
+    def _note_game_banned(self, pcid: str, name: str) -> None:
+        self.game_bans.note_banned(pcid, name, self._clock())
+        self.save()
+
+    def _game_ban_toggled(self, checked: bool) -> None:
+        self.game_bans.enabled = bool(checked)
+        self.game_bans.dirty = True
+        self.log("The game's own ban is " + ("on: used for bans that never run out, when the account "
+                                              "ID is the player's alone" if checked else "off"))
+        self.save()
 
     # ---- button handlers ----------------------------------------------------------
     def _announce_toggled(self, checked: bool) -> None:
@@ -1129,13 +1225,18 @@ class BansTab(QWidget):
             self.log("Pick a player in the 'On the server now' table first.")
             return
         name = str(player.get("name", ""))
+        expiry = self._expiry_code(self.online_expiry)
         added = self.ban_now(name, reason=self.online_reason.text().strip(), kind=kind,
-                             expiry=self._expiry_code(self.online_expiry))
+                             expiry=expiry)
         if added:
             self.enforcer.note_punted(name, self.ip_of(name), self._clock())
+            why = f"Banned: {self.online_reason.text().strip() or name}"
             try:
                 with manual_mode.by_hand():      # the admin's click: works in Manual mode
-                    self._punt(player, f"Banned: {self.online_reason.text().strip() or name}")
+                    if self._kick_after_ban is not None:
+                        self._kick_after_ban(player, why, expiry)
+                    else:
+                        self._punt(player, why)
             except Exception as exc:
                 self.log(f"Punt failed for {name}: {exc}")
 

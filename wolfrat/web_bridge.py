@@ -32,6 +32,7 @@ from dataclasses import replace
 from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal
 
 from wolfrat import coop_guard
+from wolfrat import game_ban
 from wolfrat import lag_comp
 from wolfrat import manual_mode
 from wolfrat import sky
@@ -261,7 +262,9 @@ class PhoneBridge(QObject):
 
     def _ban(self, payload, answer):
         """WolfRAT's own ban list (name + IP), like the Bans tab's Ban button and
-        !ban, then the kick.  JO's own PLAYER BAN (a CD-key id) is never used."""
+        !ban, then the kick: JO's own PLAYER BAN too for a ban that never runs
+        out when the account ID is provably the player's alone (game_ban.py,
+        Dale 2026-12-16), else the plain punt."""
         bans = self._get("bans_tab")
         if bans is None or self._get("mods_tab") is None:
             return _fail("This WolfRAT has no ban list", 409)
@@ -285,7 +288,8 @@ class PhoneBridge(QObject):
             reply += ". Manual mode: this WolfRAT won't keep them out by itself"
         return self._mod_action(
             answer,
-            lambda: self._server.punt_player(target_entry, reason),
+            lambda: game_ban.kick_after_ban(self._server, target_entry, reason, expiry=expiry,
+                                            bans_tab=bans),
             context=f"Ban {name}",
             announcement=f"{name} was banned by an admin",
             log_message=f"[{_now()}] {who} banned {name}: {reason}",

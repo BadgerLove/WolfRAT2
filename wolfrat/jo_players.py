@@ -19,7 +19,7 @@ import socket
 import struct
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 from wolfrat import server_process, weather
@@ -30,6 +30,15 @@ SLOT_STRIDE = 0x188E8
 NAME_OFFSET, NAME_LEN = 40, 32
 NETPLAYER_OFFSET = 28
 IP_OFFSET = 196
+# The admin port's player number: the dword at slot+20.  PLAYER LIST prints
+# it as '#' (Kong.c L38948: playerStats = slot+72, *(playerStats - 13)), and
+# PLAYER PUNT / BAN pick the first slot with [slot+4] set and [slot+20] == #
+# (L38998-39006).
+SERVER_ID_OFFSET = 20
+# The account ID (NovaWorld PCID) the admin PLAYER BAN bans: [slot+28] + 592,
+# up to 512 bytes, NUL-ended (Kong.c L39158; copied with a 512 cap, L201367).
+# Empty on a LAN server (TAC).  Used only by game_ban's safety check.
+PCID_OFFSET, PCID_LEN = 592, 512
 ENTITY_OFFSET = 0
 POSITION_OFFSET = 4          # three int32: X, Y, Z(height)
 MAX_CAPACITY = 256
@@ -97,6 +106,9 @@ class SlotInfo:
     name: str
     ip: str
     pos: Optional[tuple] = None      # (x, y, z) engine units, None when unreadable
+    # Not part of equality: older callers compare slots by slot/name/ip/pos.
+    server_id: Optional[int] = field(default=None, compare=False)   # the admin port's '#'
+    pcid: str = field(default="", compare=False)                     # account ID, '' on LAN / TAC
 
 
 @dataclass(frozen=True)
@@ -267,7 +279,9 @@ class LocalServerPlayers:
                 continue
             name = head[NAME_OFFSET:NAME_OFFSET + NAME_LEN].split(b"\0", 1)[0].decode("latin-1", "replace")
             netplayer = struct.unpack_from("<I", head, NETPLAYER_OFFSET)[0]
+            server_id = struct.unpack_from("<i", head, SERVER_ID_OFFSET)[0]
             ip = ""
+            pcid = ""
             if netplayer:
                 try:
                     raw = mem.read(netplayer + IP_OFFSET, 4)
@@ -275,6 +289,11 @@ class LocalServerPlayers:
                         ip = socket.inet_ntoa(raw)
                 except Exception:
                     ip = ""
+                try:
+                    raw_id = bytes(mem.read(netplayer + PCID_OFFSET, PCID_LEN))
+                    pcid = raw_id.split(b"\0", 1)[0].decode("latin-1", "replace")
+                except Exception:
+                    pcid = ""
             entity = struct.unpack_from("<I", head, ENTITY_OFFSET)[0]
             pos = None
             if entity:
@@ -282,7 +301,7 @@ class LocalServerPlayers:
                     pos = struct.unpack("<iii", mem.read(entity + POSITION_OFFSET, 12))
                 except Exception:
                     pos = None
-            found.append(SlotInfo(index, name, ip, pos))
+            found.append(SlotInfo(index, name, ip, pos, server_id=server_id, pcid=pcid))
         self.available = True
         self.status = f"Reading IPs from the connected server (process {self._pid})."
         return found

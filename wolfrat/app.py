@@ -49,6 +49,7 @@ from wolfrat import lag_comp
 from wolfrat import rank_tone
 from wolfrat import map_names   # review-1215: the one 31-character map name check
 from wolfrat import vote_pause  # review-1215: players' !vote / !skip 15-minute pause
+from wolfrat import game_ban    # the game's own ban with a WolfRAT ban, when safe (Dale 2026-12-16)
 from wolfrat import mycmd
 from wolfrat import mmr_reply
 from wolfrat import single_instance
@@ -2183,14 +2184,15 @@ class PlayersTab(QWidget):
             )
 
         elif action == "ban":
-            # WolfRAT's own ban list (Bans tab) + punt.  JO's PLAYER BAN writes a
-            # CD-key id nobody has any more, so it is never used.
+            # WolfRAT's own ban list (Bans tab), then the kick: JO's own PLAYER
+            # BAN too when the account ID is provably the player's alone
+            # (game_ban.py, Dale 2026-12-16), else the plain punt as before.
             bans_tab = getattr(self.server, '_bans_tab', None)
             if bans_tab is not None:
                 bans_tab.ban_now(display, reason=msg or "Banned by admin", kind="both")
             self._admin_futures.submit(
-                lambda: self.server.punt_player(
-                    player_target, msg or "Banned by admin"
+                lambda: game_ban.kick_after_ban(
+                    self.server, player_target, msg or "Banned by admin"
                 ),
                 on_success=lambda _result: self._announce_admin_action(
                     f"{display} has been banned",
@@ -6477,9 +6479,8 @@ class ChatBotTab(QWidget):
                             )
                         elif action == 'Ban':
                             # 08 3.1: WolfRAT's own ban list (name + address)
-                            # then a kick, as the Players tab and !ban do.  JO's
-                            # PLAYER BAN bans nobody (vault Systems/Bans.md
-                            # line 12: no CD keys any more).
+                            # then a kick, as the Players tab and !ban do (with
+                            # the game's own ban when safe: game_ban.py).
                             bans_tab = getattr(self.server, '_bans_tab', None)
                             banned = False
                             if bans_tab is not None:
@@ -6496,9 +6497,12 @@ class ChatBotTab(QWidget):
                             outcome = "banned" if banned else "kicked"
                             submit_admin(
                                 self,
+                                (lambda player_target=player_target: game_ban.kick_after_ban(
+                                    self.server, player_target, "Bad language"
+                                )) if banned else (
                                 lambda player_target=player_target: self.server.punt_player(
                                     player_target, "Bad language"
-                                ),
+                                )),
                                 lambda _result, player_name=display_name, outcome=outcome: self._send_automod_announcement(
                                     f"{player_name} was {outcome} for bad language"
                                 ),
@@ -11279,8 +11283,8 @@ class ModsTab(QWidget):
                     self.mod_log.addItem(
                         f"[{now}] {display_name} banned {target['name']} (on the ban list): {reason}")
                 self._submit_mod_action(
-                    lambda: self.server.punt_player(
-                        target_entry, reason
+                    lambda: game_ban.kick_after_ban(
+                        self.server, target_entry, reason
                     ),
                     context=f"Ban {target['name']}",
                     announcement=f"{target['name']} was banned by a mod",
@@ -15228,9 +15232,22 @@ class MainWindow(QMainWindow):
                 automatic=True,
             )
 
+        def _kick_after_ban(player, why, expiry):
+            # The Bans tab's Ban buttons (inside by_hand): the game's own ban
+            # too when safe (game_ban.py), else the plain punt.
+            target_entry = player_entry_from_legacy(player)
+            submit_admin(
+                self.mods_tab,
+                lambda: game_ban.kick_after_ban(self.server, target_entry, why, expiry=expiry),
+                context=why,
+                policy=CompletionPolicy.ACCEPTED,
+                automatic=True,
+            )
+
         self.bans_tab = BansTab(
             os.path.dirname(str(self.runtime.path("wolfrat_bans.json"))),
             punt=_punt_banned,
+            kick_after_ban=_kick_after_ban,
             announce=lambda text: say_public(
                 self.mods_tab, text, tone=chat_out.WARN,
                 context="Ban announcement",
