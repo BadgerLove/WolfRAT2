@@ -45,6 +45,24 @@ CAPACITY_VA, SLOTPTR_VA, SLOT_STRIDE = 0x24C0CA4, 0x24C0CA8, 0x188E8
 ACTIVE_OFFSET, NAME_OFFSET, NAME_LEN = 4, 40, 32
 ARM_RETRY_SECONDS = 30.0
 
+# The helper's thunk, as built (ranktone.c Thunk; read from the bundled
+# wolfrat_ranktone_de5a8dc1.dll at rva 0x14DC): pushfd; pushad; call WrtDrain;
+# popad; popfd; jmp dword [WolfRatTone+92].  The jump's address leads to the
+# copy's own shared block, so a copy of OUR helper is known from the call
+# alone, whatever its file is called and wherever it was loaded from
+# (2026-12-16, !mycmd: the old check went by module name only).
+THUNK_HEAD = b"\x9c\x60\xe8"
+THUNK_TAIL = b"\x61\x9d\xff\x25"
+THUNK_SIZE = 15
+
+# The TAC mod's onHook DLL.  Its light switch sync replaces this same call with
+# its own ServerTick (onHook TAC source: hooks/lightswitch_sync_hook.c 563/575,
+# kLsTicks + 54 = the E8 at 0x5266B6); on by default in the JOTAC build
+# (config.c 127, not turned off in the JOTAC profile at 238).  Read on the NY
+# server 2026-12-16: 0x5266B6 -> binkw32.dll rva 0x73A94.  WolfRAT never goes
+# in front of it.
+TAC_DLL = "binkw32.dll"
+
 
 class _Entry(ctypes.LittleEndianStructure):
     _pack_ = 4
@@ -144,6 +162,63 @@ def read_block(mem, address: int) -> _Shared:
     return _Shared.from_buffer_copy(mem.read(address, SHARED_SIZE))
 
 
+def own_hook_at(mem, target: Optional[int], site: int) -> Optional[tuple[int, _Shared]]:
+    """(block address, block) when ``target`` is the thunk of a copy of OUR
+    helper that holds the frame call at ``site``; None for anything else.
+
+    All of it must match: the thunk's code, the WRT1 block it jumps through,
+    the block's size, and the block naming this call and this thunk.  Another
+    program's hook never passes, so it is never taken over."""
+    if not target:
+        return None
+    try:
+        code = mem.read(target, THUNK_SIZE)
+        if code[:3] != THUNK_HEAD or code[7:11] != THUNK_TAIL:
+            return None
+        address = struct.unpack("<I", code[11:15])[0] - NEXT_OFFSET
+        block = read_block(mem, address)
+    except Exception:
+        return None
+    if (block.magic != MAGIC or block.size != SHARED_SIZE or block.call != site
+            or block.wrap != target):
+        return None
+    return address, block
+
+
+def _image_size(proc, base: int) -> int:
+    head = proc.read(base, 0x400)
+    pe = struct.unpack_from("<I", head, 0x3C)[0]
+    if pe > 0x3C0 or head[pe:pe + 4] != b"PE\0\0":
+        return 0
+    return struct.unpack_from("<I", head, pe + 24 + 56)[0]
+
+
+def holder_of(proc, mem, site: int, target: Optional[int]) -> str:
+    """Who holds the frame call, in words for the log and the pages: the file
+    the call now jumps into, or what the call was changed into."""
+    if target is None:
+        try:
+            raw = mem.read(site, 5).hex(" ")
+        except Exception:
+            raw = "unreadable"
+        return f"the call was changed into other code ({raw})"
+    try:
+        for name, base in proc.modules().items():
+            try:
+                size = _image_size(proc, base)
+            except Exception:
+                continue
+            if size and base <= target < base + size:
+                if name.lower() == TAC_DLL:
+                    return (f"{name}, at 0x{target:08X}: the TAC mod's onHook. Its light "
+                            "switch sync takes this call when LightSwitchSyncEnabled is on, "
+                            "which it is unless onhook.cfg says LightSwitchSyncEnabled 0")
+                return f"{name}, at 0x{target:08X}"
+    except Exception:
+        pass
+    return f"code at 0x{target:08X} that is not in any loaded file"
+
+
 def tone_line(text: str) -> bytes:
     """The chat text as the helper sends it: latin-1, at most TEXT-1 bytes."""
     raw = text.replace("\x07", "").encode("latin-1", "replace")
@@ -208,6 +283,11 @@ class RankTone:
         self._next_try = 0.0
         self._seq = 0
         self.problem = ""
+        # The outcome is logged once for every server process: a new process
+        # used to stay silent when it failed for the same reason as the last
+        # one, and a hook found in place (a WolfRAT restart) was never logged
+        # at all (2026-12-16, !mycmd on NY and London).
+        self._said_ready = False
         # Why the last queue_line answered False, in plain words (09 #14).
         self.last_problem = ""
 
@@ -224,7 +304,9 @@ class RankTone:
             return
         pid = getattr(memory, "pid", None)
         if pid != self._pid:
+            # A new server process: try at once, and say how it went again.
             self._pid, self._shared, self._block, self._next_try = pid, None, None, 0.0
+            self.problem, self._said_ready = "", False
         self._memory = memory
         if self._enabled() and not self._quiet():
             self.arm()
@@ -247,18 +329,23 @@ class RankTone:
         if now < self._next_try or self._memory is None:
             return False
         self._next_try = now + ARM_RETRY_SECONDS
+        where = f" in server process {self._pid}" if self._pid is not None else ""
         try:
-            self._arm(self._memory)
-            self.problem = ""
-            return True
+            how = self._arm(self._memory)
         except Exception as exc:                      # never takes anything else down
             text = str(exc) or exc.__class__.__name__
             if text != self.problem:
-                self._log(f"rank sound unavailable: {text}")
+                self._log(f"rank sound unavailable{where}: {text}")
             self.problem = text
             return False
+        self.problem = ""
+        if not self._said_ready:
+            self._said_ready = True
+            self._log(f"rank sound ready{where} ({how})")
+        return True
 
-    def _arm(self, mem) -> None:
+    def _arm(self, mem) -> str:
+        """Load + hook; returns how, for the log line."""
         with self._process(mem.pid) as proc:
             mine = self._find(proc)
             if mine is None:
@@ -272,24 +359,55 @@ class RankTone:
                 why = block.error.split(b"\0")[0].decode("latin-1") or "unknown reason"
                 raise RankToneError(f"this server exe does not fit ({why})")
             target = call_target(mem, block.call)
+            how = f"{name}, already in place"
             if target != block.wrap:
                 older = {b.wrap: b.next for _n, _s, b in self._all(proc) if b.wrap != block.wrap}
+                own = None if target in (block.func, None) or target in older else \
+                    own_hook_at(mem, target, block.call)
                 if target == block.func:
-                    after = block.func                  # the game's own call
+                    after, how = block.func, name             # the game's own call
                 elif target in older:
-                    after = older[target]               # an older copy of this helper: keep its chain
+                    # an older copy of this helper: keep its chain
+                    after, how = older[target], f"{name}, after an earlier WolfRAT's copy"
+                elif own is not None:
+                    # a copy of ours the module list did not show (another file
+                    # name or folder): known by its own code, chain kept
+                    after, how = own[1].next, f"{name}, after an earlier WolfRAT's copy"
                 elif self._chain_foreign and target:
                     after = target
                 else:
-                    raise RankToneError("something else already uses the game's frame call - left alone")
+                    raise RankToneError(
+                        "another program already uses the game's frame call that the "
+                        f"helper needs ({holder_of(proc, mem, block.call, target)}) - left alone")
                 if not after:
                     raise RankToneError("the older helper has nowhere to jump on to - left alone")
+                if after == block.wrap:
+                    raise RankToneError("the older helper already jumps on to this one - left alone")
                 mem.write(shared + NEXT_OFFSET, struct.pack("<I", after))
                 mem.write_code([(block.call, call_bytes(block.call, block.wrap))])
                 if call_target(mem, block.call) != block.wrap:
                     raise RankToneError("the frame call did not change")
-                self._log(f"rank sound ready ({name})")
             self._shared, self._block = shared, block
+            return how
+
+    def status_text(self) -> str:
+        """One plain line for the pages: is the private-line helper there, and
+        if not, why (2026-12-16: the pages blamed 'not on the same PC' for
+        every cause)."""
+        if self.ready():
+            return ("Private lines and the rank-up sound: ready (WolfRAT's helper is in "
+                    f"server process {self._pid}).")
+        if self._memory is None:
+            return ("Private lines and the rank-up sound: waiting for the game server "
+                    "(WolfRAT must run on the same PC as the server and be connected).")
+        if self._quiet():
+            return ("Private lines and the rank-up sound: paused - this WolfRAT is in Manual "
+                    "mode, so it does not load its helper into the server.")
+        if self.problem:
+            return ("Private lines and the rank-up sound are not available on this server "
+                    f"right now: {self.problem}. WolfRAT tries again every "
+                    f"{int(ARM_RETRY_SECONDS)} s and whenever the server restarts.")
+        return "Private lines and the rank-up sound: starting..."
 
     def _all(self, proc) -> list:
         out = []

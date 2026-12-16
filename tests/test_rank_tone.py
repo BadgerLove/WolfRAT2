@@ -182,6 +182,164 @@ def test_an_older_copy_of_the_helper_is_taken_over(helper_dll):
     assert t.ready()
 
 
+# ---- 2026-12-16 (!mycmd silent on NY): our own hook known by its code ---------------
+
+def thunk_bytes(block):
+    """The helper's thunk as built (wolfrat_ranktone.dll rva 0x14DC), jumping
+    through ``block`` + 92."""
+    return (rt.THUNK_HEAD + struct.pack("<i", 0x263) + rt.THUNK_TAIL
+            + struct.pack("<I", block + rt.NEXT_OFFSET))
+
+
+def test_the_thunk_signature_is_the_bundled_helpers():
+    path = rt.bundled_dll_path()
+    assert path, "the helper DLL is bundled with WolfRAT"
+    data = open(path, "rb").read()
+    at = data.find(rt.THUNK_HEAD)
+    while at >= 0 and data[at + 7:at + 11] != rt.THUNK_TAIL:
+        at = data.find(rt.THUNK_HEAD, at + 1)
+    assert at >= 0, "pushfd/pushad/call ... popad/popfd/jmp [] is in the helper"
+
+
+def older_copy_server(next_=0x7FFF0000, code=None):
+    mem = server(call_target=OLD_WRAP)
+    mem.map(OLD_BLOCK, rt.SHARED_SIZE)
+    mem.write(OLD_BLOCK, block_bytes(OLD_WRAP, next_=next_))
+    mem.map(OLD_WRAP, 32)
+    mem.write(OLD_WRAP, thunk_bytes(OLD_BLOCK) if code is None else code)
+    return mem
+
+
+def test_an_earlier_wolfrats_copy_the_module_list_does_not_show_is_taken_over(helper_dll):
+    """Same file name from another folder, or a copy whose export can't be read:
+    the old check missed it and said 'something else' for good."""
+    mem = older_copy_server()
+    logs = []
+    t = tone(mem, FakeProc(mem, {}), helper_dll, log=logs.append)
+    assert t.ready()
+    assert rt.call_target(mem, CALL) == WRAP
+    assert next_of(mem) == 0x7FFF0000              # its chain is kept
+    assert any("ready in server process 4321" in line and "earlier WolfRAT" in line
+               for line in logs)
+
+
+def test_a_lookalike_without_our_block_is_another_programs_and_left_alone(helper_dll):
+    for bad in (
+        b"\x90" * 15,                                                    # other code
+        thunk_bytes(OLD_BLOCK + 0x100),                                  # jumps elsewhere
+    ):
+        mem = older_copy_server(code=bad)
+        t = tone(mem, FakeProc(mem, {}), helper_dll)
+        assert not t.ready() and mem.code_writes == []
+        assert "another program" in t.problem and "left alone" in t.problem
+    # our block, but it names another call: not ours to take over either
+    mem = older_copy_server()
+    other = rt._Shared.from_buffer_copy(mem.read(OLD_BLOCK, rt.SHARED_SIZE))
+    other.call = CALL + 0x40
+    mem.write(OLD_BLOCK, bytes(other))
+    t = tone(mem, FakeProc(mem, {}), helper_dll)
+    assert not t.ready() and mem.code_writes == []
+
+
+def _pe_image(size):
+    head = bytearray(0x400)
+    head[0x3C:0x40] = struct.pack("<I", 0x80)
+    head[0x80:0x84] = b"PE\0\0"
+    head[0x80 + 24 + 56:0x80 + 24 + 60] = struct.pack("<I", size)
+    return bytes(head)
+
+
+def test_the_holder_of_the_call_is_named(helper_dll):
+    mem = server(call_target=0x7FFF0010)
+    mem.map(0x7FFF0000, 0x400)
+    mem.write(0x7FFF0000, _pe_image(0x1000))
+    proc = FakeProc(mem, {})
+    plain = proc.modules
+    proc.modules = lambda: dict(plain(), **{"binkw32.dll": 0x7FFF0000})
+    logs = []
+    t = tone(mem, proc, helper_dll, log=logs.append)
+    assert not t.ready() and mem.code_writes == []
+    # NY 2026-12-16: 0x5266B6 -> binkw32.dll (onHook's light switch sync)
+    assert "binkw32.dll, at 0x7FFF0010" in t.problem
+    assert "LightSwitchSyncEnabled 0" in t.problem
+    assert logs == [f"rank sound unavailable in server process 4321: {t.problem}"]
+    # any other file is just named
+    proc.modules = lambda: dict(plain(), **{"other.dll": 0x7FFF0000})
+    t = tone(mem, proc, helper_dll)
+    assert "other.dll, at 0x7FFF0010" in t.problem and "LightSwitch" not in t.problem
+
+
+def test_a_call_changed_into_other_code_says_so(helper_dll):
+    mem = server()
+    mem.write(CALL, b"\xe9\x00\x00\x00\x00")                     # a jmp, not a call
+    t = tone(mem, FakeProc(mem, {}), helper_dll)
+    assert not t.ready() and "e9 00 00 00 00" in t.problem
+
+
+def test_a_new_server_process_is_tried_at_once_and_reported_again(helper_dll):
+    """NY 2026-12-16: the game server restarted at 17:53 and nothing was
+    logged, because the reason was the same as in the last process."""
+    clock = [100.0]
+    logs = []
+    mem = server(call_target=0x7FFF0000)
+    t = rt.RankTone(str(helper_dll), process_factory=FakeProc(mem, {}), log=logs.append,
+                    clock=lambda: clock[0])
+    t.server_tick(mem, True)
+    t.server_tick(mem, True)                                   # same process: no repeat
+    assert len(logs) == 1 and "process 4321" in logs[0]
+    fresh = server()                                           # the server restarted
+    fresh.pid = 5144
+    t._process = FakeProc(fresh, {})
+    clock[0] += 1                                              # well inside the 30 s wait
+    t.server_tick(fresh, True)
+    assert t.ready() and rt.call_target(fresh, CALL) == WRAP
+    assert logs[-1].startswith("rank sound ready in server process 5144")
+
+
+def test_the_same_reason_in_a_new_process_is_logged_again(helper_dll):
+    logs = []
+    mem = server(call_target=0x7FFF0000)
+    t = rt.RankTone(str(helper_dll), process_factory=FakeProc(mem, {}), log=logs.append)
+    t.server_tick(mem, True)
+    again = server(call_target=0x7FFF0000)
+    again.pid = 5144
+    t._process = FakeProc(again, {})
+    t.server_tick(again, True)
+    assert len(logs) == 2 and "process 5144" in logs[1]
+
+
+def test_a_hook_already_in_place_is_reported_once(helper_dll):
+    """London 2026-12-16: the server had the helper since 12-14 and four
+    WolfRAT restarts said nothing about it at all."""
+    mem = server()
+    first = tone(mem, FakeProc(mem, {}), helper_dll)
+    assert first.ready()
+    logs = []
+    proc = FakeProc(mem, {"wolfrat_ranktone_" + rt.hashlib.sha256(b"MZ fake helper")
+                          .hexdigest()[:8] + ".dll": (0x10000000, BLOCK)})
+    second = tone(mem, proc, helper_dll, log=logs.append)
+    second.server_tick(mem, True)
+    assert second.ready() and proc.loads == []
+    assert len(logs) == 1
+    assert logs[0].startswith("rank sound ready in server process 4321 (")
+    assert "already in place" in logs[0]
+
+
+def test_the_page_line_says_plainly_why(helper_dll):
+    t = rt.RankTone(str(helper_dll))
+    assert "waiting for the game server" in t.status_text()
+    mem = server(call_target=0x7FFF0000)
+    t = tone(mem, FakeProc(mem, {}), helper_dll)
+    text = t.status_text()
+    assert "not available" in text and "another program" in text and "tries again" in text
+    mem = server()
+    t = tone(mem, FakeProc(mem, {}), helper_dll)
+    assert "ready" in t.status_text() and "4321" in t.status_text()
+    held = rt.RankTone(str(helper_dll), quiet=lambda: True)
+    held.server_tick(server(), True)
+    assert "Manual mode" in held.status_text()
+
+
 def test_an_exe_the_helper_does_not_know_is_refused(helper_dll):
     mem = server()
     t = tone(mem, FakeProc(mem, {}, loadable_status=-1), helper_dll)
