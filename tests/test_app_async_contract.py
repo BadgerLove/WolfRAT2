@@ -319,7 +319,11 @@ class DesktopAsyncContractTests(unittest.TestCase):
                             f"discards {call.func.attr}()"
                         )
 
-        self.assertGreater(checked, 50)
+        # 2026-12-15 (review pattern 3): about ten chat sends moved out of the tabs
+        # into the one module-level send helper app.say_public, whose own send
+        # goes through submit_admin (tests/test_say_public.py), so fewer class
+        # methods call the server directly.
+        self.assertGreater(checked, 40)
         self.assertEqual([], violations, "\n".join(violations))
 
         app_source = APP_PATH.read_text(encoding="utf-8-sig")
