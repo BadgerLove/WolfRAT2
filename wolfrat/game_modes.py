@@ -103,11 +103,13 @@ def is_redneck(mission: Optional[str]) -> bool:
 
 
 def round_counts_for_mmr(game_type: Optional[int], mission: Optional[str]) -> bool:
-    """A round whose kills may feed the rating.  An unknown game type counts (as on the hub)."""
+    """A round whose kills may feed the rating.  An unknown game type counts (as on the hub);
+    a round with NO game type recorded is out, exactly as the hub's SQL treats a NULL
+    (`NULL IN (0)` is not true there; verify round 2, item 7; no such round exists)."""
     if is_redneck(mission):
         return False
     if game_type is None:
-        return True
+        return False
     if game_type in MMR_OUT_GAME_TYPES or coop_guard.is_coop(game_type):
         return False
     return True
@@ -118,8 +120,8 @@ _COOP_SQL = "((r.game_type & %d) = %d)" % (coop_guard.COOP_MASK, coop_guard.COOP
 _DM_SQL = "(r.game_type IN (%s))" % ", ".join(str(int(g)) for g in sorted(MMR_OUT_GAME_TYPES))
 _REDNECK_SQL = ("(REPLACE(REPLACE(REPLACE(LOWER(COALESCE(r.mission, '')), ' ', ''), '_', ''), '-', '')"
                 " LIKE '%%%s%%')" % REDNECK)
-# A kill with no round (between rounds) is out; a round with no game type known counts.
-MMR_ROUND_SQL = ("r.id IS NOT NULL AND NOT (r.game_type IS NOT NULL AND (%s OR %s)) AND NOT %s"
+# A kill with no round (between rounds) is out; so is a round with no game type recorded (as the hub).
+MMR_ROUND_SQL = ("r.id IS NOT NULL AND r.game_type IS NOT NULL AND NOT (%s OR %s) AND NOT %s"
                  % (_DM_SQL, _COOP_SQL, _REDNECK_SQL))
 
 NEVER_IN_MMR_TEXT = "deathmatch, co-op, Redneck Christmas and kills on or by AI"

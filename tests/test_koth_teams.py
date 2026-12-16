@@ -31,8 +31,10 @@ def test_game_modes_rules():
     assert not game_modes.round_counts_for_mmr(0x0, "dm-bridge.bms")
     assert not game_modes.round_counts_for_mmr(0x10020, "coop.bms")
     assert not game_modes.round_counts_for_mmr(0x10000, "DM-Redneck_Christmas.npj")
-    for counted in (KOTH, 0x8, 0x10000, 0x10001, 0x90002, 0x77777, None):
+    for counted in (KOTH, 0x8, 0x10000, 0x10001, 0x90002, 0x77777):
         assert game_modes.round_counts_for_mmr(counted, "tdm-bridge.bms")
+    # no game type recorded: out, as the hub's SQL (verify round 2 item 7)
+    assert not game_modes.round_counts_for_mmr(None, "tdm-bridge.bms")
 
 
 def test_koth_team_kill_is_not_a_kill_in_the_feed():

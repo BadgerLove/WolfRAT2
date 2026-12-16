@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from wolfrat import coop_guard
+from wolfrat import game_modes
 from wolfrat import jo_players as jp
 from wolfrat.zone_rules import zone_letter
 
@@ -208,14 +209,19 @@ class Snapshot:
 
     @property
     def mode(self) -> str:
-        return mode_of(self.game_type)
+        return mode_of(self.game_type, self.players)
 
 
-def mode_of(game_type) -> str:
+def mode_of(game_type, players=None) -> str:
+    """``players``: King of the Hill is shown as a two-team battle (Dale 2026-12-15,
+    game_modes.has_teams) once players are seen on both Joint Ops and Rebels."""
     if game_type is None:
         return MODE_PLAIN
     if coop_guard.is_coop(game_type):
         return MODE_COOP
+    if game_type == GAME_KOTH and players is not None and game_modes.has_teams(
+            game_type, {getattr(p, "team", None) for p in players}):
+        return MODE_HILL_TEAM
     return {GAME_AAS: MODE_ZONES, GAME_CAC: MODE_ZONES, GAME_TKOTH: MODE_HILL_TEAM,
             GAME_KOTH: MODE_HILL_SOLO, GAME_CTF: MODE_FLAGS, GAME_FB: MODE_FLAGS,
             GAME_FLAG_ME: MODE_FLAG_ME, GAME_TDM: MODE_TDM, GAME_DM: MODE_DM,
@@ -315,7 +321,8 @@ class MatchReader:
             hill_limit_s=60 * hill_limit if 0 < hill_limit < jp.HILL_NO_LIMIT else None,
             hill_delta=hill_delta if 0 <= hill_delta <= jp.MAX_HILL_SECONDS else 0,
             zones=zones, hills=hills, flags=flags, bays=bays,
-            teams=self._teams(mem), players=players,
+            teams=koth_team_scores(self._teams(mem), players, hills) if game_type == GAME_KOTH
+            else self._teams(mem), players=players,
             flag_goal=self._goal(mem, game_type, max_score),
             target_goal=self._targets(mem, mode), coop=coop, ai=ai,
             objectives=objectives, failed=failed, bots=bots, running_s=running)
@@ -713,6 +720,22 @@ def plural(count, word) -> str:
     return f"{count} {word}" if count == 1 else f"{count} {word}s"
 
 
+def koth_team_scores(teams: dict, players, hills) -> dict:
+    """King of the Hill as two teams (Dale 2026-12-15).  The engine keeps a hill clock
+    per PLAYER in 0x00001 (jo_players.read_hill reads the slots' clocks there; the team
+    records' clocks are TKOTH's), so each side shows its best player's clock and how
+    many of its live players are on the hill now."""
+    out = dict(teams or {})
+    for team in TEAMS:
+        mine = [p for p in players if p.team == team]
+        on_it = sum(1 for p in mine if p.alive and any(inside(p.pos, h.pos, h.radius, tall=False)
+                                                       for h in hills))
+        base = out.get(team, TeamScore())
+        out[team] = TeamScore(kills=base.kills, caps=base.caps, targets=base.targets,
+                              hold_s=max((p.hill_s for p in mine), default=0), holders=on_it)
+    return out
+
+
 def inside(pos, centre, radius, tall=True) -> bool:
     """A player inside a zone: a flat circle, and no further above or below
     it than half its radius (the hill has no height limit)."""
@@ -784,6 +807,13 @@ def win_rule(snapshot: Snapshot) -> str:
     mode = snapshot.mode
     if mode == MODE_ZONES:
         return "Hold every zone to win. When time runs out, the team with more zones wins."
+    if mode == MODE_HILL_TEAM and snapshot.game_type == GAME_KOTH:
+        # Two teams, but the engine's hill clock is each player's own.
+        if snapshot.hill_limit_s is None:
+            return ("Joint Ops against Rebels. Each side shows its best player's hill time; "
+                    "the longest on the hill when time runs out wins.")
+        return (f"Joint Ops against Rebels. First player to hold the hill for "
+                f"{clock_text(snapshot.hill_limit_s)} wins; each side shows its best player's time.")
     if mode in (MODE_HILL_TEAM, MODE_HILL_SOLO):
         who = "team" if mode == MODE_HILL_TEAM else "player"
         if snapshot.hill_limit_s is None:

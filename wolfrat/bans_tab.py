@@ -183,6 +183,12 @@ class BansTab(QWidget):
         self.on_objective_event: Optional[Callable] = None   # (kind, text): the phone page's bell
         self._loading_idle = True
         self._ips: dict = {}
+        self._slots: list = []
+        # Clock-jump guard from launch (verify round 2): the first reading is taken now, and
+        # nothing ended is taken off in the first half hour, so a PC clock that is wrong at
+        # boot and put right a little later never wipes the timed bans.
+        self._clock_seen = (self._clock(), time.monotonic())
+        self._purge_paused_until = time.monotonic() + self.START_PURGE_HOLD_SECONDS
         self._online: list = []
         self._dirty = False
         self._build_ui()
@@ -899,6 +905,7 @@ class BansTab(QWidget):
         """Every admin-port poll.  Reads IPs, records history, punts matches."""
         now = self._clock()
         slots = self._reader.read()
+        self._slots = list(slots or [])
         self._ips = ips_by_name(slots)
         self._positions = positions_by_name(slots)
         self._online = list(players or [])
@@ -923,8 +930,9 @@ class BansTab(QWidget):
         self.hill = (self._reader.read_hill(self.game_type)
                      if self.game_type in HILL_GAME_TYPES and hasattr(self._reader, "read_hill")
                      else None)
-        self.status_lbl.setText(("IPs: " + self._reader.status) if not self._reader.available
-                                else f"IPs: reading from the server on this PC ({len(self._ips)} known)")
+        self._ip_status = (("IPs: " + self._reader.status) if not self._reader.available
+                           else f"IPs: reading from the server on this PC ({len(self._ips)} known)")
+        self._show_status()
         self.history.observe(self._online, self._ips, now)
         self._act_on_checks()
         self._enforce(now)
@@ -941,7 +949,8 @@ class BansTab(QWidget):
         """Punt everyone online who trips the ban list (once per visit)."""
         if manual_mode.quiet():
             return                       # Manual mode: the other WolfRAT keeps the bans
-        for removal in self.enforcer.decide(self.bans, self._online, self._ips, now):
+        for removal in self.enforcer.decide(self.bans, self._online, self._ips, now,
+                                            ips_by_id=self._ips_by_id()):
             why = removal.why()
             self.log(f"Removed {why}")
             try:
@@ -959,6 +968,73 @@ class BansTab(QWidget):
             self.log("Two players share the name " + ", ".join(unsure) + ": their addresses can't be told "
                      "apart, so address bans and connection checks are not acted on for them")
         self._unsure_said = unsure
+        self._warn_dodgers(unsure, now)
+
+    def _show_status(self) -> None:
+        warning = getattr(self, "_dodge_warning", "")
+        text = getattr(self, "_ip_status", "") or "IPs: not looked yet."
+        if warning:
+            self.status_lbl.setText(warning + "\n" + text)
+            self.status_lbl.setStyleSheet("color: #ff6040; font-weight: bold; padding: 2px 4px;")
+        else:
+            self.status_lbl.setText(text)
+            self.status_lbl.setStyleSheet("color: #e8c840; padding: 2px 4px;")
+
+    def _ips_by_id(self) -> dict:
+        """Player id -> address for players who share a name, taken from the memory slot
+        with the same number - but only on a poll where the slot numbers are PROVED to be
+        the admin list's ids: every player with a name of his own sits in the slot of his
+        id (the list's # printed by Kong L38948 is a slot dword; on our logs of 13-14 Dec
+        65 of 65 matched the slot number, balance helper; engine-side equality is
+        unverified, so it is checked live every poll).  Otherwise {} = not acted on."""
+        by_slot = {s.slot: s for s in getattr(self, "_slots", ()) if s.name}
+        counts: dict = {}
+        for p in self._online:
+            key = str(p.get("name", "")).lower()
+            counts[key] = counts.get(key, 0) + 1
+        shared = [p for p in self._online if counts.get(str(p.get("name", "")).lower(), 0) > 1]
+        own = [p for p in self._online if counts.get(str(p.get("name", "")).lower(), 0) == 1]
+        if not shared or not own:
+            return {}
+
+        def slot_of(p):
+            try:
+                return by_slot.get(int(str(p.get("id", "")).strip()))
+            except ValueError:
+                return None
+        for p in own:
+            s = slot_of(p)
+            if s is None or s.name.strip().lower() != str(p.get("name", "")).strip().lower():
+                return {}
+        out = {}
+        for p in shared:
+            s = slot_of(p)
+            if s is not None and s.ip and s.name.strip().lower() == str(p.get("name", "")).strip().lower():
+                out[str(p.get("id", ""))] = s.ip
+        return out
+
+    def _warn_dodgers(self, unsure: list, now: float) -> None:
+        """A banned address hidden behind a name somebody else on the server has (verify
+        round 2, 12-bans 3.10): when WolfRAT can't tell which of them it is, it removes
+        nobody (the wrong one could be the regular), but the owner is told at once, in
+        the log and on the Ban list page, until it is gone."""
+        warned = []
+        for slot in getattr(self, "_slots", ()):
+            if not slot.ip or slot.name not in unsure:
+                continue
+            entry = self.bans.check(slot.name, slot.ip, now)
+            if entry is not None and entry.kind == KIND_IP:
+                warned.append((slot.name, slot.ip, entry))
+        key = sorted((n, ip) for n, ip, _e in warned)
+        if warned and key != getattr(self, "_dodge_said", None):
+            for name, ip, entry in warned:
+                self.log(f"WARNING: a player on banned address {ip} ({entry.value}) is on the server under the "
+                         f"name {name}, which another player here also has. WolfRAT can't tell which one it "
+                         f"is, so nobody was removed. Check the Players tab and kick him by hand.")
+        self._dodge_said = key
+        self._dodge_warning = ("BANNED ADDRESS ON THE SERVER: " + ", ".join(
+            f"{ip} under the shared name {n}" for n, ip, _e in warned) + " - kick him by hand") if warned else ""
+        self._show_status()
 
     def on_chat(self, messages: list) -> None:
         """Player history: what each player said, from the NEW chat lines.
@@ -1347,6 +1423,7 @@ class BansTab(QWidget):
         self.remove_btn.setEnabled(entry is not None)
 
     CLOCK_JUMP_SECONDS = 3600
+    START_PURGE_HOLD_SECONDS = 1800
 
     def _clock_jumped(self) -> bool:
         """True while the PC's clock has lately jumped by more than an hour against

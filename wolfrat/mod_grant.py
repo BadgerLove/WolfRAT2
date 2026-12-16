@@ -30,6 +30,7 @@ from __future__ import annotations
 import difflib
 import random
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Iterable, Optional, Sequence
 
@@ -119,13 +120,26 @@ def _folded(text) -> str:
     return " ".join(str(text or "").split()).casefold()
 
 
+_NO_DECOMPOSE = {"ł": "l", "ø": "o", "đ": "d", "æ": "ae", "œ": "oe", "þ": "th", "ð": "d",
+                 "ı": "i"}
+
+
+def _unaccented(text) -> str:
+    """Accented letters as their plain letter ('Renée' -> 'renee', 'ł' -> 'l'), so a loose
+    match never drops them (verify round 2: 'Rene' hit Renée with Renee online)."""
+    folded = unicodedata.normalize("NFKD", _folded(text))
+    folded = "".join(ch for ch in folded if not unicodedata.combining(ch))
+    return "".join(_NO_DECOMPOSE.get(ch, ch) for ch in folded)
+
+
 def _plain(text) -> str:
-    """Letters and digits only: "FMJ-BadgerLove" and "fmj badgerlove" read the same."""
-    return re.sub(r"[^0-9a-z]+", "", _folded(text))
+    """Letters and digits only: "FMJ-BadgerLove" and "fmj badgerlove" read the same;
+    accented letters count as their plain letter."""
+    return re.sub(r"[^0-9a-z]+", "", _unaccented(text))
 
 
 def _pieces(name) -> list:
-    return [piece for piece in re.split(r"[^0-9a-z]+", _folded(name)) if piece]
+    return [piece for piece in re.split(r"[^0-9a-z]+", _unaccented(name)) if piece]
 
 
 def _only(hits: Sequence[str]) -> Optional[NameMatch]:
@@ -167,6 +181,59 @@ def match_name(typed, names: Iterable[str]) -> NameMatch:
     if best[0] - runner_up[0] < NEAR_TIE:
         return NameMatch(None, tuple(name for score, name in scored if best[0] - score < NEAR_TIE))
     return NameMatch(best[1])
+
+
+def match_leading_words(words: Sequence[str], names: Iterable[str]) -> tuple:
+    """(NameMatch, words used) for a command that names a player and may add a
+    reason: '!kick Big Mod spamming'.  Rules (11-mods 3.5, verify round 2):
+
+    1. EXACT names (any case, spaces folded) on any run of first words.  One
+       player fits: that player.  Several (Big and Big Mod for 'Big Mod spam'):
+       'Which one' - unless one of them is ALL the words typed, which is the
+       name and nothing else.
+    2. A loose fit (spaces / punctuation / accents ignored: 'Sniper 1' for
+       Sniper-1) is only used when NO run fits exactly.  If a loose fit on a
+       longer run points at somebody other than the exact one ('!kick Bob spam'
+       with Bob and BobSpam on), it is 'Which one' - a reason word must never
+       turn into another player's name.
+    3. Nothing fits whole: what the first word means by match_name (the !mod
+       matcher: start of a name, a part, a near miss).
+    """
+    pool, seen = [], set()
+    for name in names:
+        name = " ".join(str(name or "").split())
+        if name and name.casefold() not in seen:
+            seen.add(name.casefold())
+            pool.append(name)
+    words = [w for w in words if w]
+    if not words or not pool:
+        return NameMatch(None), 0
+    exact, loose = {}, {}               # name -> the longest run of words it fits
+    for count in range(len(words), 0, -1):
+        typed = " ".join(words[:count])
+        for name in pool:
+            if _folded(name) == _folded(typed):
+                exact.setdefault(name, count)
+            elif _plain(typed) and _plain(name) == _plain(typed):
+                loose.setdefault(name, count)
+    if exact:
+        whole = [n for n, c in exact.items() if c == len(words)]
+        if len(whole) == 1:
+            return NameMatch(whole[0]), len(words)
+        longest = max(exact.values())
+        shortest = min(exact.values())
+        rivals = set(exact) | {n for n, c in loose.items() if c > shortest}
+        if len(rivals) == 1:
+            name = next(iter(rivals))
+            return NameMatch(name), exact[name]
+        order = sorted(rivals, key=lambda n: -(exact.get(n) or loose.get(n) or 0))
+        return NameMatch(None, tuple(order)), longest
+    if loose:
+        if len(loose) == 1:
+            name = next(iter(loose))
+            return NameMatch(name), loose[name]
+        return NameMatch(None, tuple(sorted(loose, key=lambda n: -loose[n]))), max(loose.values())
+    return match_name(words[0], pool), 1
 
 
 def _likeness(bare: str, name: str) -> float:
