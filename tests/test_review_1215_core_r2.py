@@ -172,3 +172,14 @@ def test_mix_lines_use_the_chat_helper_when_it_is_ready():
         assert len(admin) == 1
     finally:
         chat_out.route.reset()
+
+
+# ---- C6: !stats, rank-up lines and rank names keep accents the game can show ----------
+
+def test_career_chat_text_keeps_the_games_own_letters():
+    from wolfrat import career
+    assert career.chat_safe("Z\u00e9nek") == "Z\u00e9nek"
+    assert career.chat_safe("G\u00e9n\u00e9ral  \u2019x\u2019") == "G\u00e9n\u00e9ral 'x'"
+    assert career.chat_safe("\u4e2d") == "?"
+    ranks = career.build_ranks([("G\u00e9n\u00e9ral", 0)])
+    assert ranks[0].name == "G\u00e9n\u00e9ral"

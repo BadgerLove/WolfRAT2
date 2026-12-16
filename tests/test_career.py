@@ -271,7 +271,8 @@ def test_rank_for_and_next_rank():
 
 def test_edited_ranks_are_sorted_cleaned_and_start_at_zero():
     ranks = build_ranks([["Boss", 500], ["Newbie", 50], ["", 70], ["Bad", "x"], ["Twin", 500], ["Café", 900]])
-    assert [(r.number, r.name, r.xp) for r in ranks] == [(1, "Newbie", 0), (2, "Boss", 500), (3, "Caf?", 900)]
+    assert [(r.number, r.name, r.xp) for r in ranks] == [(1, "Newbie", 0), (2, "Boss", 500), (3, "Café", 900)]
+    # the game shows é: kept, not '?' (review-1215 verify C6)
     assert build_ranks([]) == build_ranks()
 
 
