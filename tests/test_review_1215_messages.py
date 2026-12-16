@@ -303,6 +303,15 @@ def test_the_welcome_box_says_empty_long_and_unknown_placeholders(submitted):
     assert not tab.welcome_text_warn.text()
 
 
+def test_the_welcome_and_timed_boxes_show_a_coloured_preview(submitted):
+    tab = make()
+    tab.welcome_input.setText("Hi {player}")
+    html = tab.welcome_preview.text()
+    assert "Hi Badger" in html and "#00ff00" in html          # the welcome's green
+    tab.recur_input.setText("Visit fmj-squad.com")
+    assert "#40c0ff" in tab.recur_preview.text()               # the info blue
+
+
 def test_where_from_boxes_follow_the_long_chat_tick(submitted):
     tab = make()
     assert tab.country_input.maxLength() == 59 and tab.country.limit == 59

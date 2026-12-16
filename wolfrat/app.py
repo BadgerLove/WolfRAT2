@@ -6890,6 +6890,14 @@ class MessagesTab(QWidget):
         self.recur_text_warn = _text_warning_label()
         recur_layout.addWidget(self.recur_text_warn)
         self.recur_input.textChanged.connect(self._show_recur_warning)
+        # As players see it, with a Colours button (09 #9: these boxes had none).
+        recur_preview_row = QHBoxLayout()
+        self.recur_preview = ChatPreview()
+        recur_preview_row.addWidget(self.recur_preview, 1)
+        recur_colours_btn = QPushButton("Colours...")
+        recur_colours_btn.clicked.connect(lambda: show_colour_codes(self))
+        recur_preview_row.addWidget(recur_colours_btn)
+        recur_layout.addLayout(recur_preview_row)
 
         # Timer controls
         timer_layout = QHBoxLayout()
@@ -6929,6 +6937,13 @@ class MessagesTab(QWidget):
         self.welcome_text_warn = _text_warning_label()
         welcome_layout.addWidget(self.welcome_text_warn)
         self.welcome_input.textChanged.connect(lambda _text: self._show_welcome_warning())
+        welcome_preview_row = QHBoxLayout()
+        self.welcome_preview = ChatPreview()
+        welcome_preview_row.addWidget(self.welcome_preview, 1)
+        welcome_colours_btn = QPushButton("Colours...")
+        welcome_colours_btn.clicked.connect(lambda: show_colour_codes(self))
+        welcome_preview_row.addWidget(welcome_colours_btn)
+        welcome_layout.addLayout(welcome_preview_row)
 
         # Second line: where they're from, read from the Bans tab's connection checks.
         self.country_cb = QCheckBox("Then say where they're from (a second line everyone sees)")
@@ -7059,11 +7074,21 @@ class MessagesTab(QWidget):
             notes = self._line_notes(text, ("{player}",))
         self.welcome_text_warn.setText(" ".join(notes))
         self.welcome_text_warn.setVisible(bool(notes))
+        preview = getattr(self, 'welcome_preview', None)
+        if preview is not None:
+            # The welcome's own colour when the line has none (green, chat_out).
+            preview.show_line(chat_out.coloured(
+                wire_text.fold(text.replace('{player}', SpreeTab.PREVIEW_NAME)), chat_out.WELCOME)
+                if text.strip() else "")
 
     def _show_recur_warning(self, text):
         notes = self._line_notes(text) if str(text or "").strip() else []
         self.recur_text_warn.setText(" ".join(notes))
         self.recur_text_warn.setVisible(bool(notes))
+        preview = getattr(self, 'recur_preview', None)
+        if preview is not None:
+            preview.show_line(chat_out.coloured(wire_text.fold(text), chat_out.INFO)
+                              if str(text or "").strip() else "")
 
     def _on_interval_changed(self):
         self._save_config()
