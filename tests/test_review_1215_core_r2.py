@@ -150,3 +150,25 @@ def test_map_weapons_worker_checks_manual_mode_before_sending(tmp_path, monkeypa
         assert server.commands
     finally:
         manual_mode.state.reset()
+
+
+# ---- C5: Balance Teams / Mix lines go through the chat helper when it is loaded -------
+
+def test_mix_lines_use_the_chat_helper_when_it_is_ready():
+    from wolfrat import chat_out, protocol
+    sent = []
+    chat_out.route.ready = lambda: True
+    chat_out.route.players = lambda: ["Ham"]
+    chat_out.route.line = lambda name, text, everyone: sent.append((name, text)) or True
+    try:
+        manager = protocol.ServerManager()
+        admin = []
+        manager.send_chat = lambda message, quiet=False: admin.append(message)
+        result = manager._say_tone("Mixing teams: Ham, Bob", chat_out.ADMIN).result()
+        assert result.accepted and result.verified
+        assert admin == [] and sent and sent[0][1].startswith("<c")
+        chat_out.route.ready = lambda: False                 # helper not loaded: admin chat
+        manager._say_tone("Teams shuffled! Good luck all.", chat_out.ADMIN)
+        assert len(admin) == 1
+    finally:
+        chat_out.route.reset()

@@ -988,6 +988,24 @@ class ServerManager:
     def announce(self, message: str) -> Future:
         return self.send_chat(message)
 
+    def _say_tone(self, text: str, tone) -> Future:
+        """A WolfRAT line from inside the server manager (Balance Teams, Mix):
+        through the chat helper when it is loaded (coloured on any server, as
+        app.say_public does), else admin CHAT SEND (review-1215 verify C5).
+        The line describes an action that was already allowed, so it is never
+        held for Manual mode."""
+        line = chat_out.coloured(text, tone)
+        try:
+            sent = chat_out.route.to_everyone(line)
+        except Exception:
+            sent = None
+        if sent is not None:
+            wire_log(f"[CHAT] {text[:60]} (helper, everyone): {sent}")
+            return completed_future(CommandResult(
+                operation=AdminOperation.CHAT_SEND, replies=("sent by the chat helper",),
+                accepted=True, verified=True))
+        return self.send_chat(chat_out.for_admin(line, extended_chat()))
+
     def warn_player(self, player_id, message="You have been warned!") -> Future:
         player_target = self._resolve_player(player_id)
         chunks = _split_chat_message(_tone_line(
@@ -2095,7 +2113,7 @@ class ServerManager:
         def say_moved(done: Future) -> None:
             try:
                 if _result_succeeded(done.result()):
-                    self.send_chat(_tone_line(line, chat_out.ADMIN))
+                    self._say_tone(line, chat_out.ADMIN)
             except Exception as error:         # the moves stand; only the line is lost
                 wire_log(f"[BALANCE] Balance Teams line not sent: {error}")
 
@@ -2141,7 +2159,7 @@ class ServerManager:
         name_list = ", ".join(names)
 
         # Pre-shuffle announcement
-        self.send_chat(_tone_line(f"Mixing teams: {name_list}", chat_out.ADMIN))
+        self._say_tone(f"Mixing teams: {name_list}", chat_out.ADMIN)
 
         expected_roster = tuple(all_players)
         completion = self._serialize_mutation(
@@ -2153,9 +2171,7 @@ class ServerManager:
         # Chain closing chat after all moves complete
         completion = self._then(
             completion,
-            lambda _result: self.send_chat(
-                _tone_line("Teams shuffled! Good luck all.", chat_out.ADMIN)
-            ),
+            lambda _result: self._say_tone("Teams shuffled! Good luck all.", chat_out.ADMIN),
         )
 
         return TeamWorkflow(

@@ -25,6 +25,7 @@ import hashlib
 import os
 import struct
 import sys
+import threading
 import time
 from typing import Callable, Optional
 
@@ -187,6 +188,10 @@ class RankTone:
         # Test rigs only: go in front of another tool's hook on the call and
         # jump on to it.  WolfRAT itself leaves such a server alone.
         self._chain_foreign = chain_foreign
+        # queue_line is called from the window and from the admin link's
+        # thread (Balance / Mix lines, review-1215 verify C5): one at a time,
+        # or two could take the same free queue entry.
+        self._queue_lock = threading.Lock()
         self._memory = None
         self._pid: Optional[int] = None
         self._shared: Optional[int] = None
@@ -304,6 +309,10 @@ class RankTone:
         (``everyone``).  False = not sent; use the normal chat instead."""
         if not self._enabled() or not self.ready():
             return False
+        with self._queue_lock:
+            return self._queue_line(name, text, tone, everyone)
+
+    def _queue_line(self, name: str, text: str, tone: int, everyone: bool) -> bool:
         mem = self._memory
         try:
             found = find_slot(mem, name)
