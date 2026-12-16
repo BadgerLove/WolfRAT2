@@ -39,8 +39,17 @@ _SAVED = (FULL, MANUAL)
 NAME = "Manual mode"
 
 
+_THIS_PC = {"localhost", "::1", "[::1]"}
+
+
+def _host(host) -> str:
+    """'localhost' and '127.0.0.1' are the same server (06-settings M7)."""
+    host = str(host or '').strip().lower()
+    return "127.0.0.1" if host in _THIS_PC else host
+
+
 def server_key(host: str, port) -> str:
-    return f"{str(host or '').strip().lower()}:{port}"
+    return f"{_host(host)}:{port}"
 
 
 class ManualMode:
@@ -83,7 +92,8 @@ class ManualMode:
         for k, v in servers.items():
             v = v.lower() if isinstance(v, str) else v
             if v in _SAVED:
-                out[str(k)] = v
+                host, sep, port = str(k).rpartition(":")
+                out[server_key(host, port) if sep else str(k)] = v
         return out
 
     def _read(self) -> dict:

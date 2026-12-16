@@ -836,7 +836,7 @@ class SkyPage(QWidget):
             map_scene=self.map_scene(map_name), minutes_left=minutes_left,
             end_last_minute=self.last_minute_cb.isChecked(), timed=timed)
         for step in steps:
-            self._do_quiet(step)
+            self._do_step_in_poll(step)
         if memory is None or not self._writable or not self._capable or not self._installed:
             return
         if not settled:
@@ -888,8 +888,9 @@ class SkyPage(QWidget):
         except Exception as exc:
             self._log(f"Sky: could not take back the old map's colours ({exc}).")
 
-    def _do_quiet(self, step: sky.Step):
-        """Keeper steps from the tick (no poll_now: we are inside one)."""
+    def _do_step_in_poll(self, step: sky.Step):
+        """Keeper steps from the tick (no poll_now: we are inside one).  Not a
+        Manual mode check (it was called _do_quiet; 06-settings M8)."""
         if step.command is not None:
             self.sender.push(step.command)
         if step.log:

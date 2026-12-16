@@ -6065,8 +6065,16 @@ class MessagesTab(QWidget):
             intervals = {0: 300000, 1: 600000, 2: 900000, 3: 1800000, 4: 2700000, 5: 3600000}
             ms = intervals.get(self.interval_combo.currentIndex(), 600000)
             self._recurring_timer.start(ms)
-            label = self.interval_combo.currentText()
-            self.recur_status.setText(f"Active - every {label}")
+            self.refresh_recur_status()
+
+    def refresh_recur_status(self):
+        """'Active - every N min'; '(held: Manual mode)' while quiet (06-settings M5)."""
+        if not self._recurring_timer.isActive():
+            return
+        text = f"Active - every {self.interval_combo.currentText()}"
+        if manual_mode.quiet():
+            text += " (held: Manual mode, nothing is sent)"
+        self.recur_status.setText(text)
 
     def _toggle_recurring(self):
         if self._recurring_timer.isActive():
@@ -6083,8 +6091,7 @@ class MessagesTab(QWidget):
             ms = intervals.get(self.interval_combo.currentIndex(), 600000)
             self._recurring_timer.start(ms)
             self.start_recur_btn.setText("Stop")
-            label = self.interval_combo.currentText()
-            self.recur_status.setText(f"Active - every {label}")
+            self.refresh_recur_status()
             self.recur_status.setStyleSheet("color: #e8c840; font-weight: bold;")
             self._save_config()
             self._send_next_recurring()  # send first one immediately
@@ -12943,6 +12950,16 @@ class MainWindow(QMainWindow):
         panel = getattr(self, "manual_mode_panel", None)
         if panel is not None:
             panel.refresh()
+        # Status lines that say 'on' get '(held: Manual mode)' (06-settings M5)
+        for owner, method in (("auto_balance_panel", "refresh_status"),
+                              ("bans_tab", "refresh_idle_status"),
+                              ("messages_tab", "refresh_recur_status")):
+            refresh = getattr(getattr(self, owner, None), method, None)
+            if refresh is not None:
+                try:
+                    refresh()
+                except Exception as exc:          # a status line never takes the window down
+                    wire_log(f"[MANUAL] {owner} status: {exc}")
         label = getattr(self, "status_manual_label", None)
         if label is not None:
             mode = manual_mode.state.mode
