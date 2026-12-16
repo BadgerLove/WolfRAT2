@@ -70,6 +70,7 @@ class FakeServer:
                 self.mem[slot + 40 + j] = ch
         self.loaded = True                                     # our block compiled on this map
         self.said = []
+        self.table = ()                                        # the fixed lines this map compiled
 
     def _dword(self, address, value):
         for j, b in enumerate(struct.pack("<i", value)):
@@ -90,6 +91,8 @@ class FakeServer:
             return
         if self.read(PING_VAR, 4) == struct.pack("<i", PING):
             self._dword(PING_VAR, PONG)
+        if self.table and self.read(PING_VAR, 4) == struct.pack("<i", whisper.TABLE_ASK):
+            self._dword(PING_VAR, whisper.TABLE_BASE + whisper.table_number(self.table))
         for index, name in enumerate(self.names):
             if not name or not alive:
                 continue
@@ -97,6 +100,10 @@ class FakeServer:
                 if self.flag(index, say) and not self.flag(index, done):
                     self.said.append((name, text))
                     self.mem[BASE + index * SLOT_STRIDE + FLAGS_OFFSET + done] = 1
+            for flag, (_key, lines) in zip(whisper.TABLE_SAY_FLAGS, self.table):
+                if self.flag(index, flag) and not self.flag(index, whisper.TABLE_DONE):
+                    self.said += [(name, line) for line in lines]
+                    self.mem[BASE + index * SLOT_STRIDE + FLAGS_OFFSET + whisper.TABLE_DONE] = 1
 
 
 class Clock:
@@ -184,6 +191,137 @@ def test_block_vanishing_after_a_map_change_is_noticed():
         clock.now += whisper.PROBE_SECONDS
         w.tick()
     assert not w.available()
+
+
+# ---- fixed private lines while the helper is not in the server (2026-12-16) ------------------
+
+NOTE = ("<cffff00>Can't send that privately right now, sorry.",)
+CMDS = ("<cffff00>Your commands: <c40c0ff>!stats !rank !ping !list",
+        "<c00ff00>!vote !yes !skip <c40c0ff>!mycomp !mycmd")
+TABLE = (("note", NOTE), ("mycmd", CMDS))
+
+
+def test_no_table_is_the_block_as_before():
+    assert whisper.build_section(()) == whisper.build_section()
+    assert "pisvar(5)" not in whisper.build_section() and "G249, 5" not in whisper.build_section()
+
+
+def test_the_table_uses_only_the_proven_script_forms():
+    section = whisper.build_section(TABLE)
+    allowed = (
+        r"// .*", r"PLOOP", r"END", r"endif",
+        r"if eq\(G249, \d+\) then", r"set\(G249, \d+\)",
+        r"if pisvar\((\d+)\) and not pisvar\((\d+)\) then",
+        r'ptext\("[^"]*"\)', r"psetvar\(\d+\)",
+    )
+    import re
+    for line in section.splitlines():
+        assert any(re.fullmatch(p, line) for p in allowed), line
+        if line.startswith("ptext("):
+            assert len(line[7:-2]) <= server_wac.WAC_STRING_MAX
+        for n in re.findall(r"p(?:is|set)var\((\d+)\)", line):
+            assert 0 <= int(n) <= 16
+    assert section.count("if ") == section.count("endif")
+    number = whisper.table_number(TABLE)
+    assert f"set(G249, {whisper.TABLE_BASE + number})" in section
+
+
+def test_lines_the_script_cannot_hold_never_go_in():
+    bad = (("long", ("x" * 64,)), ("quote", ('say "hi"',)), ("four", ("a", "b", "c", "d")),
+           ("accent", ("café",)), ("ok", NOTE))
+    assert whisper.clean_table(bad) == (("ok", NOTE),)
+    many = [(f"k{i}", (f"line {i}",)) for i in range(20)]
+    assert len(whisper.clean_table(many)) == len(whisper.TABLE_SAY_FLAGS)
+    assert whisper.clean_table((("ränk", NOTE),))[0][0] == "r?nk"
+
+
+def test_the_table_reads_back_and_install_keeps_or_drops_it(tmp_path):
+    weather.install_addon(tmp_path)
+    assert whisper.install(tmp_path, TABLE) == "added"
+    assert whisper.read_table(tmp_path) == (whisper.table_number(TABLE), TABLE)
+    assert whisper.install(tmp_path) == "unchanged"                # None keeps it
+    assert whisper.read_table(tmp_path)[1] == TABLE
+    assert weather.addon_installed(tmp_path)
+    assert whisper.install(tmp_path, ()) == "updated"               # () takes it out
+    assert server_wac._read(tmp_path).count(whisper.BEGIN) == 1
+    assert whisper.read_table(tmp_path) == (0, ())
+    assert whisper.build_section() in server_wac._read(tmp_path)
+
+
+def table_server(table=TABLE, names=("Dale", "Bob")):
+    server = FakeServer(list(names))
+    server.table = table
+    clock = Clock()
+    w = Whisperer(lambda: server, clock)
+    w.learn_table(table)
+    for _ in range(3):                         # ping, pong + ask, table answer
+        w.tick()
+        server.script_run()
+        clock.now += whisper.PROBE_SECONDS
+    w.tick()
+    return server, w, clock
+
+
+def test_fixed_lines_are_whispered_from_the_table_the_server_runs():
+    server, w, clock = table_server()
+    assert w.available() and w.table_live == whisper.table_number(TABLE)
+    assert w.whisper_lines("bob", CMDS)
+    server.script_run()
+    server.script_run()
+    assert server.said == [("Bob", CMDS[0]), ("Bob", CMDS[1])]
+    clock.now += 0.25
+    w.tick()
+    assert server.flag(1, 6) == 0 and server.flag(1, whisper.TABLE_DONE) == 0
+    assert w.whisper_lines("Bob", NOTE)
+    server.script_run()
+    assert server.said[-1] == ("Bob", NOTE[0])
+
+
+def test_text_the_running_table_does_not_hold_is_never_sent():
+    server, w, _ = table_server()
+    changed = ("<cffff00>Your commands: <c40c0ff>!stats !rank",)
+    assert not w.whisper_lines("Bob", changed)                    # edited mid-map: next map
+    newer = (("note", NOTE), ("mycmd", changed))
+    w.learn_table(newer)                                         # written, not compiled yet
+    assert not w.whisper_lines("Bob", changed)
+    assert server.flag(1, 6) == 0 and server.said == []
+
+
+def test_an_old_block_without_a_table_answers_nothing():
+    server, w, _ = table_server(table=())
+    w.learn_table(TABLE)
+    assert w.available() and w.table_live == 0
+    assert not w.whisper_lines("Bob", NOTE)
+    assert w.whisper_to("Bob", whisper.UNKNOWN)                  # the fixed two still work
+
+
+def test_one_fixed_whisper_at_a_time_per_player():
+    server, w, clock = table_server()
+    assert w.whisper_lines("Bob", NOTE)
+    assert not w.whisper_lines("Bob", CMDS)                      # Bob's first still waiting
+    assert w.whisper_lines("Dale", CMDS)                         # someone else: fine
+    server.script_run()
+    clock.now += 0.25
+    w.tick()
+    assert w.whisper_lines("Bob", CMDS)
+
+
+def test_the_unknown_and_denied_whispers_still_work_beside_the_table():
+    server, w, _ = table_server()
+    assert w.whisper_to("Dale", whisper.DENIED) and w.whisper_lines("Dale", NOTE)
+    server.script_run()
+    assert [t for _n, t in server.said] == [MESSAGES[whisper.DENIED][3], NOTE[0]]
+
+
+def test_the_table_is_forgotten_when_the_map_drops_the_block():
+    server, w, clock = table_server()
+    server.loaded = False
+    server._dword(PING_VAR, 0)
+    for _ in range(3):
+        clock.now += whisper.PROBE_SECONDS
+        w.tick()
+    assert not w.available() and w.table_live == 0
+    assert not w.whisper_lines("Bob", NOTE)
 
 
 # ---- the Mods tab -----------------------------------------------------------------------------
