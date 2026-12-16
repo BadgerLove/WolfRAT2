@@ -749,10 +749,18 @@ def test_a_broken_file_is_kept_as_bad_and_it_starts_empty(tmp_path):
     assert t.players == {} and not path.exists() and _damaged(tmp_path).read_text(encoding="utf-8") == "{not json"
     assert "could not be read" in t.problem and "kept as wolfrat_player_tune.json.damaged-" in t.problem
     assert len(logs) == 1 and logs[0].startswith("Auto-tune per player: ")
-    for broken in ({"version": 1, "players": {"ez": {"offset": "lots"}}},
-                   {"version": 1, "players": {"ez": {"offset": 30}}},          # not a 20 ms step
-                   {"version": 1, "players": {"ez": {"locked": "yes"}}},
-                   {"version": 1, "players": ["ez"]},
+    # One bad entry: only that one is left out (review-1215 verify C15), the
+    # file as it was is kept as a copy, the other players stay.
+    for bad_entry in ({"offset": "lots"}, {"offset": 30}, {"locked": "yes"}):
+        for old in tmp_path.glob(pt.FILE_NAME + ".damaged-*"):
+            old.unlink()
+        broken = {"version": 3, "players": {"ez": bad_entry, "Good": {"offset": 20}}}
+        path.write_text(json.dumps(broken), encoding="utf-8")
+        t = pt.PlayerTuner(path)
+        assert sorted(t.players) == ["Good"] and "left out" in t.problem and path.exists()
+        assert json.loads(_damaged(tmp_path).read_text(encoding="utf-8")) == broken
+    path.unlink()
+    for broken in ({"version": 1, "players": ["ez"]},
                    ["not", "a", "table"]):
         path.write_text(json.dumps(broken), encoding="utf-8")
         t = pt.PlayerTuner(path)
@@ -767,6 +775,21 @@ def test_a_broken_file_is_kept_as_bad_and_it_starts_empty(tmp_path):
     from wolfrat import safe_store
     safe_store.mark_shown()
     assert pt.PlayerTuner(path).entry("ez").locked
+
+
+def test_a_damaged_file_uses_the_last_good_copy_as_the_message_says(tmp_path):
+    """review-1215 verify N-S9: safe_store read the .bak, the tuner used to
+    drop it, and after two saves the .bak was the empty table too."""
+    path = tmp_path / pt.FILE_NAME
+    t = pt.PlayerTuner(path)
+    t.lock("Locky", now=T0)
+    assert t.save(now=T0)
+    t.lock("Other", now=T0)
+    assert t.save(now=T0)                                # the .bak holds Locky
+    path.write_text("{cut sho", encoding="utf-8")
+    again = pt.PlayerTuner(path)
+    assert "last good copy" in again.problem
+    assert again.entry("Locky").locked
 
 
 def test_history_summary(tuner):
@@ -1123,12 +1146,13 @@ def test_a_version_3_file_keeps_the_recent_shots_and_a_wrong_one_is_a_broken_fil
     path.write_text(json.dumps(data), encoding="utf-8")
     bare = pt.PlayerTuner(path).entry("Kit")
     assert (bare.window_down_wins, bare.window_up_losses, bare.down_wins) == (0.0, 0.0, 200)
-    # Anything but a number there: the file is broken, as for every other field.
+    # Anything but a number there: that entry is left out, as for every other
+    # field (and the file is kept as a copy).
     for wrong in ("lots", None, True, [1], float("nan")):
         data["players"]["Kit"]["window_up_wins"] = wrong
         path.write_text(json.dumps(data), encoding="utf-8")
         broken = pt.PlayerTuner(path)
-        assert broken.players == {} and not path.exists() and _damaged(tmp_path).exists()
+        assert broken.players == {} and path.exists() and _damaged(tmp_path).exists()
         assert "window_up_wins is not a number" in broken.problem
     # A count below 0 there is read as 0, like a score.
     data["players"]["Kit"]["window_up_wins"] = -5

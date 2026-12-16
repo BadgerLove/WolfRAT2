@@ -253,3 +253,77 @@ def test_read_again_after_being_set_aside_still_waits_for_the_message(tmp_path):
     assert store.save(path, {"x": 1}, label="A") and not path.exists()
     store.mark_shown()
     assert json.loads(path.read_text()) == {"x": 1}
+
+
+# ---- review-1215 verify (second review) ------------------------------------------------
+
+def test_a_failed_swap_leaves_the_bak_a_file_of_its_own(tmp_path, monkeypatch):
+    """N-S10: the .bak stayed a hard link of the live file; an in-place cut then
+    cut both, and the next load had nothing good to fall back on."""
+    path = str(tmp_path / "f.json")
+    assert store.save(path, {"a": 1}, label="t") and store.save(path, {"a": 2}, label="t")
+    monkeypatch.setattr(store, "SAVE_RETRIES", 2)
+    handle = open(path, "rb")             # no FILE_SHARE_DELETE: os.replace onto it fails
+    try:
+        assert store.save(path, {"a": 3}, label="t") is False
+    finally:
+        handle.close()
+    assert os.stat(path).st_ino != os.stat(path + ".bak").st_ino
+    with open(path, "r+b") as cut:        # an in-place writer cuts the live file short
+        cut.truncate(5)
+    store.reset()
+    assert store.load(path, label="t").data == {"a": 2}
+
+
+def test_a_same_size_change_in_the_same_tick_is_seen(tmp_path):
+    """N-S12: another copy's change of the same size and time stamp."""
+    path = tmp_path / "f.json"
+    assert store.save(path, {"v": "aaaa", "mine": 1}, label="t")
+    st = os.stat(path)
+    path.write_bytes(json.dumps({"v": "bbbb", "mine": 1}, indent=2).encode("utf-8"))
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert os.stat(path).st_size == st.st_size
+    assert store.changed_on_disk(path)
+    assert store.save(path, {"v": "aaaa", "mine": 2}, label="t")
+    kept = [p for p in os.listdir(tmp_path) if p.startswith("f.json.other-")]
+    assert kept and "bbbb" in (tmp_path / kept[0]).read_text(encoding="utf-8")
+
+
+def test_reading_a_set_aside_file_again_keeps_the_hold(tmp_path):
+    """C11: the second read found the file missing and the .bak there, dropped
+    the hold and said 'was missing'."""
+    path = tmp_path / "servers.json"
+    (tmp_path / "servers.json.bak").write_text(json.dumps({"servers": ["a"]}), encoding="utf-8")
+    path.write_bytes(b'{"servers": [')
+    first = store.load(path, label="servers")
+    assert first.status == store.DAMAGED and first.data == {"servers": ["a"]}
+    assert store.is_held(path)
+    again = store.load(path, label="servers")
+    assert again.data == {"servers": ["a"]}
+    assert store.is_held(path)
+    assert [p.kind for p in store.problems()] == ["damaged"]
+    assert store.save(path, {"servers": ["b"]}, label="servers") and not path.exists()
+    store.mark_shown()
+    assert json.loads(path.read_text(encoding="utf-8")) == {"servers": ["b"]}
+
+
+def test_two_threads_saving_one_file_never_trip_over_each_other(tmp_path):
+    """C12: one shared .tmp, state outside the lock."""
+    import threading
+    path = tmp_path / "f.json"
+    assert store.save(path, {"n": 0}, label="t")
+    failed = []
+
+    def worker(tag):
+        for i in range(150):
+            if not store.save(path, {"who": tag, "i": i, "pad": tag * (i % 50)}, label="t"):
+                failed.append((tag, i))
+
+    threads = [threading.Thread(target=worker, args=(c,)) for c in "AB"]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert failed == []
+    assert json.loads(path.read_text(encoding="utf-8"))["i"] == 149
+    assert not [p for p in os.listdir(tmp_path) if p.startswith("f.json.other-")]
