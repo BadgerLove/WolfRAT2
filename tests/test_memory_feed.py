@@ -204,7 +204,12 @@ def test_empty_block_and_full_block():
 def test_non_ascii_bytes_decode_like_the_admin_session():
     mem = FakeServerMemory()
     mem.add_chat("Jos\xe9: ol\xe1")
-    assert mf.chat_lines(bytes(mem.chat)) == ("Jos�: ol�",)
+    # One character a byte, as the admin session reads a CHAT GET reply
+    # (wire_text.from_wire, review 2026-12-15 pattern 10): the two must agree
+    # for the own-line check.
+    from wolfrat.admin_session import RetailAdminSession
+    assert mf.chat_lines(bytes(mem.chat)) == ("Jos\xe9: ol\xe1",)
+    assert RetailAdminSession._decode_text(b"Jos\xe9: ol\xe1\x00") == "Jos\xe9: ol\xe1"
 
 
 def test_payload_is_the_handler_s_reply_bytes():
@@ -501,3 +506,20 @@ def test_real_process_reader_on_our_own_process():
     finally:
         mem.close()
     assert got == ("Kestrel: hello", "fmj-badgerlove: wrapped first", "  second")
+
+
+def test_a_later_different_reason_is_said_too():
+    """Review 2026-12-15, Server 56: only the first reason it could not start
+    was ever logged; a later one (the exe check failing after a server update)
+    was never said."""
+    feed, mem, manager, clock, logs = make_feed()
+    feed._reader.gone = True
+    feed._reader.status = "not on this PC"
+    for _ in range(3):
+        feed.step()
+    feed._reader.status = "the server exe is another build"
+    for _ in range(3):
+        feed.step()
+    said = [line for line in logs if "MEMFEED" in line]
+    assert len(said) == 2
+    assert "not on this PC" in said[0] and "another build" in said[1]

@@ -118,7 +118,10 @@ def test_replies_that_repeat_a_player_fit_one_line_or_say_less():
     assert one_chat_line("Map not found: crossroads", "Map not found.") == "Map not found: crossroads"
     long_one = "Map not found: " + "z " * 25
     assert one_chat_line(long_one, "Map not found.") == "Map not found."
-    assert one_chat_line("No stats for café", "No stats.") == "No stats."
+    # Accents go to the game now (wire_text, review 2026-12-15 pattern 10):
+    # the name is kept, not replaced by the short line.
+    assert one_chat_line("No stats for caf\xe9", "No stats.") == "No stats for caf\xe9"
+    assert one_chat_line("No stats for Paweł", "No stats.") == "No stats for Paweł"
 
 
 # ---- the server manager knows its own lines ---------------------------------

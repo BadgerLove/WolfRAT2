@@ -20,6 +20,8 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 
+from . import map_names
+
 _OLD_LINE = re.compile(
     r"^(?P<title>.*?)\[FILENAME\](?P<file>.*?)(?:\[ROUNDS\](?P<rounds>.*))?$",
     re.IGNORECASE,
@@ -77,6 +79,10 @@ def parse_map_list(text: str, name: str = "imported") -> ImportedList:
         line = raw.strip()
         if not line:
             continue
+        if line.startswith(("#", ";", "//", "--", "rem ", "REM ")):
+            # review-1215 05 B8: a commented-out line is not a map.
+            result.left_out.append((number, line[:80], "a comment line"))
+            continue
         match = _OLD_LINE.match(line)
         if match:
             title = match.group("title").strip()
@@ -87,11 +93,11 @@ def parse_map_list(text: str, name: str = "imported") -> ImportedList:
         elif _MAP_FILE.search(line.strip('"').strip()):
             filename, rounds = line.strip('"').strip(), ""
         else:
-            result.left_out.append((number, line, "not a map line"))
+            result.left_out.append((number, line[:80], "not a map line"))
             continue
         why = _refusal(filename)
         if why:
-            result.left_out.append((number, line, why))
+            result.left_out.append((number, line[:80], why))
             continue
         result.maps.append({"file": filename, "count": _rounds_to_count(rounds)})
     return result
@@ -109,6 +115,12 @@ def _refusal(filename: str) -> str:
         return "a space in the file name: no admin tool can add it"
     if "/" in filename or "\\" in filename:
         return "a folder in the file name"
+    if any(ch in filename for ch in '=:;"<>|?*'):
+        # an ini / setting line ("Map1=TD-X.bms"), not a file name (05 B8)
+        return "looks like a setting line, not a file name"
+    if map_names.too_long(filename):
+        return (f"file name over {map_names.MAX_FILE_NAME} characters: it would "
+                "crash the server (rename the file)")
     try:
         filename.encode("ascii")
     except UnicodeEncodeError:

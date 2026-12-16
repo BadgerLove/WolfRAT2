@@ -24,7 +24,8 @@ from dataclasses import dataclass
 from typing import Optional
 
 from wolfrat import server_patches as sp
-from wolfrat.server_patcher import Image, PatchError, _map_cave_tail, _write
+from wolfrat.server_patcher import (OLD_2GB_WORDS, Image, PatchError, _map_cave_tail, _revert_old_2gb,
+                                     _write, backup_step, free_backup_name, write_words)
 
 
 def out_names(exe_path: str) -> tuple:
@@ -171,7 +172,7 @@ def _grass(img: Image) -> None:                                       # 10
     if not grass_room(img):
         raise PatchError(f"{what}: the space it needs in the exe is already used.")
     img.put(_GRASS_RADIUS_VA, struct.pack("<f", 42.0), struct.pack("<f", 128.0), what)
-    if struct.unpack("<f", img.read(0x7C3DD0, 4))[0] != 64.0:
+    if img.read(0x7C3DD0, 4) != struct.pack("<f", 64.0):
         raise PatchError(f"{what}: this exe is not the build WolfRAT knows.")
     img.put(0x60A45D, bytes.fromhex("d905608e7d00"), bytes.fromhex("d905") + struct.pack("<I", 0x7C3DD0), what)
     img.put(0x7DF1BC, struct.pack("<f", 1 / 22), struct.pack("<f", 1 / (128.0 - 64.0)), what)
@@ -218,6 +219,8 @@ class State:
     server_spawn_config: bool = False
     spectator_fast: Optional[bool] = None
     vehicle_old: bool = False       # version 1 in (vehicle is False): building updates it
+    old_2gb: Optional[bool] = None  # the withdrawn '2 GB' patch's four values (note 04)
+    stamp: int = 0                  # the exe's build stamp
 
     @property
     def known(self) -> bool:
@@ -248,7 +251,8 @@ def state_of(exe_path: str, data: bytes) -> State:
                  grass=grass, spectator_room=spectator_room(img), grass_room=grass_room(img),
                  server_spectator_chat=img.is_(0x5137C7, bytes.fromhex("e9")),
                  server_spawn_config=img.is_(0x516BBA, bytes.fromhex("e8")),
-                 spectator_fast=_two_way(img, _SPEC_FAST_VA, _SPEC_FAST_OFF, _SPEC_FAST_ON))
+                 spectator_fast=_two_way(img, _SPEC_FAST_VA, _SPEC_FAST_OFF, _SPEC_FAST_ON),
+                 old_2gb=sp.old_2gb_patch(img.as_exe()), stamp=img.stamp)
 
 
 def read_state(exe_path: str) -> State:
@@ -256,7 +260,7 @@ def read_state(exe_path: str) -> State:
         with open(exe_path, "rb") as handle:
             data = handle.read()
     except OSError as exc:
-        raise PatchError(f"Could not read the exe ({exc}).") from None
+        raise PatchError(f"Could not read the exe: {sp.os_reason(exc)}.") from None
     return state_of(exe_path, data)
 
 
@@ -282,6 +286,7 @@ class Choice:
     vehicle: bool = True
     spectator: bool = True
     grass: bool = False                # off unless the player wants it (Dale)
+    revert_2gb: bool = False           # only on request (see the For Dale list, 2026-12-15)
 
 
 def default_choice(state: State) -> Choice:
@@ -327,6 +332,9 @@ def plan_exe(data: bytes, state: State, choice: Choice) -> tuple:
     elif not choice.grass and state.grass:
         _remove_grass(img)
         changed.append("Longer grass removed")
+    if choice.revert_2gb and state.old_2gb:
+        _revert_old_2gb(img)
+        changed.append(OLD_2GB_WORDS)
     return bytes(img.data), changed
 
 
@@ -339,15 +347,17 @@ def build(exe_path: str, choice: Choice) -> Result:
     if not changed:
         raise PatchError("This exe already has everything ticked here - nothing to build.")
     copy_name, backup_name = out_names(exe_path)
-    out = os.path.join(os.path.dirname(exe_path), copy_name)
+    folder = os.path.dirname(exe_path)
+    out = os.path.join(folder, copy_name)
     try:
         _write(out, new)
     except OSError as exc:
-        raise PatchError(f"Could not write into the game folder ({exc}). "
-                         "Run WolfRAT as administrator if the game is under Program Files.") from None
+        raise PatchError(write_words(exc, copy_name, "game folder")) from None
     name = os.path.basename(exe_path)
+    # a second round must never rename over the first (true original) backup
+    # (review 2026-12-15, 01-server 11)
     steps = ["Close the game.",
-             f"Rename {name} to {backup_name} (your backup).",
+             backup_step(name, free_backup_name(folder, backup_name), backup_name),
              f"Rename {copy_name} to {name}.",
              "Start the game."]
     return Result(out, changed, steps)

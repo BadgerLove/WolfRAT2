@@ -351,6 +351,9 @@ class AutoBalancePanel(QWidget):
             return "Paused - map vote running."
         sides = teams(self._players)
         score = f"{TEAM_NAMES[1]} {len(sides[1])} v {TEAM_NAMES[2]} {len(sides[2])}"
+        if manual_mode.quiet():
+            # 06-settings M5: the panel never moves anyone in Manual mode
+            return f"Held: Manual mode ({score}). Nobody is moved until you pick Full."
         rating = self._rating_text()
         state = self.balancer.state
         skill = self.balancer.why == "skill"

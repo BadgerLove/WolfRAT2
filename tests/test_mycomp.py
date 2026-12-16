@@ -134,10 +134,26 @@ def test_not_in_the_rows_yet():
     assert lc.mycomp_line(st, "newguy") == "newguy: no lag comp numbers yet"
 
 
-def test_partial_name_only_when_one_fits():
+def test_never_another_players_numbers():
+    """Review 2026-12-15, Server 50: a player who had just joined (no row
+    yet) and whose name was part of exactly one other name got that player's
+    numbers.  Only the same name counts now."""
     st = _state(("FMJ-BadgerLove", 142, 212, 48, 39), ("FMJ-Elk", 90, 160, 2, 2))
-    assert lc.mycomp_line(st, "badger").startswith("FMJ-BadgerLove P142")
+    assert lc.mycomp_line(st, "badger") == "badger: no lag comp numbers yet"
     assert lc.mycomp_line(st, "fmj") == "fmj: no lag comp numbers yet"
+    assert lc.mycomp_line(st, "Elk") == "Elk: no lag comp numbers yet"
+    assert lc.mycomp_line(st, "fmj-badgerlove").startswith("FMJ-BadgerLove P142")
+
+
+def test_the_same_name_with_colour_tags_is_the_same_player():
+    st = _state(("<c33CCFF>Vex</>", 142, 212, 48, 39))
+    # Shown without its tags: a name cut to fit could cut a tag in half.
+    assert lc.mycomp_line(st, "Vex").startswith("Vex P142")
+    assert lc.mycomp_line(st, " vex ").startswith("Vex P142")
+    long = _state(("<c33CCFF>" + "A" * 31, 142, 212, 1234, 1000))
+    assert lc.mycomp_line(long, "A" * 31, 40) == "A" * 12 + " P142 R212 1234h +234 (+23%)"
+    assert lc.find_player_stats(st.stats, "") is None
+    assert lc.find_player_stats(st.stats, "   ") is None
 
 
 def test_stock_chat_limit_falls_back_to_the_short_form():

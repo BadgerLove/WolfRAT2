@@ -637,10 +637,12 @@ class PlayerTuner:
                 f"{_whole(*up)[0]} for +{PT_SPREAD_MS}, +{PT_SPREAD_MS} hit {_hit_text(*up)}.")
             lines.append(f"A move needs {PT_MIN_SHOTS} or more such shots with "
                          f"{PT_MIN_WIN_PCT} % or more.")
+            # Both rules, so a player past 150 who does not move does not look
+            # stuck (review 2026-12-15, Server 51).
             lines.append(
                 f"Scores: lower {entry.down:.1f} of {CUSUM_DOWN_H}, higher {entry.up:.1f} of "
-                f"{CUSUM_UP_H}; {entry.since_move} of {PT_MIN_BETWEEN} disagreeing shots "
-                f"before a move.")
+                f"{CUSUM_UP_H}; {entry.since_move} disagreeing shots since the last move "
+                f"(at least {PT_MIN_BETWEEN} between two moves, and the rule above as well).")
             if entry.top_seconds:
                 lines.append(f"At the top limit for {int(entry.top_seconds // 60)} min.")
             for m in reversed(entry.moves[-3:]):

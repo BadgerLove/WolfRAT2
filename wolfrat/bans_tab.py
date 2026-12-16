@@ -465,14 +465,21 @@ class BansTab(QWidget):
         self.idle_cfg.enabled = self.idle_cb.isChecked()
         self.idle_cfg.minutes = self.idle_minutes.value()
         self.idle_cfg.exempt_mods = self.idle_mods_cb.isChecked()
-        if not self.idle_cfg.enabled:
-            self.idle_status.setText("Off. The 'Idle' column on the Ban list page still shows how long since each player moved.")
-        else:
-            self.idle_status.setText(f"On - warning at {self.idle_cfg.minutes - 1} min, kick at {self.idle_cfg.minutes} min"
-                                     if self.idle_cfg.minutes > 1 else "On - warning straight away, kick at 1 min")
+        self.refresh_idle_status()
         if not self._loading_idle:
             self._dirty = True
             self.save()
+
+    def refresh_idle_status(self) -> None:
+        """The Idle kick line; '(held: Manual mode)' while quiet (06-settings M5)."""
+        if not self.idle_cfg.enabled:
+            self.idle_status.setText("Off. The 'Idle' column on the Ban list page still shows how long since each player moved.")
+            return
+        text = (f"On - warning at {self.idle_cfg.minutes - 1} min, kick at {self.idle_cfg.minutes} min"
+                if self.idle_cfg.minutes > 1 else "On - warning straight away, kick at 1 min")
+        if manual_mode.quiet():
+            text += " (held: Manual mode, nobody is warned or kicked)"
+        self.idle_status.setText(text)
 
     def _idle_exempt(self) -> set:
         names = {e.value.lower() for e in self.bans.whitelist if e.kind == KIND_NAME}
@@ -485,7 +492,14 @@ class BansTab(QWidget):
 
     def _idle_tick(self, now: float) -> None:
         if manual_mode.quiet():
+            self._idle_held = True
             return
+        if getattr(self, "_idle_held", False):
+            # Back in Full after Manual mode (06 M2): the clocks stood still
+            # while held, so start everyone fresh - a player who stood still
+            # the whole time gets his warning first, not an instant kick.
+            self._idle_held = False
+            self.idle.reset()
         for event in self.idle.tick(self.idle_cfg, self._online, self._positions, self._idle_exempt(), now):
             if event.kind == "warn":
                 self.log(f"Idle warning to {event.name} ({event.idle_seconds // 60} min without moving)")
@@ -995,7 +1009,8 @@ class BansTab(QWidget):
         if added:
             self.enforcer.note_punted(name, self.ip_of(name), self._clock())
             try:
-                self._punt(player, f"Banned: {self.online_reason.text().strip() or name}")
+                with manual_mode.by_hand():      # the admin's click: works in Manual mode
+                    self._punt(player, f"Banned: {self.online_reason.text().strip() or name}")
             except Exception as exc:
                 self.log(f"Punt failed for {name}: {exc}")
 

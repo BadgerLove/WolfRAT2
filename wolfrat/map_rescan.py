@@ -27,6 +27,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Optional
 
+from .map_names import MAX_FILE_NAME   # the one shared limit (31)
+
 DLL_NAME = "wolfrat_maprescan.dll"
 LOADED_PREFIX = "wolfrat_maprescan_"
 EXPORT_NAME = b"WolfRatMapRescan"
@@ -35,7 +37,6 @@ VERSION = 1
 
 SITE = 0x5268F1                 # call CAdminServer_ProcessFrame in Game_ProcessMainFrame
 ADMIN_PUMP = 0x406F50
-MAX_FILE_NAME = 31              # 32 or more crashes the server as the map loads
 MISSION_EXTENSIONS = (".bms", ".npj", ".npz")
 NAMES, NAME_SHOW = 16, 64
 
@@ -125,22 +126,36 @@ _bundled_bytes: Optional[bytes] = None    # read once: the temp folder can vanis
 
 
 def materialize_dll(data_dir: str) -> tuple[str, str]:
-    """Copy the bundled helper to data_dir/wolfrat_maprescan_<sha8>.dll."""
+    """Copy the bundled helper to data_dir/wolfrat_maprescan_<sha8>.dll.
+
+    A copy Windows refuses (an antivirus, a folder WolfRAT may not write to)
+    is a MapRescanError in plain words, not a raw PermissionError (review
+    2026-12-15, Server 1)."""
     global _bundled_bytes
     if _bundled_bytes is None:
         src = bundled_dll_path()
         if not src:
             raise MapRescanError("WolfRAT's map rescan helper is missing from this build.")
-        with open(src, "rb") as fh:
-            _bundled_bytes = fh.read()
+        try:
+            with open(src, "rb") as fh:
+                _bundled_bytes = fh.read()
+        except OSError as exc:
+            raise MapRescanError("WolfRAT could not read its own map rescan helper "
+                                 f"({exc.strerror or exc}).") from exc
     name = LOADED_PREFIX + hashlib.sha256(_bundled_bytes).hexdigest()[:8] + ".dll"
     dest = os.path.join(data_dir, name)
-    if not os.path.exists(dest):
-        os.makedirs(data_dir, exist_ok=True)
-        tmp = dest + ".tmp"
-        with open(tmp, "wb") as fh:
-            fh.write(_bundled_bytes)
-        os.replace(tmp, dest)
+    try:
+        if not os.path.exists(dest):
+            os.makedirs(data_dir, exist_ok=True)
+            tmp = dest + ".tmp"
+            with open(tmp, "wb") as fh:
+                fh.write(_bundled_bytes)
+            os.replace(tmp, dest)
+    except OSError as exc:
+        raise MapRescanError(
+            f"Not rescanned: Windows would not let WolfRAT write {name} into its folder "
+            f"({exc.strerror or exc}). An antivirus may have blocked it; allow that file, "
+            "or the WolfRAT folder, and try again.") from exc
     return dest, name
 
 

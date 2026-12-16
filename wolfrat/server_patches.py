@@ -42,6 +42,12 @@ class Finding:
     short: str = ""     # the headline's words, e.g. "125 Hz"
 
 
+# The build stamp (PE TimeDateStamp) of Joint Ops 1.7.5.7: every exe copy on the
+# FMJ box carries it, the Steam copy too (review 2026-12-15, 13 copies).
+BUILD_STAMP_1757 = 0x4A692D23
+CUT_SHORT = "the file is cut short - a broken download or an interrupted copy?"
+
+
 class Exe:
     """Byte reads by virtual address, from the PE section table."""
 
@@ -50,6 +56,7 @@ class Exe:
         pe = struct.unpack_from("<I", data, 0x3C)[0]
         if data[pe:pe + 4] != b"PE\0\0":
             raise ValueError("not a Windows exe")
+        self.stamp = struct.unpack_from("<I", data, pe + 8)[0]
         count = struct.unpack_from("<H", data, pe + 6)[0]
         first = pe + 24 + struct.unpack_from("<H", data, pe + 20)[0]
         base = struct.unpack_from("<I", data, pe + 24 + 28)[0]
@@ -57,6 +64,10 @@ class Exe:
         self._sections = []
         for i in range(count):
             vs, va, rs, ro = struct.unpack_from("<IIII", data, first + i * 40 + 8)
+            if ro + rs > len(data):
+                # review 2026-12-15 (01-server 36): a cut-short exe raised IndexError /
+                # ValueError deep in the checks; every real copy's sections fit the file.
+                raise ValueError(CUT_SHORT)
             self._sections.append((base + va, max(vs, rs), ro, rs))
 
     def read(self, va: int, size: int) -> Optional[bytes]:
@@ -65,7 +76,8 @@ class Exe:
                 rel = va - start
                 if rel + size > raw_size:
                     return None
-                return self.data[raw_off + rel: raw_off + rel + size]
+                data = self.data[raw_off + rel: raw_off + rel + size]
+                return data if len(data) == size else None
         return None
 
     def is_(self, va: int, hex_bytes: str) -> bool:
@@ -96,8 +108,16 @@ def read_cfg(folder: str) -> dict:
 def _cfg_int(cfg: dict, key: str) -> Optional[int]:
     try:
         return int(float(cfg[key]))
-    except (KeyError, ValueError):
+    except (KeyError, ValueError, OverflowError, TypeError):
         return None
+
+
+def cfg_not_a_number(cfg: dict, key: str) -> str:
+    """The line's text when game.cfg has the key but not a usable number
+    ('seven', 'inf'); '' when it is a number or not there at all."""
+    if key in cfg and _cfg_int(cfg, key) is None:
+        return cfg[key]
+    return ""
 
 
 def _live(read: Optional[LiveRead], va: int, size: int) -> Optional[bytes]:
@@ -214,21 +234,41 @@ def hole_skip(exe: Exe) -> Optional[bool]:
         return False
     if hook[0] == 0xE9:
         target = 0x626954 + 5 + struct.unpack("<i", hook[1:5])[0]
-        return 0x794000 <= target < 0x795000
+        # A jump anywhere else is someone else's code (review 2026-12-15, 01-server 32):
+        # "cannot tell", never "MISSING".
+        return True if 0x794000 <= target < 0x795000 else None
     return None
+
+
+# The setting is one branch of NapiNPServer_GetSendHoldoffTicks @0x4C4AB0 (kong.c):
+# a game hosted in LAN mode takes its rate from lanmode in game.cfg, NovaWorld mode
+# uses 12, and only the other network modes use this byte (review 2026-12-15,
+# 01-server 15).  Which mode the running server is in is not read (it lives on a
+# per-session struct, not at a fixed address), so the row says so.
+SPEED_SCOPE = "Not used when the server is hosted as a LAN or NovaWorld game (those set their own rate)."
+
+
+def _speed_words(byte: Optional[bytes]) -> Optional[str]:
+    """'125 Hz' etc.; a value read but with no name is said as it is
+    (review 2026-12-15, 01-server 33), never swapped for the file's."""
+    if byte is None:
+        return None
+    hz = RATES.get(byte[0])
+    return SPEED_WORDS[hz] if hz else f"Unknown (send hold-off {byte[0]})"
 
 
 def check_speed(exe: Exe, live: Optional[LiveRead] = None) -> Finding:
     """Always one of 32 / 64 / 125 Hz or Unknown (Dale 2026-09-27)."""
     doc = DOCS + "07-packet-send-rate.md"
-    byte = _live(live, SPEED_VA, 1)
-    now = RATES.get(byte[0]) if byte else None
-    on_disk = server_speed(exe)
-    detail, hz = _now_and_next(SPEED_WORDS.get(now), SPEED_WORDS.get(on_disk))
+    now = _speed_words(_live(live, SPEED_VA, 1))
+    on_disk = SPEED_WORDS.get(server_speed(exe))
+    detail, hz = _now_and_next(now, on_disk)
     if hz is None:
         return Finding("speed", "Server speed", UNKNOWN, "Unknown.", doc, "Unknown Hz")
+    if hz.startswith("Unknown"):
+        return Finding("speed", "Server speed", INFO, detail + ".", doc, "Unknown Hz")
     level = GOOD if hz == SPEED_WORDS[125] else INFO
-    return Finding("speed", "Server speed", level, detail + ".", doc, hz.split(" (")[0])
+    return Finding("speed", "Server speed", level, f"{detail}. {SPEED_SCOPE}", doc, hz.split(" (")[0])
 
 
 # Spaghetti's cave has two settings: queued packets before a skip, and how far
@@ -260,10 +300,14 @@ _RESEND_LOG = re.compile(r"NetResend: StaleHeadGuard (\d+), ResendDedup (\d+), N
 
 def smart_resend_hooks(exe: Exe, live: Optional[LiveRead]) -> Optional[bool]:
     """True = the running server has the Smart Resend hooks, False = it has not,
-    None = WolfRAT cannot read the running server."""
-    if _live(live, RESEND_CALL_VA, 5) is None:
+    None = WolfRAT cannot read the running server.
+
+    Only the walk hook counts (review 2026-12-15, 01-server 23): the stale-head
+    guard lives there, and a foreign hook at one of the two call sites alone is
+    not Smart Resend."""
+    if _live(live, RESEND_WALK_VA, 5) is None:
         return None
-    return any(_hooked(exe, live, va) for va in (RESEND_CALL_VA, RESEND_NACK_VA, RESEND_WALK_VA))
+    return _hooked(exe, live, RESEND_WALK_VA)
 
 
 def smart_resend_settings(folder: str) -> Optional[tuple]:
@@ -280,12 +324,11 @@ def smart_resend_settings(folder: str) -> Optional[tuple]:
 def check_smart_resend(exe: Exe, folder: str = "", live: Optional[LiveRead] = None) -> Optional[Finding]:
     """None when WolfRAT has no running server to look at (the hooks only exist there)."""
     hooks = smart_resend_hooks(exe, live)
-    if hooks is None:
+    if not hooks:
+        # No row at all on a server without it (review 2026-12-15, 01-server 47):
+        # a retail owner has nothing to do with a TAC network patch.
         return None
     title = "Smart Resend (JOTAC network patch)"
-    if not hooks:
-        return Finding("smart_resend", title, INFO,
-                       "Not in: lost packets are left to the game (and hole-skip, if it is in).")
     settings = smart_resend_settings(folder) if folder else None
     if settings and not settings[0]:
         return Finding("smart_resend", title, WARN,
@@ -315,7 +358,9 @@ def _live_hole_settings(exe: Exe, live: Optional[LiveRead]) -> Optional[tuple]:
 def check_hole_skip(exe: Exe, live: Optional[LiveRead] = None, resend: Optional[bool] = None) -> Finding:
     """Dale 2026-09-27: 64 Hz does not work without it, 125 Hz needs the 125 version.
     Dale 2026-11-22: Smart Resend replaced it - with Smart Resend in, hole-skip is
-    not needed and must never show red."""
+    not needed and must never show red.  ``resend`` is True only when the Smart
+    Resend row is green (its guard on): with the guard off this row judges
+    hole-skip on its own (review 2026-12-15, 01-server 23)."""
     state = hole_skip(exe)
     hz = server_speed(exe)
     doc = DOCS + "09-nwu-hole-skip.md"
@@ -393,18 +438,32 @@ def check_fps(exe: Exe, cfg: dict, live: Optional[LiveRead] = None) -> Finding:
     fps = live_fps(live)
     if fps is None or found.level == UNKNOWN:
         return found
+    # The figure is in live_stamp, so the page re-checks when it changes and "now"
+    # stays true (review 2026-12-15, 01-server 33).
     return Finding(found.key, found.title, found.level,
                    found.detail.rstrip(".") + f". The server runs at about {fps} FPS now.", found.doc)
+
+
+def fps_lock_needs_line(cfg: dict) -> bool:
+    """With the frame rate lock in, game.cfg's lock_framerate is missing, not a
+    number, 0 or 1: the server runs flat out on one CPU core.  8, 16 and the
+    rest are real settings (patch 11's table) and are left alone."""
+    lock = _cfg_int(cfg, "lock_framerate")
+    return lock is None or lock <= 1
 
 
 def _check_fps(exe: Exe, cfg: dict) -> Finding:
     doc = DOCS + "11-fps-lock-125.md"
     title = "Frame rate lock"
     lock = _cfg_int(cfg, "lock_framerate")
+    odd = cfg_not_a_number(cfg, "lock_framerate")
     unlimited = exe.is_(0x52B8B0, "9090909090909090")
     if all(exe.is_(va, b) for va, b in _FPS_ON) and not unlimited:
         # The lock reads lock_framerate as milliseconds: missing, 0 or 1 = the
         # server runs flat out and keeps one CPU core at 100% (Dale 2026-09-27).
+        if odd:
+            return Finding("fps", title, WARN, f"Patched, but lock_framerate = {odd} in game.cfg is not "
+                           "a number WolfRAT can read. Set lock_framerate = 7 (~125 FPS).", doc)
         if lock is None:
             return Finding("fps", title, WARN, "Patched, but game.cfg has no lock_framerate line: one CPU "
                            "core runs at 100%. Set lock_framerate = 7 (~125 FPS).", doc)
@@ -434,6 +493,17 @@ ARENA = {0x0C000000: "192 MB (the game's normal)", 0x20000000: "512 MB", 0x40000
 _HOOK_ARENA = re.compile(rb"\xc7\x85..\xff\xff(....)\xc7\x44\x24\x10\1", re.S)
 
 
+def arena_matches(data: bytes) -> list:
+    """The instruction pairs in a hook DLL that hold a real mission memory size
+    (ARENA).  One = WolfRAT knows where the DLL sets it."""
+    return [m for m in _HOOK_ARENA.finditer(data) if struct.unpack("<I", m.group(1))[0] in ARENA]
+
+
+def arena_in_dll(data: bytes) -> Optional[int]:
+    sizes = {struct.unpack("<I", m.group(1))[0] for m in arena_matches(data)}
+    return sizes.pop() if len(sizes) == 1 else None
+
+
 def hook_arena(folder: str) -> Optional[int]:
     """The mission memory binkw32.dll sets when the server starts, None if it sets none."""
     try:
@@ -441,8 +511,29 @@ def hook_arena(folder: str) -> Optional[int]:
             data = handle.read()
     except OSError:
         return None
-    sizes = {struct.unpack("<I", m.group(1))[0] for m in _HOOK_ARENA.finditer(data)} & set(ARENA)
-    return sizes.pop() if len(sizes) == 1 else None
+    return arena_in_dll(data)
+
+
+# onHook's arena hook names itself in its log text ("FATAL: Could not find FastMem
+# Arena via pattern scan!", onhook hooks.c), and a proxy binkw32.dll loads the real
+# one renamed binkw32_.dll (bink_proxy.c).  Every onHook build on the FMJ box has
+# the text, the real Bink DLL has neither (review 2026-12-15, 01-server 2).
+_HOOK_TEXT = b"FastMem Arena"
+
+
+def hook_dll_present(folder: str) -> bool:
+    """A hook DLL (onHook or a build of it) sits in the server folder.  It scans
+    the exe for the game's own 192 MB at start-up and refuses to start the server
+    if the exe's value was changed (public note 04, 'onHook users')."""
+    if not folder:
+        return False
+    if os.path.exists(os.path.join(folder, "binkw32_.dll")):
+        return True
+    try:
+        with open(os.path.join(folder, "binkw32.dll"), "rb") as handle:
+            return _HOOK_TEXT in handle.read()
+    except OSError:
+        return False
 
 
 def check_memory(exe: Exe, folder: str = "", live: Optional[LiveRead] = None) -> Finding:
@@ -454,7 +545,10 @@ def check_memory(exe: Exe, folder: str = "", live: Optional[LiveRead] = None) ->
     now = struct.unpack("<I", raw)[0] if raw else None
     raw = exe.read(ARENA_VA, 4)
     on_disk = (folder and hook_arena(folder)) or (struct.unpack("<I", raw)[0] if raw else None)
-    detail, size = _now_and_next(ARENA.get(now), ARENA.get(on_disk))
+    # A size read from the running server but without a name is said as it is
+    # (review 2026-12-15, 01-server 33); 0 = not set yet, the files answer.
+    now_words = ARENA.get(now) or (f"{now / 0x100000:g} MB" if now else None)
+    detail, size = _now_and_next(now_words, ARENA.get(on_disk))
     if size is None:
         return Finding("memory", title, UNKNOWN, "Unknown.", doc, "Unknown memory")
     short = size.split(" (")[0]
@@ -465,6 +559,38 @@ def check_memory(exe: Exe, folder: str = "", live: Optional[LiveRead] = None) ->
     return Finding("memory", title, level, detail + ".", doc, short)
 
 
+# The withdrawn first version of patch 04 ("2 GB memory") raised four values that
+# are not memory at all: a D3DX shader flag, an event-trigger constant, a camera
+# angle clamp and a minimap colour.  Public note 04 / scripts/revert_memory_2gb.py:
+# each holds 0x80000000 after it and 0x20000000 in retail 1.7.5.7.
+OLD_2GB_SITES = (0x69813B, 0x453CC6, 0x4DE56E, 0x5D1332)
+OLD_2GB_ON, OLD_2GB_OFF = bytes.fromhex("00000080"), bytes.fromhex("00000020")
+
+
+def old_2gb_patch(exe: Exe) -> Optional[bool]:
+    """True = all four old values are there (the revert can run), False = all four
+    are retail, None = anything else (WolfRAT leaves them alone)."""
+    found = [exe.read(va, 4) for va in OLD_2GB_SITES]
+    if all(v == OLD_2GB_ON for v in found):
+        return True
+    if all(v == OLD_2GB_OFF for v in found):
+        return False
+    return None
+
+
+OLD_2GB_WORDS = ("This exe still carries the old, withdrawn '2 GB' patch: four values it changed are "
+                 "not memory at all (a shader flag, an event value, a camera angle limit, a minimap "
+                 "colour). The real memory setting is separate.")
+
+
+def check_old_2gb(exe: Exe) -> Optional[Finding]:
+    """A row only when the old values are there (review 2026-12-15, 01-server 26)."""
+    if not old_2gb_patch(exe):
+        return None
+    return Finding("old_2gb", "Old '2 GB' patch", INFO,
+                   OLD_2GB_WORDS + " The Server patcher can put them back.", DOCS + "04-memory-2gb.md")
+
+
 def check_laa(exe: Exe) -> Finding:
     doc = DOCS + "05-large-address-aware.md"
     if exe.characteristics & 0x20:
@@ -473,6 +599,55 @@ def check_laa(exe: Exe) -> Finding:
 
 
 SPAWN_VA = 0x516BBA
+
+# Patch 12 (spawn protection from game.cfg), public note 12: the six stores call a
+# stub, the stub calls GET, GET reads the seconds game.cfg's e_spawn_protection
+# put in the global at 0x2550844 (a repurposed int key) and turns them into ticks.
+SPAWN_GLOBAL, SPAWN_GET, SPAWN_STUB = 0x2550844, 0x726015, 0x7472C9
+SPAWN_STORE = {"eax": "89b824010000", "ecx": "89b924010000", "edx": "89ba24010000"}
+
+
+def _rel32(src: int, dst: int, length: int = 5) -> bytes:
+    return struct.pack("<i", dst - (src + length))
+
+
+def spawn12_code() -> tuple:
+    """(GET routine, {register: (address, stub)}) exactly as patch 12 writes them."""
+    get = (bytes.fromhex("6b3d") + struct.pack("<I", SPAWN_GLOBAL) + bytes([62])
+           + bytes.fromhex("85ff7f05") + b"\xbf" + struct.pack("<I", 620) + b"\xc3")
+    stubs, at = {}, SPAWN_STUB
+    for reg in ("eax", "ecx", "edx"):
+        stub = b"\x57\xe8" + _rel32(at + 1, SPAWN_GET) + bytes.fromhex(SPAWN_STORE[reg]) + b"\x5f\xc3"
+        stubs[reg] = (at, stub)
+        at += len(stub)
+    return get, stubs
+
+
+def spawn_config_in(exe: Exe) -> Optional[bool]:
+    """True = patch 12 is in (the call at the first site AND the code it runs),
+    False = the stock store, None = anything else.  One byte used to decide
+    (review 2026-12-15, 01-server 31)."""
+    site = exe.read(SPAWN_VA, 10)
+    if site is None:
+        return None
+    if site[:6] == bytes.fromhex("c78124010000"):
+        return False
+    get, stubs = spawn12_code()
+    at, stub = stubs["ecx"]                       # the first site stores through ecx
+    if (site == b"\xe8" + _rel32(SPAWN_VA, at) + b"\x90" * 5 and exe.read(at, len(stub)) == stub
+            and exe.read(SPAWN_GET, len(get)) == get):
+        return True
+    return None
+
+
+def spawn_live_seconds(live: Optional[LiveRead]) -> Optional[int]:
+    """The e_spawn_protection seconds the running server loaded (patch 12's global)."""
+    raw = _live(live, SPAWN_GLOBAL, 4)
+    return struct.unpack("<i", raw)[0] if raw else None
+
+
+def _spawn_words(secs: Optional[int]) -> str:
+    return f"{secs} seconds" if secs and secs > 0 else "not set (the game's normal ~10 s)"
 
 
 def spawn_live_ticks(live: Optional[LiveRead]) -> Optional[int]:
@@ -490,9 +665,17 @@ def check_spawn(exe: Exe, cfg: dict, live: Optional[LiveRead] = None) -> Finding
     title = "Spawn protection"
     if site is None:
         return Finding("spawn", title, UNKNOWN, "Cannot tell on this build.", DOCS + "03-spawn-protection.md")
-    if site[0] == 0xE8:
+    if spawn_config_in(exe):
         secs = _cfg_int(cfg, "e_spawn_protection")
         doc = DOCS + "12-spawn-protection-config.md"
+        # game.cfg is read at start-up: an edit counts after a restart, so say what the
+        # running server loaded when it differs (review 2026-12-15, 01-server 43).
+        loaded = spawn_live_seconds(live)
+        set_now = secs if secs and secs > 0 else 0
+        if loaded is not None and max(loaded, 0) != set_now:
+            return Finding("spawn", title, GOOD if loaded > 0 else INFO,
+                           f"Set in game.cfg: {_spawn_words(loaded)} now - {_spawn_words(secs)} after "
+                           "the next server restart.", doc)
         if not secs or secs <= 0:
             return Finding("spawn", title, INFO, "Set in game.cfg (e_spawn_protection), not set: the game's normal ~10 s.", doc)
         return Finding("spawn", title, GOOD, f"Set in game.cfg: e_spawn_protection = {secs} seconds.", doc)
@@ -510,30 +693,76 @@ def check_spawn(exe: Exe, cfg: dict, live: Optional[LiveRead] = None) -> Finding
 
 
 SPECTATOR_VA = 0x5137C7
+SPECTATOR_STOCK = bytes.fromhex("80bed788010000740d833d28194c02000f8488090000")
+# Patch 14 S (public note 14): the chat gate jumps to stubs at 0x7BFA20.
+SPEC_CAVE = 0x7BFA20
+SPEC_STUBS = bytes.fromhex(
+    "80bed7880100007439833d28194c0200753083bc243c050000017c2b8a073c0174163c0275218b0685c0"
+    "741b8a8062010000fec83c01760fc705f0fc7b0001000000e9763dd5ffe9f946d5ff00000000"
+    "833df0fc7b00007405c644240cff8b44240855e91d4dd4ff0000000000000000"
+    "833df0fc7b00007405c6442404ff0fb6442404e96dbec6ff0000000000000000"
+    "c705f0fc7b00000000005f31e1e8b9affaffe9ae46d5ff"
+)
+assert len(SPEC_STUBS) == 0xA7
+SPECTATOR_ON = (b"\xe9" + _rel32(SPECTATOR_VA, SPEC_CAVE)).ljust(22, b"\x90")
+
+
+def spectator_chat(exe: Exe) -> Optional[bool]:
+    """True = patch 14 S in (the gate's jump AND its stubs), False = the stock gate
+    (first byte 0x80, as before), None = anything else (review 2026-12-15, 01-server 31)."""
+    site = exe.read(SPECTATOR_VA, 22)
+    if site is None:
+        return None
+    if site == SPECTATOR_ON and exe.read(SPEC_CAVE, len(SPEC_STUBS)) == SPEC_STUBS:
+        return True
+    if site[:1] == b"\x80":
+        return False
+    return None
 
 
 def check_spectator(exe: Exe, live: Optional[LiveRead] = None) -> Finding:
     doc = DOCS + "14-spectator-chat-server.md"
-    first = exe.read(SPECTATOR_VA, 1)
-    if first == b"\xe9":
+    state = spectator_chat(exe)
+    if state:
         return Finding("spectator", "Spectator chat", GOOD, "In. Spectators' chat reaches the players.", doc)
-    if first == b"\x80" and _hooked(exe, live, SPECTATOR_VA):
+    if state is False and _hooked(exe, live, SPECTATOR_VA):
         # onHook's SpectatorHost ("chat gate @0x5137C7"): its own version, not patch 14's cave
-        return Finding("spectator", "Spectator chat", GOOD, "In (onHook's version, added when the "
-                       "server starts). Spectators' chat reaches the players.", doc)
-    if first == b"\x80":
+        return Finding("spectator", "Spectator chat", GOOD, "In (the server's hook DLL adds its own "
+                       "version when the server starts). Spectators' chat reaches the players.", doc)
+    if state is False:
         return Finding("spectator", "Spectator chat", INFO, "Not in (optional).", doc)
     return Finding("spectator", "Spectator chat", UNKNOWN, "Cannot tell on this build.", doc)
 
 
+# Patch 15 (public note 15): two calls into a flood check and a colour strip in the
+# zero tail of `_text`, and the send's buffer push.
+CHAT_FLOOD = bytes.fromhex(
+    "56538b74240c89f1803900740341ebf829f183f9777604c646770031db83f93b76058a5e3b"
+    "b70156e83392cdff83c40484ff7403885e3b5b5ec3"
+)
+CHAT_STRIP = bytes.fromhex(
+    "56578b442410506800fe7b00e89f86cdff83c408be00fe7b008b7c240cb93f0000008a0688"
+    "0784c0740846474975f3c607005f5ec3"
+)
+assert len(CHAT_FLOOD) == 58 and len(CHAT_STRIP) == 53
+CHAT_FLOOD_VA, CHAT_STRIP_VA, CHAT_SEND_VA = 0x7BFD00, 0x7BFD40, 0x49A9DC
+CHAT_PLAIN, CHAT_COLOUR = bytes.fromhex("6800fe7b00"), bytes.fromhex("5690909090")
+
+
 def long_chat(exe: Exe) -> Optional[str]:
-    """'colour', 'plain', 'off' or None (cannot tell)."""
+    """'colour', 'plain', 'off' or None (cannot tell).  'plain' / 'colour' only when
+    both calls, both code blocks and the send bytes are patch 15's own (review
+    2026-12-15, 01-server 31: anything but the colour bytes used to read 'plain')."""
     state = _two_way(exe, 0x49A93B, "e820e6ffff", "e8c0533200")
     if state is None:
         return None
     if not state:
         return "off"
-    return "colour" if exe.is_(0x49A9DC, "5690909090") else "plain"
+    if not (exe.is_(0x49A971, "e8ca533200") and exe.read(CHAT_FLOOD_VA, len(CHAT_FLOOD)) == CHAT_FLOOD
+            and exe.read(CHAT_STRIP_VA, len(CHAT_STRIP)) == CHAT_STRIP):
+        return None
+    send = exe.read(CHAT_SEND_VA, 5)
+    return "colour" if send == CHAT_COLOUR else "plain" if send == CHAT_PLAIN else None
 
 
 def check_long_chat(exe: Exe) -> Finding:
@@ -592,8 +821,8 @@ def check_keep(exe: Exe, device: str, live: Optional[LiveRead] = None) -> Findin
     if state:
         return Finding(key, title, GOOD, f"In. A player's {words} stay when they redeploy.", doc)
     if state is False and keep_by_hook(live):
-        return Finding(key, title, INFO, f"Not in the exe. The hook DLL (onHook) handles the redeploy "
-                       f"clean-up in this server, so its own setting decides about {words}.", doc)
+        return Finding(key, title, INFO, f"Not in the exe. The server's hook DLL handles the redeploy "
+                       f"clean-up, so its own setting decides about {words}.", doc)
     if state is False:
         return Finding(key, title, INFO, f"Not in (optional): {words} go when their owner redeploys.", doc)
     if exe.read(KEEP[device][0], 6) == bytes.fromhex(KEEP[device][1]):
@@ -661,7 +890,7 @@ def check_first_person(exe: Exe, cfg: dict, live: Optional[LiveRead] = None) -> 
     said = f"game.cfg: {FP_KEY} = {value if value is not None else '1 (not set)'}"
     state = first_person_driver(exe)
     if state or (state is False and first_person_by_hook(live)):
-        who = "In" if state else "In (the hook DLL, onHook, adds it at start-up)"
+        who = "In" if state else "In (the server's hook DLL adds it at start-up)"
         if locked:
             return Finding("first_person", title, GOOD,
                            f"{who}. {said}: players are locked to first person in vehicles.", doc)
@@ -716,7 +945,7 @@ def check_live_parachute(live: Optional[LiveRead]) -> Optional[Finding]:
                        "Not on (optional): the game's normal parachute. A live patch - "
                        "see the Live patches page.")
     return Finding("parachute", title, INFO,
-                   "Changed by something else in this server (onHook / TAC?) - WolfRAT leaves it alone.")
+                   "Changed by something else in this server (a hook DLL?) - WolfRAT leaves it alone.")
 
 
 def check_live_sharks(exe: Exe, live: Optional[LiveRead]) -> Optional[Finding]:
@@ -733,7 +962,7 @@ def check_live_sharks(exe: Exe, live: Optional[LiveRead]) -> Optional[Finding]:
         return Finding("sharks", title, GOOD,
                        f"{LIVE_MARK}: added by the Wildlife sharks. Gone when the server restarts.")
     if state == wildlife.KIN_ONHOOK:
-        return Finding("sharks", title, GOOD, "In (onHook).")
+        return Finding("sharks", title, GOOD, "In (added by the server's hook DLL).")
     if state == wildlife.KIN_RETAIL:
         return Finding("sharks", title, INFO,
                        "Not in (only needed for hunting sharks; the Wildlife page adds it live).")
@@ -759,7 +988,50 @@ def live_stamp(live: Optional[LiveRead]) -> tuple:
             _live(live, KEEP_DEPLOY_CALL, 5), _live(live, FP_SITE, 5),
             _live(live, KILL_LIST_VA, 3), _live(live, SPECTATOR_VA, 5),
             _live(live, RESEND_WALK_VA, 5), _live(live, RESEND_CALL_VA, 5),
-            _live(live, RESEND_NACK_VA, 5), _live(live, HOLE_REORDER_VA, 1))
+            _live(live, RESEND_NACK_VA, 5), _live(live, HOLE_REORDER_VA, 1),
+            # shown as "now" on the rows: a change must re-check (review 2026-12-15, 01-server 33, 43)
+            _live(live, FPS_AVG_VA, 4), _live(live, SPAWN_GLOBAL, 4))
+
+
+def os_reason(exc: OSError) -> str:
+    """A Windows file error in plain words, without Python's doubled backslashes
+    (review 2026-12-15, 01-server 59)."""
+    import errno
+    if isinstance(exc, FileNotFoundError):
+        return "the file is not there any more"
+    if isinstance(exc, PermissionError):
+        return "Windows refused access (the file is in use, or the folder needs administrator rights)"
+    if getattr(exc, "errno", None) == errno.ENOSPC or getattr(exc, "winerror", None) in (39, 112):
+        return "the disk is full"
+    return exc.strerror or str(exc)
+
+
+STEAM_COPY = ("This looks like a protected (Steam) copy of the Joint Ops 1.7.5.7 exe: its code is "
+              "scrambled on disk, so WolfRAT cannot read it. WolfRAT needs the plain 1.7.5.7 exe.")
+# The patcher's rename leaves the exe the server was started from under this name
+# while the new one waits as jointops.exe (Windows reports the renamed path).
+RENAMED_PREFIX = "jointops_before_wolfrat"
+
+
+def _next_start(exe_path: str, cfg: dict) -> Optional[Finding]:
+    """The server runs a file the Patcher steps renamed to the backup name, and a
+    different jointops.exe waits beside it: say what that one brings after a
+    restart (review 2026-12-15, 01-server 45)."""
+    if not os.path.basename(exe_path).lower().startswith(RENAMED_PREFIX):
+        return None
+    waiting = os.path.join(os.path.dirname(exe_path), "jointops.exe")
+    try:
+        with open(exe_path, "rb") as a, open(waiting, "rb") as b:
+            if a.read() == b.read():
+                return None
+    except OSError:
+        return None
+    after = check(waiting, None, cfg)
+    if not after.known:
+        return None
+    return Finding("next_start", "After the next server restart", INFO,
+                   f"The server is running {os.path.basename(exe_path)} (renamed while it ran). "
+                   f"jointops.exe beside it is different and starts next time: {after.headline}.")
 
 
 def check(exe_path: str, live: Optional[LiveRead] = None, cfg: Optional[dict] = None) -> Report:
@@ -770,12 +1042,23 @@ def check(exe_path: str, live: Optional[LiveRead] = None, cfg: Optional[dict] = 
     try:
         with open(exe_path, "rb") as handle:
             exe = Exe(handle.read())
-    except (OSError, ValueError, struct.error) as exc:
-        return Report(exe_path, False, (), f"Could not read the server exe ({exc}).")
+    except OSError as exc:
+        return Report(exe_path, False, (), f"Could not read the server exe: {os_reason(exc)}.")
+    except (ValueError, struct.error) as exc:
+        why = CUT_SHORT if str(exc) == CUT_SHORT else "it is not a Windows exe"
+        return Report(exe_path, False, (), f"Could not read the server exe: {why}.")
+    try:
+        return _check(exe, exe_path, live, cfg)
+    except (IndexError, ValueError, TypeError, OverflowError, struct.error) as exc:
+        # the promise above holds even for a file no check was written for
+        return Report(exe_path, False, (), f"Could not read the server exe ({type(exc).__name__}).")
+
+
+def _check(exe: Exe, exe_path: str, live: Optional[LiveRead], cfg: Optional[dict]) -> Report:
     folder = os.path.dirname(exe_path)
     cfg = read_cfg(folder) if cfg is None else cfg
     resend = check_smart_resend(exe, folder, live)
-    resend_on = resend is not None and resend.level in (GOOD, WARN)
+    resend_on = resend is not None and resend.level == GOOD
     findings = (
         check_admin_crash(exe, live), check_speed(exe, live),
         check_hole_skip(exe, live, resend_on)) + ((resend,) if resend else ()) + (
@@ -787,6 +1070,12 @@ def check(exe_path: str, live: Optional[LiveRead] = None, cfg: Optional[dict] = 
         check_first_person(exe, cfg, live),
     )
     known = sum(f.level != UNKNOWN for f in findings) >= 6
+    if not known:
+        # no rows under "not recognised": a lone confident row (Large Address Aware)
+        # read as a finding about a file WolfRAT does not know (review 2026-12-15, 01-server 46)
+        steam = exe.stamp == BUILD_STAMP_1757
+        return Report(exe_path, False, (), STEAM_COPY if steam else headline((), False))
+    findings += tuple(f for f in (check_old_2gb(exe), _next_start(exe_path, cfg)) if f)
     # what was written into the running server (shown only when WolfRAT can read it)
     findings += tuple(f for f in (check_live_parachute(live), check_live_sharks(exe, live)) if f)
     return Report(exe_path, known, findings, headline(findings, known))

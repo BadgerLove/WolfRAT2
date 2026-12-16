@@ -97,6 +97,10 @@ def wrap(head: tuple, words: Iterable[tuple], limit: int = LINE_LIMIT) -> list:
     """``head`` then the words, each ``(colour, text)``, as few lines as fit
     ``limit`` with the colour codes counted.  Words are never split; a colour
     code goes in only where the colour changes, and at the start of each line."""
+    return _wrap_all(head, words, limit)[:MAX_LINES]
+
+
+def _wrap_all(head: tuple, words: Iterable[tuple], limit: int = LINE_LIMIT) -> list:
     limit = max(30, min(int(limit), LINE_LIMIT))
     lines: list = []
     line, current = "", None
@@ -110,7 +114,28 @@ def wrap(head: tuple, words: Iterable[tuple], limit: int = LINE_LIMIT) -> list:
             line, current = candidate, colour
     if line:
         lines.append(line)
-    return lines[:MAX_LINES]
+    return lines
+
+
+def list_lines(names: Iterable[str], limit: int = LINE_LIMIT) -> list:
+    """The private answer to !list (review-1215 08 3.4: it used to be the
+    whole rotation in PUBLIC chat, 16 lines on our server).  The rotation,
+    numbered, in at most MAX_LINES helper lines; what does not fit is summed
+    up as '+N more'."""
+    names = [str(n) for n in names]
+    head = (HEADING, f"Rotation ({len(names)} maps):")
+
+    def words(k):
+        out = [(PLAYER_INFO, f"{i}.{n}") for i, n in enumerate(names[:k], 1)]
+        if k < len(names):
+            out.append((HEADING, f"+{len(names) - k} more"))
+        return out
+
+    for k in range(len(names), -1, -1):
+        lines = _wrap_all(head, words(k), limit)
+        if len(lines) <= MAX_LINES:
+            return lines
+    return _wrap_all(head, (), limit)[:MAX_LINES]
 
 
 def reply_lines(rank: Optional[mod_ranks.Rank], players: Iterable[str],

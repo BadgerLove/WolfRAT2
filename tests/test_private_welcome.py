@@ -54,7 +54,10 @@ def test_line_limits_count_colour_codes_and_a_16_letter_name():
     assert pw.line_problem(name_line) is None
     assert "with a 16-letter name" in pw.line_problem(name_line + "x")
     assert pw.line_problem("") is None and pw.line_problem("   ") is None
-    assert "can't show" in pw.line_problem("Welcome ☃")
+    # A character the game has no letter for no longer stops the line: it is
+    # made plain as it is sent, and the page says so (review 2026-12-15).
+    assert pw.line_problem("Welcome ☃") is None
+    assert pw.line_problem("Dale’s server") is None
 
 
 def test_render_puts_the_name_in_and_cuts_to_one_helper_line():

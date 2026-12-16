@@ -143,6 +143,10 @@ class WeatherTab(QWidget):
         self._memory = None
         self._held_end = None          # server_process.server_end() when the handle was opened
         self._writable = False
+        # Windows refused the writable handle but a read-only one worked
+        # (01-server 34b): the reason, and when the poll may ask again.
+        self._write_refused = ""
+        self._write_retry_at = 0.0
         self._schedule = weather.WeatherSchedule()
         self._timed = map_timeline.Runner("weather")   # the map's timed steps (Dynamic page)
         self._timed_weather = None                       # what they put in the schedule
@@ -491,13 +495,24 @@ class WeatherTab(QWidget):
         self._script_answer = None
         self._last_reading = None
 
-    def _ensure(self, writable: bool) -> Optional[weather.WeatherController]:
+    _WRITE_RETRY_S = 30.0
+
+    def _ensure(self, writable: bool, polling: bool = False) -> Optional[weather.WeatherController]:
         """Status polling only ever holds a read-only handle; the first real
-        action swaps it for one that can write."""
+        action swaps it for one that can write.
+
+        When Windows refuses the writable handle, the read-only one is kept
+        (01-server 34b): the memory pages (Weather, Patches, Live patches, the
+        link box) keep reading instead of all going dark.  A caller that asked
+        for write access then gets None; the poll asks again every 30 s, an
+        owner's button straight away."""
         if self._controller is not None and self._switched_server():
             self._detach()
         if self._controller is not None and (self._writable or not writable):
             return self._controller
+        if (writable and polling and self._controller is not None and self._write_refused
+                and time.monotonic() < self._write_retry_at):
+            return None                       # still read-only; the poll reads through it
         self._detach()
         self._looked = True
         try:
@@ -506,10 +521,34 @@ class WeatherTab(QWidget):
             self._writable = writable
             self._last_problem = ""
             self._server_missing = False
+            if writable and self._write_refused:
+                wire_log("[WEATHER] write access to the server process granted again")
+                self._write_refused = ""
         except weather.WeatherError as exc:
             self._server_missing = isinstance(exc, weather.ServerNotRunning)
+            if writable and not self._server_missing and self._read_only_fallback(exc):
+                return None
             self._problem(str(exc))
         return self._controller
+
+    def _read_only_fallback(self, exc: Exception) -> bool:
+        """The writable open failed: try a read-only handle.  True when one is
+        held (reading goes on, nothing is written)."""
+        try:
+            self._controller, self._memory = self._attach(writable=False)
+        except weather.WeatherError:
+            self._controller = self._memory = None
+            return False
+        self._held_end = server_process.server_end()
+        self._writable = False
+        self._last_problem = ""
+        self._write_retry_at = time.monotonic() + self._WRITE_RETRY_S
+        if str(exc) != self._write_refused:
+            wire_log(f"[WEATHER] write access refused, reading only: {exc}")
+        self._write_refused = str(exc)
+        self.status_lbl.setText(
+            f"🟡 Game server found (process {self._memory.pid}), reading only: {exc}")
+        return True
 
     def _switched_server(self) -> bool:
         """True when the held server process must be let go - weather must never
@@ -536,6 +575,7 @@ class WeatherTab(QWidget):
 
     def _problem(self, text: str):
         self._detach()
+        self._write_refused = ""
         self._set_available(False)
         self.status_lbl.setText("⚪ " + text)
         self.sky_lbl.setText("")
@@ -565,8 +605,11 @@ class WeatherTab(QWidget):
                           or self.dynamic_page.config().enabled or self._settings.get("linked")
                           or self.wildlife_page.enabled() or self.wildlife_page.ai_ignore()
                           or self.sky_page.wants_write() or bool(self.dynamic_page.timelines())
-                          or any(t.wants_write() for t in self._server_tickers))
+                          or any(t.wants_write() for t in self._server_tickers)),
+            polling=True,
         )
+        if controller is None and self._write_refused and not self._writable:
+            controller = self._controller            # read-only fallback (34b): keep reading
         if controller is None:
             return
         try:
@@ -600,7 +643,12 @@ class WeatherTab(QWidget):
             self._save()
         if self._settings.get("linked") and self._writable:
             self._ensure_whisper_block(folder)
-        self.status_lbl.setText(f"🟢 Game server found on this PC (process {self._memory.pid}).")
+        if self._writable or not self._write_refused:
+            self.status_lbl.setText(f"🟢 Game server found on this PC (process {self._memory.pid}).")
+        else:
+            self.status_lbl.setText(
+                f"🟡 Game server found (process {self._memory.pid}), reading only: "
+                f"{self._write_refused}")
         kind = "snow" if reading.snow else "rain"
         self.sky_lbl.setText(
             f"Sky right now:  {kind} {reading.precip_percent}%   ·   overcast "

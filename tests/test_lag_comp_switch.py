@@ -9,6 +9,7 @@ Everything here runs against a fake server process: a few bytes of "game
 code" with the three calls, and one block per loaded helper."""
 
 import dataclasses
+import os
 import struct
 
 import pytest
@@ -286,11 +287,30 @@ def test_an_older_helper_is_managed_while_any_other_wolfrat_runs():
     assert lc.managed_elsewhere(old, other_wolfrat=lambda: False) is False
 
 
-def test_only_another_builds_helper_can_be_managed_elsewhere():
-    for kind in (lc.ON, lc.STOCK, lc.FOREIGN, lc.UNKNOWN):
+def test_only_a_helper_that_is_on_can_be_managed_elsewhere():
+    for kind in (lc.STOCK, lc.FOREIGN, lc.UNKNOWN, lc.PARTIAL):
         state = lc.State(kind, has_v4=True, owner_pid=4242, owner_age_ms=10)
         assert lc.managed_elsewhere(state, own_pid=1, pid_running=lambda pid: True) is False
     assert lc.managed_elsewhere(None) is False
+
+
+def test_this_versions_own_helper_is_managed_elsewhere_by_its_owner_stamp():
+    """Review 2026-12-15, Server 10: two WolfRATs of the SAME version on one
+    server both read ON and both wrote every player's own Extra.  The owner
+    stamp now counts whatever the helper build."""
+    running = {4242}.__contains__
+    fresh = lc.State(lc.ON, has_v4=True, owner_pid=4242, owner_age_ms=800)
+    assert lc.managed_elsewhere(fresh, own_pid=1000, pid_running=running) is True
+    assert lc.managed_elsewhere(fresh, own_pid=4242, pid_running=running) is False   # us
+    stale = lc.State(lc.ON, has_v4=True, owner_pid=4242, owner_age_ms=lc.OWNER_FRESH_MS)
+    assert lc.managed_elsewhere(stale, own_pid=1000, pid_running=running) is False
+    gone = lc.State(lc.ON, has_v4=True, owner_pid=4242, owner_age_ms=800)
+    assert lc.managed_elsewhere(gone, own_pid=1000, pid_running=lambda pid: False) is False
+    unstamped = lc.State(lc.ON, has_v4=True, owner_pid=0, owner_age_ms=None)
+    assert lc.managed_elsewhere(unstamped, own_pid=1000, pid_running=running) is False
+    # A block with no room for a stamp: never 'another WolfRAT' for this build's own.
+    old_block = lc.State(lc.ON, has_v4=False)
+    assert lc.managed_elsewhere(old_block, other_wolfrat=lambda: True) is False
 
 
 def test_read_state_gives_the_owner_of_the_helper_that_is_on(server, monkeypatch):
@@ -569,14 +589,42 @@ def _loader(kernel):
     return proc
 
 
+@pytest.fixture(autouse=True)
+def _no_pending_loads():
+    lc._pending_loads.clear()
+    yield
+    lc._pending_loads.clear()
+
+
 def test_a_helper_that_loads_in_time_is_loaded_and_the_path_is_freed(tmp_path):
     kernel = _LoadKernel(wait_result=0)
     proc = _loader(kernel)
+    asked = []
+    proc._remote_export = lambda base, name: asked.append(name) or 0x75001000
     assert proc.load_library(str(tmp_path / MINE)) == MINE_BASE
     assert kernel.waits == [lc.LOAD_WAIT_MS] and kernel.closed == [kernel.THREAD]
     assert kernel.freed == [kernel.PATH_BUFFER]
+    # LoadLibraryW with a UTF-16 path (review 2026-12-15, Server 9).
+    assert asked == [b"LoadLibraryW"]
     (address, data), = proc.written
-    assert address == kernel.PATH_BUFFER and data.endswith(MINE.encode() + b"\0")
+    assert address == kernel.PATH_BUFFER and data.endswith(MINE.encode("utf-16-le") + b"\0\0")
+
+
+def test_the_window_waits_at_most_a_second_and_a_half_for_a_load():
+    """Review 2026-12-15, Server 27: 15 s on the window's thread froze WolfRAT."""
+    assert lc.LOAD_WAIT_MS <= 2000
+
+
+@pytest.mark.parametrize("folder", ["Michał", "Ярослав", "游戏"])
+def test_a_folder_name_in_any_language_goes_to_the_server_whole(tmp_path, folder):
+    """Before: the path went as ANSI text to LoadLibraryA and raised
+    UnicodeEncodeError for a letter the PC's code page lacks (Server 9)."""
+    kernel = _LoadKernel(wait_result=0)
+    proc = _loader(kernel)
+    path = tmp_path / folder / MINE
+    assert proc.load_library(str(path)) == MINE_BASE
+    (_, data), = proc.written
+    assert data[:-2].decode("utf-16-le") == os.path.abspath(str(path))
 
 
 @pytest.mark.parametrize("wait_result", [0x102, -1])           # timed out / the wait failed
@@ -586,10 +634,45 @@ def test_a_helper_still_loading_after_the_wait_is_not_called_loaded(tmp_path, wa
     path was freed under a server that might not have read it yet."""
     kernel = _LoadKernel(wait_result=wait_result, exit_code=259)
     proc = _loader(kernel)
-    with pytest.raises(lc.LagCompError, match="took too long to load"):
+    with pytest.raises(lc.LagCompError, match="slow to load"):
         proc.load_library(str(tmp_path / MINE))
     assert kernel.freed == []                                   # the path stays for the server
-    assert kernel.closed == [kernel.THREAD]                     # our handle on the thread goes
+    assert kernel.closed == []                                  # kept: the next try waits for it
+
+
+def test_the_next_try_waits_for_the_same_load_instead_of_starting_another(tmp_path):
+    """Review 2026-12-15, Server 27: every retry against a hung server started
+    one more load thread in it."""
+    kernel = _LoadKernel(wait_result=0x102, exit_code=259)
+    started = []
+    kernel.CreateRemoteThread = lambda *args: started.append(1) or kernel.THREAD
+    proc = _loader(kernel)
+    path = str(tmp_path / MINE)
+    for _ in range(3):
+        with pytest.raises(lc.LagCompError, match="slow to load"):
+            proc.load_library(path)
+    assert started == [1]                                       # one thread, ever
+    assert kernel.closed == [] and kernel.freed == []
+    kernel.wait_result, kernel.exit_code = 0, MINE_BASE         # the server woke up
+    assert proc.load_library(path) == MINE_BASE
+    assert started == [1] and kernel.closed == [kernel.THREAD]
+    assert kernel.freed == [kernel.PATH_BUFFER]
+    assert lc._pending_loads == {}
+
+
+def test_a_finished_slow_load_is_let_go_without_waiting(tmp_path):
+    kernel = _LoadKernel(wait_result=0x102, exit_code=259)
+    proc = _loader(kernel)
+    path = str(tmp_path / MINE)
+    with pytest.raises(lc.LagCompError):
+        proc.load_library(path)
+    kernel.wait_result, kernel.exit_code = 0, MINE_BASE
+    proc.reap_load(path)
+    assert kernel.waits[-1] == 0                                # never waits here
+    assert kernel.closed == [kernel.THREAD] and kernel.freed == [kernel.PATH_BUFFER]
+    assert lc._pending_loads == {}
+    proc.reap_load(path)                                        # nothing left: nothing done
+    assert kernel.closed == [kernel.THREAD]
 
 
 def test_a_helper_the_server_refuses_still_says_so_and_frees_the_path(tmp_path):
@@ -852,17 +935,78 @@ def test_switching_on_from_the_games_own_calls_writes_the_send_budget_on_both_si
 
 def test_watch_only_and_off_leave_the_game_on_its_own_send_budget_after_a_takeover(server):
     order = _with_budget(server)
-    server.add_helper(OTHER, OTHER_BASE, _v8(OTHER_BASE, enabled=1))
+    # The other helper holds 1,150: its block says so (payload.c L1424-1431
+    # holds only the value in sendBudgetBytes).
+    server.add_helper(OTHER, OTHER_BASE, _v8(OTHER_BASE, enabled=1,
+                                             send_budget_bytes=lc.SEND_BUDGET_HIGH))
     server.point_calls_at(wraps(OTHER_BASE))
     server.regions[BUDGET][:] = struct.pack("<i", 1150)            # the other helper's value
     server.loadable[MINE] = _v8(MINE_BASE)
     watch = dataclasses.replace(WANTED, observe=True)
+    switch = server.write_code
+
+    def the_other_helper_ticks_then_the_switch(writes, restore=None):
+        # Its calls are still in: one more tick of it puts ITS 1,150 back.
+        server.regions[BUDGET][:] = struct.pack("<i", lc.SEND_BUDGET_HIGH)
+        switch(writes, restore=restore)
+
+    server.write_code = the_other_helper_ticks_then_the_switch
     assert lc.turn_on(PID, server, "unused", watch).on
     assert order == [("budget", 600), "calls", ("budget", 600)] and _game_budget(server) == 600
+    server.write_code = switch
     del order[:]
     assert lc.turn_off(PID, server).kind == lc.STOCK
-    assert order[0] == "calls" and set(order[1:]) == {("budget", 600)}
+    # The game holds its own 600 already: nothing more to write (Server 29).
+    assert order == ["calls"]
     assert _game_budget(server) == 600
+
+
+# ------------------- the owner's own BANDWIDTH is left alone (review 2026-12-15, Server 29)
+# "Normal JO (600 B)", Watch only and Off wrote 600 into the game whatever was
+# there.  Now 600 goes back only over a value one of WolfRAT's helpers held.
+
+def test_normal_jo_leaves_an_owners_bandwidth_alone(server):
+    order = _with_budget(server)
+    server.add_helper(MINE, MINE_BASE, _v8(MINE_BASE, enabled=1,
+                                           send_budget_bytes=lc.SEND_BUDGET_OFF))
+    server.point_calls_at(wraps(MINE_BASE))
+    server.regions[BUDGET][:] = struct.pack("<i", 900)          # BANDWIDTH 4500 = 900 B
+    del order[:]
+    lc.apply_settings(PID, dataclasses.replace(WANTED, send_budget=lc.SEND_BUDGET_OFF), MINE)
+    assert order == [] and _game_budget(server) == 900
+
+
+def test_switching_off_leaves_an_owners_bandwidth_alone(server):
+    order = _with_budget(server)
+    server.add_helper(MINE, MINE_BASE, _v8(MINE_BASE, enabled=1,
+                                           send_budget_bytes=lc.SEND_BUDGET_HIGH))
+    server.point_calls_at(wraps(MINE_BASE))
+    server.regions[BUDGET][:] = struct.pack("<i", 1600)         # typed after the helper's
+    del order[:]
+    assert lc.turn_off(PID, server).kind == lc.STOCK
+    assert order == ["calls"] and _game_budget(server) == 1600
+
+
+def test_watch_only_leaves_an_owners_bandwidth_alone(server):
+    order = _with_budget(server)
+    server.add_helper(MINE, MINE_BASE, _v8(MINE_BASE, enabled=1,
+                                           send_budget_bytes=lc.SEND_BUDGET_OFF))
+    server.point_calls_at(wraps(MINE_BASE))
+    server.regions[BUDGET][:] = struct.pack("<i", 1600)
+    del order[:]
+    lc.apply_settings(PID, dataclasses.replace(WANTED, observe=True), MINE)
+    assert order == [] and _game_budget(server) == 1600
+
+
+def test_switching_off_still_puts_600_back_over_the_helpers_own_value(server):
+    order = _with_budget(server)
+    server.add_helper(MINE, MINE_BASE, _v8(MINE_BASE, enabled=1,
+                                           send_budget_bytes=lc.SEND_BUDGET_HIGH))
+    server.point_calls_at(wraps(MINE_BASE))
+    server.regions[BUDGET][:] = struct.pack("<i", lc.SEND_BUDGET_HIGH)
+    del order[:]
+    assert lc.turn_off(PID, server).kind == lc.STOCK
+    assert order == ["calls", ("budget", 600)] and _game_budget(server) == 600
 
 
 @pytest.mark.parametrize("fields", [{"send_budget_ready": 0}, {"send_budget_addr": 0},

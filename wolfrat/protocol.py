@@ -26,14 +26,17 @@ from .admin_commands import (
     MAX_CHAT_LEN,
     MAX_CHAT_TOKENS,
     chat_limit,
+    extended_chat,
     MissionEntry,
     PlayerEntry,
     SETTING_SCHEMA,
     WeaponEntry,
     WeaponMode,
 )
+from . import chat_out, wire_text
 from .coop_guard import REFUSAL as COOP_REFUSAL
 from . import chat_speaker
+from . import map_names
 from .admin_session import (
     BadCredentialError,
     CommandResult,
@@ -679,14 +682,28 @@ class ServerManager:
             except Exception as error:
                 self._operation_failed(error)
                 return
+            # Each answer carries the command it belongs to: other tabs'
+            # traffic lands between them (review 03-console 5).
             for reply in result.replies:
-                self._log(f"<< {_redact_setting_lines(reply)}")
+                text = _redact_setting_lines(reply).rstrip("\r\n")
+                self._log(f"<< [{result.command}] {text}")
         if result.accepted and _raw_may_change_lists(result.command):
             # A typed console change (MISSION REMOVE 3, PLAYER KICK 5 ...)
             # shifts rows the tabs hold.  Re-read the lists now instead of
             # at the next 5 s poll, so a click right after acts on the new
             # rows (review 2026-12-15, pattern 8).
             self._refresh_after_raw_change()
+        if result.accepted and not _raw_is_read(result.command):
+            # 07-weapons A3: ANY changing raw command (even CMD say hello)
+            # empties every list the session holds (admin_session
+            # _apply_snapshot), and the 5 s poll never reads the weapon list
+            # or the available maps again: Map Weapons' pre-switch step then
+            # sent nothing and Save said 'connect first' until the next map.
+            for refresh in (self.refresh_weapons, self.refresh_available_maps):
+                try:
+                    refresh(quiet=True)
+                except Exception as error:
+                    self._log(f"__QUIET__refresh after a console command failed: {error}")
 
     def _refresh_after_raw_change(self) -> None:
         for refresh in (self.refresh_missions, self.refresh_players):
@@ -896,6 +913,10 @@ class ServerManager:
 
     def send_chat(self, message, quiet=False) -> Future:
         chunks = _split_chat_message(message)
+        if extended_chat() and not _CHAT_TAG_RE.search(chunks[0]):
+            # Regression guard (review 2026-12-15 pattern 3): WolfRAT's own lines go
+            # through app.say_public and carry a colour; a white one shows up here.
+            wire_log(f"[WHITE] a chat line went out with no colour code: {chunks[0][:80]}")
         self._remember_own_chat(chunks)
         return self._serialize_mutation(
             lambda session: self._send_chat_chunks(
@@ -942,9 +963,9 @@ class ServerManager:
 
     def warn_player(self, player_id, message="You have been warned!") -> Future:
         player_target = self._resolve_player(player_id)
-        chunks = _split_chat_message(
-            f"WARNING to {player_target.name}: {message}"
-        )
+        chunks = _split_chat_message(_tone_line(
+            f"WARNING to {player_target.name}: {message}", chat_out.WARN
+        ))
 
         def workflow(session: RetailAdminSession) -> Future:
             self._resolve_current_player(player_target)
@@ -1616,6 +1637,8 @@ class ServerManager:
                 )
             )
 
+        if map_names.too_long(target.filename):   # 31-char check before queueing
+            raise ValueError(map_names.why(target.filename))
         return self._serialize_mutation(
             lambda session: self._set_next_mission_now(
                 target, session
@@ -1662,14 +1685,11 @@ class ServerManager:
         return self._steps_then(session, steps, cycle)
 
     def _next_mission_filename(self) -> Optional[str]:
-        entries = list(self.mission_entries or ())
-        for entry in entries:
-            if entry.is_next:
-                return entry.filename
-        for index, entry in enumerate(entries):
-            if entry.is_current:
-                return entries[(index + 1) % len(entries)].filename
-        return None
+        # One rule with Map Weapons' own (07-weapons A2): the NEXT row, else
+        # the same map on an x2 first half (the server replays it), else the
+        # row after the playing one; several rows marked playing = unknown.
+        from .map_weapons import next_from_entries
+        return next_from_entries(self.mission_entries or ())
 
     def _before_cycle_steps(self, next_name: Optional[str]) -> list:
         """``before_cycle(next map, weapon entries)`` -> [(mode, entry or None)]:
@@ -1694,9 +1714,18 @@ class ServerManager:
         """Send each weapon step in turn (a failed one is logged and skipped:
         the after-load apply checks again), then ``final()``."""
         output: Future = Future()
+        failed: list = []
 
         def run(index: int) -> None:
             if index >= len(steps):
+                if steps:
+                    # 07-weapons A11: say what really happened to the steps.
+                    if failed:
+                        self._log(f"[MAP WEAPONS] before the switch: {len(steps) - len(failed)} of "
+                                  f"{len(steps)} set, {len(failed)} failed ({failed[0]}); the "
+                                  "after-load check tries again")
+                    else:
+                        self._log(f"[MAP WEAPONS] before the switch: {len(steps)} of {len(steps)} set")
                 try:
                     last = final()
                 except BaseException as error:
@@ -1718,9 +1747,19 @@ class ServerManager:
                 pending = self._execute(spec, expected_session=session)
             except BaseException as error:  # noqa: BLE001
                 self._log(f"[MAP WEAPONS] before the switch: {error}")
+                failed.append(str(error))
                 run(index + 1)
                 return
-            pending.add_done_callback(lambda _finished: run(index + 1))
+
+            def step_done(finished: Future) -> None:
+                try:
+                    if getattr(finished.result(), "accepted", True) is False:
+                        failed.append("refused by the server")
+                except BaseException as error:  # noqa: BLE001
+                    failed.append(str(error) or type(error).__name__)
+                run(index + 1)
+
+            pending.add_done_callback(step_done)
 
         run(0)
         return output
@@ -1734,6 +1773,8 @@ class ServerManager:
         try:
             target = self._resolve_mission(index_or_entry)
             next_name = target.filename
+            if map_names.too_long(target.filename):   # 31-char check before queueing
+                raise ValueError(map_names.why(target.filename))
         except _MissionNotFoundError:
             if not add_if_missing or not isinstance(index_or_entry, str):
                 raise
@@ -2045,7 +2086,7 @@ class ServerManager:
         name_list = ", ".join(names)
 
         # Pre-shuffle announcement
-        self.send_chat(f"Mixing teams: {name_list}")
+        self.send_chat(_tone_line(f"Mixing teams: {name_list}", chat_out.ADMIN))
 
         expected_roster = tuple(all_players)
         completion = self._serialize_mutation(
@@ -2058,7 +2099,7 @@ class ServerManager:
         completion = self._then(
             completion,
             lambda _result: self.send_chat(
-                "Teams shuffled! Good luck all."
+                _tone_line("Teams shuffled! Good luck all.", chat_out.ADMIN)
             ),
         )
 
@@ -2693,6 +2734,16 @@ def _shuffle_moves(
 _RAW_LIST_READS = {("MISSION", "LIST"), ("MISSION", "AVAILABLE"), ("PLAYER", "LIST")}
 
 
+def _raw_is_read(command: str) -> bool:
+    """True for a typed console command that only reads (nothing cleared)."""
+    words = str(command or "").upper().split()
+    if not words or words[0] == "GET":
+        return True
+    return len(words) >= 2 and (words[0], words[1]) in (
+        ("PLAYER", "LIST"), ("MISSION", "LIST"), ("MISSION", "AVAILABLE"),
+        ("WEAPON", "LIST"), ("CHAT", "GET"))
+
+
 def _raw_may_change_lists(command: str) -> bool:
     """True for a typed console command that can move rows in the player
     list or the map list (any MISSION / PLAYER command but the list reads)."""
@@ -2835,6 +2886,13 @@ _COLON_COMMAND_RE = _re.compile(
 _CHAT_LEAD = "-"
 
 
+def _tone_line(text: str, tone) -> str:
+    """A WolfRAT line sent from inside the server manager (warnings, Mix):
+    in its tone's colour on a long-chat server, the plain words on a stock
+    one (chat_out, review 2026-12-15 pattern 3)."""
+    return chat_out.for_admin(chat_out.coloured(text, tone), extended_chat())
+
+
 def _own_chat_key(text: str) -> str:
     """A line as it may come back from the server: tags out, spaces squeezed."""
     return " ".join(_CHAT_TAG_RE.sub("", str(text)).split())
@@ -2873,17 +2931,23 @@ def _split_chat_message(message: str) -> tuple[str, ...]:
 
     if not isinstance(message, str):
         raise TypeError("chat message must be text")
-    if not message or not message.split():
-        raise ValueError("command argument cannot be empty")
     if any(character in message for character in "\x00\r\n"):
         raise ValueError("command argument cannot contain NUL or line breaks")
-    try:
-        message.encode("ascii")
-    except UnicodeEncodeError as error:
-        raise ValueError("retail command arguments are ASCII only") from error
+    # Characters the game has no byte for become their plain form (curly
+    # quotes, long dashes, typed l-stroke); a name read from the server keeps
+    # its exact bytes (wire_text, review 2026-12-15 pattern 10).  Folded
+    # BEFORE the length and word checks: "..." grows to three characters.
+    message = wire_text.fold(message)
+    if not message or not wire_text.words(message):
+        raise ValueError("command argument cannot be empty")
 
     limit = chat_limit()
-    all_words = _defuse_chat(message).split()
+    all_words = wire_text.words(_defuse_chat(message))
+    # A long line cut into pieces keeps its colour: each later piece starts
+    # with the colour in force where the last one ended (pattern 3).  Only on
+    # a long-chat server; a stock one drops the codes anyway.
+    carry_colour = extended_chat()
+    colour_now: Optional[str] = None
     chunks: list[str] = []
     words: list[str] = []
     length = 0
@@ -2915,9 +2979,17 @@ def _split_chat_message(message: str) -> tuple[str, ...]:
             chunks.append(" ".join(words))
             words = lead_for(index)
             length = len(" ".join(words))
+            if (carry_colour and colour_now
+                    and not _CHAT_TAG_RE.match(word)):
+                carried = f"<c{colour_now}>{word}"
+                if length + len(carried) + (1 if words else 0) <= limit:
+                    word = carried
             added_length = len(word) + (1 if words else 0)
         words.append(word)
         length += added_length
+        for tag in _CHAT_TAG_RE.findall(word):
+            tag = tag.lower()
+            colour_now = None if tag == "<co>" else tag[2:-1]
     if words:
         chunks.append(" ".join(words))
     return tuple(chunks)

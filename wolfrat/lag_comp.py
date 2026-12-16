@@ -1053,24 +1053,42 @@ def _helper_bytes() -> bytes:
         src = bundled_dll_path()
         if not src:
             raise LagCompError("WolfRAT's lag compensation helper is missing from this build.")
-        with open(src, "rb") as fh:
-            _bundled_bytes = fh.read()
+        try:
+            with open(src, "rb") as fh:
+                _bundled_bytes = fh.read()
+        except OSError as exc:
+            raise LagCompError("WolfRAT's lag compensation helper is not available: WolfRAT "
+                               f"could not read its own copy ({exc.strerror or exc}).") from exc
     return _bundled_bytes
+
+
+HELPER_NOT_AVAILABLE = "WolfRAT's lag compensation helper is not available"
 
 
 def materialize_dll(data_dir: str) -> tuple[str, str, bytes]:
     """Copy the bundled helper to data_dir/wolfrat_lagcomp_<sha8>.dll (a copy the
-    server still holds is never in the way).  Returns (path, file name, bytes)."""
+    server still holds is never in the way).  Returns (path, file name, bytes).
+
+    Raises LagCompError, also when Windows refuses the copy (an antivirus that
+    blocks or removes the file, a folder WolfRAT may not write to): that used
+    to escape as PermissionError and stop WolfRAT opening (review 2026-12-15,
+    Server 1)."""
     data = _helper_bytes()
     sha = hashlib.sha256(data).hexdigest()[:8]
     name = LOADED_PREFIX + sha + ".dll"
     dest = os.path.join(data_dir, name)
-    if not os.path.exists(dest):
-        os.makedirs(data_dir, exist_ok=True)
-        tmp = dest + ".tmp"
-        with open(tmp, "wb") as fh:
-            fh.write(data)
-        os.replace(tmp, dest)
+    try:
+        if not os.path.exists(dest):
+            os.makedirs(data_dir, exist_ok=True)
+            tmp = dest + ".tmp"
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, dest)
+    except OSError as exc:
+        raise LagCompError(
+            f"{HELPER_NOT_AVAILABLE}: Windows would not let WolfRAT write {name} into "
+            f"its folder ({exc.strerror or exc}). An antivirus may have blocked it; "
+            "allow that file, or the WolfRAT folder, and WolfRAT tries again.") from exc
     return dest, name, data
 
 
@@ -1123,7 +1141,15 @@ _PROCESS_VM_WRITE = 0x0020
 _PROCESS_QUERY_INFORMATION = 0x0400
 _LIST_MODULES_32BIT = 0x01
 _WAIT_OBJECT_0 = 0
-LOAD_WAIT_MS = 15000     # how long the server gets to load the helper
+# How long the window waits for the server to load the helper.  This runs on
+# WolfRAT's window thread: 15 s froze the whole window against a hung server,
+# again every retry (review 2026-12-15, Server 27).  A healthy server loads it
+# in milliseconds; a slow one goes on loading, and the next try (5 s later)
+# picks that same load up instead of starting another (_pending_loads).
+LOAD_WAIT_MS = 1500
+# (pid, helper path) -> (load thread handle, path buffer in the server) of a
+# load the server had not finished when the wait ran out.
+_pending_loads: dict = {}
 
 
 class ServerProcess:
@@ -1236,19 +1262,33 @@ class ServerProcess:
         return None
 
     def load_library(self, path: str) -> int:
-        """LoadLibraryA(path) inside the server.  Returns the module base."""
+        """LoadLibraryW(path) inside the server.  Returns the module base.
+
+        The path goes over as UTF-16, so any folder name works.  It went as
+        ANSI text to LoadLibraryA, and a folder with a letter the PC's code
+        page lacks (a Polish, Cyrillic or Chinese user name on a Western
+        Windows) raised UnicodeEncodeError on every try (review 2026-12-15,
+        Server 9).
+
+        Waits LOAD_WAIT_MS at most.  A load the server has not finished by
+        then is remembered, and the next call for the same server and file
+        waits for THAT load instead of starting another thread in the server."""
+        key = self._load_key(path)
+        pending = _pending_loads.pop(key, None)
+        if pending is not None:
+            return self._finish_load(key, *pending)
         mods = self.modules()
         kernel = mods.get("kernel32.dll")
         if not kernel:
             raise LagCompError("Could not find kernel32 in the server.")
-        load = self._remote_export(kernel, b"LoadLibraryA")
+        load = self._remote_export(kernel, b"LoadLibraryW")
         if not load:
-            raise LagCompError("Could not find LoadLibraryA in the server.")
-        data = os.path.abspath(path).encode("mbcs") + b"\0"
+            raise LagCompError("Could not find LoadLibraryW in the server.")
+        data = os.path.abspath(path).encode("utf-16-le") + b"\0\0"
         mem = self._k.VirtualAllocEx(self._h, None, len(data), 0x3000, 0x04)
         if not mem:
             raise LagCompError("Could not make room in the server (run WolfRAT as administrator?).")
-        free_path = True
+        started = False
         try:
             self.write(int(mem), data)
             thread = self._k.CreateRemoteThread(self._h, None, 0, ctypes.c_void_p(load),
@@ -1256,25 +1296,49 @@ class ServerProcess:
             if not thread:
                 raise LagCompError("Could not start the helper in the server "
                                    "(error %d; run WolfRAT as administrator?)." % ctypes.get_last_error())
-            try:
-                if self._k.WaitForSingleObject(thread, LOAD_WAIT_MS) != _WAIT_OBJECT_0:
-                    # Not finished (a frozen or very busy server; review P3).  The
-                    # exit code would read 259 = "still running", which looked like
-                    # a loaded helper.  And the path must stay where it is: the
-                    # server may not have read it yet (a few bytes, left behind).
-                    free_path = False
-                    raise LagCompError("The server took too long to load WolfRAT's lag "
-                                       "compensation helper (is it frozen or very busy?).")
-                code = ctypes.c_uint32()
-                self._k.GetExitCodeThread(thread, ctypes.byref(code))
-            finally:
-                self._k.CloseHandle(thread)
+            started = True
         finally:
-            if free_path:
+            if not started:
                 self._k.VirtualFreeEx(self._h, ctypes.c_void_p(mem), 0, 0x8000)
+        return self._finish_load(key, thread, mem)
+
+    def _load_key(self, path: str) -> tuple:
+        return (self.pid, os.path.normcase(os.path.abspath(path)))
+
+    def _finish_load(self, key: tuple, thread, mem, wait_ms: Optional[int] = None) -> int:
+        """Wait for a load thread in the server; its result, or LagCompError."""
+        wait = LOAD_WAIT_MS if wait_ms is None else wait_ms
+        if self._k.WaitForSingleObject(thread, wait) != _WAIT_OBJECT_0:
+            # Not finished (a frozen or very busy server; review P3).  The exit
+            # code would read 259 = "still running", which looked like a loaded
+            # helper.  The path must stay where it is (the server may not have
+            # read it yet), and so does our handle on the thread: the next try
+            # waits for this same load (review 2026-12-15, Server 27).
+            _pending_loads[key] = (thread, mem)
+            raise LagCompError("The server is slow to load WolfRAT's lag compensation helper "
+                               "(is it frozen or very busy?); WolfRAT waits for it on the next try.")
+        code = ctypes.c_uint32()
+        try:
+            self._k.GetExitCodeThread(thread, ctypes.byref(code))
+        finally:
+            self._k.CloseHandle(thread)
+            self._k.VirtualFreeEx(self._h, ctypes.c_void_p(mem), 0, 0x8000)
         if not code.value:
             raise LagCompError("The server would not load WolfRAT's lag compensation helper.")
         return int(code.value)
+
+    def reap_load(self, path: str) -> None:
+        """A load that was still running last time and has finished since (the
+        helper is in the module list now): let go of its thread handle and its
+        path buffer.  Never waits."""
+        key = self._load_key(path)
+        pending = _pending_loads.pop(key, None)
+        if pending is None:
+            return
+        try:
+            self._finish_load(key, *pending, wait_ms=0)
+        except LagCompError:
+            pass
 
 
 # --------------------------------------------------------------- reading
@@ -1543,9 +1607,16 @@ def managed_elsewhere(state: Optional[State], own_pid: Optional[int] = None,
     unless that helper was loaded from this WolfRAT's own data folder
     (``own_dir``).  Then this WolfRAT put it there before it was updated, and
     another WolfRAT open on the PC (for another server) has nothing to do with
-    it: the normal case after an update on a PC that runs two servers."""
-    if state is None or state.kind != OLD:
+    it: the normal case after an update on a PC that runs two servers.
+
+    ``state.kind`` ON (this build's own helper) counts too, from its owner
+    stamp: two WolfRATs of the SAME version on one server both read ON, both
+    wrote every player's own Extra, and the values flipped between them
+    about every two minutes (review 2026-12-15, Server 10)."""
+    if state is None or state.kind not in (OLD, ON):
         return False
+    if state.kind == ON and not state.has_v4:
+        return False                  # no owner stamp to go by
     if not state.has_v4:
         if own_dir and state.helper_dir and (
                 single_instance.folder_key(state.helper_dir)
@@ -1561,12 +1632,36 @@ def managed_elsewhere(state: Optional[State], own_pid: Optional[int] = None,
 
 
 # ------------------------------------------------------------- on and off
-def _apply_send_budget_now(proc: ServerProcess, shared: int, s: Settings, enabled: bool) -> None:
+def _held_budgets(proc: ServerProcess) -> set:
+    """The send budgets WolfRAT's helpers in this server are holding the game
+    at right now (version 8 blocks that are enabled, not Watch, and hold a
+    value).  Read BEFORE new settings go in."""
+    held = set()
+    try:
+        helpers = _helpers(proc)
+    except Exception:
+        return held
+    for h in helpers:
+        b = h.block
+        if (b.version >= 8 and b.size >= _V8_SIZE and b.enabled and not b.observe
+                and SEND_BUDGET_STOCK <= b.send_budget_bytes <= SEND_BUDGET_MAX):
+            held.add(int(b.send_budget_bytes))
+    return held
+
+
+def _apply_send_budget_now(proc: ServerProcess, shared: int, s: Settings, enabled: bool,
+                           held: Optional[set] = None) -> None:
     """The chosen send budget straight into the game (where the helper's block
     says it is), and into the block's "live" figure.  Only for a version 8
     block: the caller checks that (an older one ends before these fields).
     ``s`` = the settings, clamped.  A block that cannot be read raises
-    LagCompError; a write that fails is left for the helper's own tick."""
+    LagCompError; a write that fails is left for the helper's own tick.
+
+    "Normal JO", Watch only and Off write the game's own 600 back only over a
+    value one of WolfRAT's helpers was holding (``held``, from _held_budgets).
+    Any other value is the owner's own BANDWIDTH command and is left alone
+    (review 2026-12-15, Server 29; the game itself puts 600 back at every
+    round start, Server_InitNewRoundState @0x51C8E0, payload.c L1406-1408)."""
     budget = s.send_budget if enabled else SEND_BUDGET_OFF
     ready, _, _, _, _, _, addr = struct.unpack(
         "<IiIIII I".replace(" ", ""),
@@ -1574,7 +1669,16 @@ def _apply_send_budget_now(proc: ServerProcess, shared: int, s: Settings, enable
     if ready and addr >= 0x400000:
         # Apply or restore immediately too, so even an empty server
         # (not ticking yet) reflects the chosen budget right away.
-        want_live = budget if (enabled and not s.observe and budget >= SEND_BUDGET_STOCK) else SEND_BUDGET_STOCK
+        if enabled and not s.observe and budget >= SEND_BUDGET_STOCK:
+            want_live = budget
+        else:
+            try:
+                now = struct.unpack("<i", proc.read(addr, 4))[0]
+            except LagCompError:
+                return
+            if now == SEND_BUDGET_STOCK or now not in (held or ()):
+                return                    # the game's own, or the owner's BANDWIDTH
+            want_live = SEND_BUDGET_STOCK
         try:
             proc.write(addr, struct.pack("<i", want_live))
             proc.write(shared + _OFF["send_budget_live"], struct.pack("<i", want_live))
@@ -1582,8 +1686,13 @@ def _apply_send_budget_now(proc: ServerProcess, shared: int, s: Settings, enable
             pass
 
 
-def _write_settings(proc: ServerProcess, shared: int, settings: Settings, enabled: bool) -> None:
+def _write_settings(proc: ServerProcess, shared: int, settings: Settings, enabled: bool,
+                    held: Optional[set] = None) -> None:
+    """``held``: the send budgets the helpers held before this change (None =
+    read them now, before anything is written)."""
     s = settings.clamp()
+    if held is None:
+        held = _held_budgets(proc)
     proc.write(shared + _OFF["observe"], struct.pack("<iiii", int(s.observe), s.extra_ms,
                                                      s.max_ms, s.min_ping_ms))
     try:
@@ -1603,7 +1712,7 @@ def _write_settings(proc: ServerProcess, shared: int, settings: Settings, enable
             hit_fix = HIT_FIX_ON if (enabled and not s.observe) else HIT_FIX_OFF
             proc.write(shared + _OFF["send_budget_bytes"], struct.pack("<i", budget))
             proc.write(shared + _OFF["hit_fix_mode"], struct.pack("<i", hit_fix))
-            _apply_send_budget_now(proc, shared, s, enabled)
+            _apply_send_budget_now(proc, shared, s, enabled, held)
     except LagCompError:
         pass
     proc.write(shared + _OFF["enabled"], struct.pack("<i", 1 if enabled else 0))
@@ -1651,6 +1760,11 @@ def turn_on(pid: int, memory, data_dir: str, settings: Settings) -> State:
             mine = next((h for h in helpers if h.name == name), None)
             if mine is None:
                 raise LagCompError("The helper loaded but WolfRAT cannot find its settings block.")
+        else:
+            # A slow load from an earlier try that has finished since.
+            reap = getattr(proc, "reap_load", None)
+            if reap is not None:
+                reap(path)
         if mine.block.status != 1:
             why = mine.block.error.split(b"\0")[0].decode("latin-1") or "unknown reason"
             raise LagCompError("Lag compensation does not fit this server exe (%s)." % why)
@@ -1658,7 +1772,8 @@ def turn_on(pid: int, memory, data_dir: str, settings: Settings) -> State:
         if kind == FOREIGN:
             raise LagCompError("Something else has changed the game's hit code in this server "
                                "- WolfRAT left it alone.")
-        _write_settings(proc, mine.shared, settings, True)
+        held = _held_budgets(proc)            # before anything changes (Server 29)
+        _write_settings(proc, mine.shared, settings, True, held)
         if kind != ON:
             # Another helper's calls go straight over to this one, and a half
             # done switch is completed: all three calls or none.
@@ -1670,7 +1785,7 @@ def turn_on(pid: int, memory, data_dir: str, settings: Settings) -> State:
             # what it applied itself, so it would leave that value there.
             if mine.block.version >= 8 and mine.block.size >= _V8_SIZE:
                 try:
-                    _apply_send_budget_now(proc, mine.shared, settings.clamp(), True)
+                    _apply_send_budget_now(proc, mine.shared, settings.clamp(), True, held)
                 except LagCompError:
                     pass
         after = read_state(proc, name)
@@ -1691,15 +1806,16 @@ def turn_off(pid: int, memory) -> State:
         if kind == FOREIGN:
             raise LagCompError("Something else has changed the game's hit code in this server "
                                "- WolfRAT left it alone.")
+        held = _held_budgets(proc)            # before anything changes (Server 29)
         if owner is None:
             # The game's own calls already (or no helper that fits this exe).
             for h in helpers:
-                _write_settings(proc, h.shared, Settings(), False)
+                _write_settings(proc, h.shared, Settings(), False, held)
             return read_state(proc)
         # On, or half switched: the game's own three calls back, all or none.
         _switch_calls(proc, memory, [(site, func) for site, func, _ in _sites(owner.block)])
         for h in helpers:
-            _write_settings(proc, h.shared, Settings(), False)
+            _write_settings(proc, h.shared, Settings(), False, held)
         after = read_state(proc)
         if after.kind != STOCK:
             raise LagCompError("The game's own hit code did not go back in.")
@@ -1742,17 +1858,25 @@ MYCOMP_MIN_HITS = 50         # fewer hits than this (with it or plain): "too few
 MYCOMP_EVEN_PERCENT = 10     # within this % of the plain JO hits: "about even"
 
 
+def _same_player_name(name: str) -> str:
+    """A name as one player, whatever colour tags or case it carries
+    (player_tune.player_key, lower case)."""
+    from wolfrat import player_tune          # player_tune imports this module
+    return player_tune.player_key(name).lower()
+
+
 def find_player_stats(stats: Optional[Stats], name: str) -> Optional[PlayerStats]:
-    """The helper's row for this player name: exact (any case) first, then the
-    only row whose name contains it."""
-    if not stats or not name:
+    """The helper's row for this player: the same name, any case, colour tags
+    left out on both sides.  Nobody else's row: a part-name match gave a player
+    who had just joined (no row yet) someone else's numbers (review
+    2026-12-15, Server 50)."""
+    if not stats or not name or not name.strip():
         return None
-    want = name.strip().lower()
+    want = _same_player_name(name)
     for p in stats.players:
-        if p.name.strip().lower() == want:
+        if _same_player_name(p.name) == want:
             return p
-    partial = [p for p in stats.players if want in p.name.lower()]
-    return partial[0] if len(partial) == 1 else None
+    return None
 
 
 def _fit_name(name: str, rest: str, limit: int) -> Optional[str]:
@@ -1800,7 +1924,10 @@ def mycomp_line(state: Optional[State], name: str, limit: int = 118) -> str:
     if state is None or state.kind not in (ON, OLD) or not state.stats or not state.settings:
         return MYCOMP_OFF
     row = find_player_stats(state.stats, name)
-    shown = (row.name if row else name).strip() or name
+    # The name without colour tags: cut to fit, a tag could be cut in half
+    # (review 2026-12-15, Server 50).
+    from wolfrat import player_tune          # player_tune imports this module
+    shown = player_tune.player_key((row.name if row else name).strip()) or name
     if row is None:
         return _fit_name(shown, ": no lag comp numbers yet", limit) or MYCOMP_OFF
     if state.observe or state.settings.observe:
@@ -1932,15 +2059,10 @@ class HistoryBook:
                "minutes": round(stats.seconds / 60.0),
                "setting": describe_setting(settings, live_extra),
                "hits": stats.hits, "plain_hits": stats.plain_hits,
-               "gained": stats.gained, "lost": stats.lost,
-               "cal_total": stats.cal_total, "cal_median": stats.cal_median}
-        if stats.has_tuner:
-            row["tune_mode"] = TUNE_MODE_NAMES.get(stats.tune_mode, "off")
-            row["tune_value_ms"] = stats.tune_value_ms
-            row["tune_median_ms"] = stats.tune_median_ms
-            row["tune_samples"] = stats.tune_samples
-            row["tune_decisions"] = stats.tune_decisions
-            row["tune_log"] = [st.as_dict() for st in stats.tune_log]
+               "gained": stats.gained, "lost": stats.lost}
+        # The old calibration and the retired server-wide auto-tune (off since
+        # 2026-11-23, not shown since 1 Dec) are no longer written into a row
+        # (review 2026-12-15, Server 55).  Older rows keep theirs.
         if stats.has_v4:
             row.update(v4_record(stats))
         if stats.has_v5:
@@ -2002,12 +2124,22 @@ class HistoryBook:
 
 
 class EventLogger:
-    """Timestamped event and auto-tune log for WolfRAT2 (human .log + structured .jsonl)."""
+    """Timestamped event and auto-tune log for WolfRAT2 (human .log + structured .jsonl).
+
+    Both files are capped (review 2026-12-15, Server 14: 210 MB + 17 MB on our
+    server in 24 days, about 9 MB a day, never cut).  A file that reaches its
+    size is renamed to ``<name>.1`` (the older ones move up to ``.2`` ...) and a
+    new one is started; the oldest beyond KEEP_OLD is deleted.  At start only
+    the end of the ``.log`` is read."""
 
     MAX_LINES = 200
     TAIL_BYTES = 8 * 1024 * 1024     # how much of the .jsonl is read back for _logged_steps
+    LOG_TAIL_BYTES = 256 * 1024      # how much of the .log is read at start (200 lines)
+    JSONL_MAX_BYTES = 32 * 1024 * 1024   # about 3-4 days of a busy server
+    LOG_MAX_BYTES = 4 * 1024 * 1024
+    KEEP_OLD = 4                     # older files kept beside each (.1 newest .. .4 oldest)
 
-    def __init__(self, base_dir: str):
+    def __init__(self, base_dir: str, log: Optional[Callable[[str], None]] = None):
         import json
         self._json = json
         self.log_path = os.path.join(base_dir, "wolfrat_lag_comp_events.log")
@@ -2018,12 +2150,43 @@ class EventLogger:
         self._logged: set = set()        # (minute, tick_count) already in the .jsonl
         self._snap_mark: Optional[tuple] = None   # snapshot_mark of the last snapshot written
         self._snap_quiet = False         # that one already said "nothing new"
+        self._log = log                  # the Server tab's log: a failed write, said once
+        self.problem = ""                # why the last write failed ('' = it worked)
+        self.lines = self._tail_lines(self.log_path)
+
+    @classmethod
+    def _tail_lines(cls, path: str) -> list:
+        """The last MAX_LINES lines of a text file, reading only its end."""
         try:
-            if os.path.exists(self.log_path):
-                with open(self.log_path, encoding="utf-8", errors="replace") as fh:
-                    self.lines = [ln.rstrip("\r\n") for ln in fh.readlines()[-self.MAX_LINES:] if ln.strip()]
-        except Exception:
-            self.lines = []
+            with open(path, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                fh.seek(max(0, size - cls.LOG_TAIL_BYTES))
+                data = fh.read()
+        except OSError:
+            return []
+        text = data.decode("utf-8", errors="replace")
+        rows = text.splitlines()
+        if size > cls.LOG_TAIL_BYTES and rows:
+            rows = rows[1:]              # the first one is cut in half by the seek
+        return [ln for ln in rows if ln.strip()][-cls.MAX_LINES:]
+
+    @classmethod
+    def _rotate(cls, path: str, limit: int) -> None:
+        """Start a new file once ``path`` has reached ``limit`` bytes."""
+        try:
+            if os.path.getsize(path) < limit:
+                return
+        except OSError:
+            return                       # no file yet
+        oldest = f"{path}.{cls.KEEP_OLD}"
+        if os.path.exists(oldest):
+            os.remove(oldest)
+        for n in range(cls.KEEP_OLD - 1, 0, -1):
+            older = f"{path}.{n}"
+            if os.path.exists(older):
+                os.replace(older, f"{path}.{n + 1}")
+        os.replace(path, path + ".1")
 
     @staticmethod
     def _stamp(now: Optional[float] = None) -> str:
@@ -2036,12 +2199,25 @@ class EventLogger:
             self.lines = self.lines[-self.MAX_LINES:]
         try:
             os.makedirs(os.path.dirname(self.log_path) or ".", exist_ok=True)
+            self._rotate(self.log_path, self.LOG_MAX_BYTES)
+            self._rotate(self.jsonl_path, self.JSONL_MAX_BYTES)
             with open(self.log_path, "a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
             with open(self.jsonl_path, "a", encoding="utf-8") as fh:
                 fh.write(self._json.dumps(payload) + "\n")
-        except Exception:
-            pass
+        except Exception as exc:
+            # Never stops lag compensation, but is said once (a full disk used
+            # to stop the log without a word; review 2026-12-15, Server 56).
+            why = f"{exc.__class__.__name__}: {exc}"
+            if why != self.problem and self._log is not None:
+                self._log("Lag compensation: could not write the events log "
+                          f"(wolfrat_lag_comp_events.log / .jsonl) - {why}. The page "
+                          "keeps working; the log file misses lines until this clears.")
+            self.problem = why
+            return
+        if self.problem and self._log is not None:
+            self._log("Lag compensation: the events log is being written again.")
+        self.problem = ""
 
     def note(self, message: str, kind: str = "event", now: Optional[float] = None, **extra) -> str:
         ts = self._stamp(now)
@@ -2061,12 +2237,21 @@ class EventLogger:
         server's own clock at the decision, so the same decision is recognised
         and a later session's minute 1 is not."""
         seen: set = set()
-        try:
-            with open(self.jsonl_path, "rb") as fh:
-                fh.seek(0, os.SEEK_END)
-                fh.seek(max(0, fh.tell() - self.TAIL_BYTES))
-                data = fh.read()
-        except OSError:
+        data = b""
+        # The newest file, and the one before it when the newest is short (it
+        # may just have been started: Server 14).
+        for path in (self.jsonl_path, self.jsonl_path + ".1"):
+            want = self.TAIL_BYTES - len(data)
+            if want <= 0:
+                break
+            try:
+                with open(path, "rb") as fh:
+                    fh.seek(0, os.SEEK_END)
+                    fh.seek(max(0, fh.tell() - want))
+                    data = fh.read() + b"\n" + data
+            except OSError:
+                continue
+        if not data:
             return seen
         for raw in data.split(b"\n"):
             if b'"tune_step"' not in raw:
@@ -2162,8 +2347,6 @@ class EventLogger:
                 seconds=stats.seconds, tests=stats.tests,
                 hits=stats.hits, plain_hits=stats.plain_hits,
                 gained=stats.gained, lost=stats.lost,
-                cal_total=stats.cal_total, cal_median=stats.cal_median,
-                cal_low=stats.cal_low, cal_high=stats.cal_high,
                 tune_mode=mode_name,
                 player_tune_mode=pt_mode,
                 bands=[b.as_dict() for b in stats.bands] if stats.has_targets else [],
@@ -2178,10 +2361,22 @@ class EventLogger:
         return added
 
 
-def loaded_name(data_dir: str) -> Optional[str]:
-    """The file name this WolfRAT build loads (for read_state)."""
+def prepare_helper(data_dir: str) -> tuple[Optional[str], str]:
+    """(the file name this WolfRAT build loads, '') or (None, why not).
+
+    Never raises: the Lag compensation page is built while WolfRAT's window
+    is, and an error here stopped WolfRAT opening at all (review 2026-12-15,
+    Server 1)."""
     try:
         _, name, _ = materialize_dll(data_dir)
-        return name
-    except LagCompError:
-        return None
+        return name, ""
+    except LagCompError as exc:
+        return None, str(exc)
+    except Exception as exc:          # OSError and anything else: never stops WolfRAT
+        return None, f"{HELPER_NOT_AVAILABLE} ({exc.__class__.__name__}: {exc})."
+
+
+def loaded_name(data_dir: str) -> Optional[str]:
+    """The file name this WolfRAT build loads (for read_state); None when the
+    helper is not available (prepare_helper says why)."""
+    return prepare_helper(data_dir)[0]

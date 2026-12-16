@@ -14,6 +14,9 @@ import re
 from types import MappingProxyType
 from typing import Any, Callable, Mapping, Optional, Sequence
 
+from . import map_names
+from . import wire_text
+
 
 MAX_COMMAND_LEN = 1015
 MAX_COMMAND_TOKENS = 25
@@ -257,13 +260,11 @@ def _validate_wire_text(text: str) -> str:
         raise ValueError("admin command must be a non-empty string")
     if "\x00" in text or "\r" in text or "\n" in text:
         raise ValueError("admin command cannot contain NUL or line breaks")
-    try:
-        encoded = text.encode("ascii")
-    except UnicodeEncodeError as exc:
-        raise ValueError("retail admin commands are ASCII only") from exc
+    # One byte a character on the wire (wire_text: Latin-1, review 2026-12-15).
+    encoded = wire_text.check(text)
     if len(encoded) > MAX_COMMAND_LEN:
         raise ValueError(f"admin command exceeds {MAX_COMMAND_LEN} bytes")
-    if len(text.split()) > MAX_COMMAND_TOKENS:
+    if len(wire_text.words(text)) > MAX_COMMAND_TOKENS:
         raise ValueError(
             f"admin command exceeds {MAX_COMMAND_TOKENS} retail tokens"
         )
@@ -283,7 +284,7 @@ def _optional_int(value: str) -> Optional[int]:
 
 
 def parse_game_state(payload: str, revision: int) -> str:
-    for line in payload.splitlines():
+    for line in wire_text.lines(payload):
         if "=" in line and "current state" in line.casefold():
             return line.partition("=")[2].strip()
     return payload.strip()
@@ -333,7 +334,7 @@ def _indexed_rows(payload: str) -> list[tuple[str, bool]]:
     (row, repaired) pairs.
     """
     rows: list[list] = []
-    for raw in payload.splitlines():
+    for raw in wire_text.lines(payload):
         if not raw.strip():
             continue
         if rows and not _INDEXED_ROW_START.match(raw):
@@ -346,7 +347,7 @@ def _indexed_rows(payload: str) -> list[tuple[str, bool]]:
 
 def parse_game_settings(payload: str, revision: int) -> GameSettings:
     values: dict[str, str] = {}
-    for raw in payload.splitlines():
+    for raw in wire_text.lines(payload):
         line = raw.strip()
         if not line:
             continue
@@ -367,7 +368,7 @@ def parse_game_settings(payload: str, revision: int) -> GameSettings:
 
 def parse_players(payload: str, revision: int) -> tuple[PlayerEntry, ...]:
     result: list[PlayerEntry] = []
-    for raw in payload.splitlines():
+    for raw in wire_text.lines(payload):
         line = raw.strip()
         if not line or set(line) <= {"-", "\t", " "}:
             continue
@@ -589,11 +590,16 @@ def _setting_value(key: str, value: Any) -> str:
         if len(text) > 16:
             raise ValueError(f"{key} cannot exceed 16 characters")
         _validate_argument(text, allow_empty=True)
+        if not text.isascii():
+            # Unchanged rule: players type the password on their own code
+            # page, so only plain letters are sure to match (unverified for
+            # accents, so not allowed).
+            raise ValueError(f"{key} can only hold plain letters, numbers and punctuation")
         if any(ch.isspace() for ch in text):
             raise ValueError(f"{key} cannot contain whitespace")
         return text
     if key in _TEXT_SETTINGS:
-        text = str(value)
+        text = wire_text.fold(str(value))
         if not text:
             raise ValueError("ServerName cannot be cleared")
         if len(text) > 27:
@@ -646,10 +652,7 @@ def _validate_argument(text: str, *, allow_empty: bool = False) -> str:
         raise ValueError("command argument cannot be empty")
     if any(ch in text for ch in "\x00\r\n"):
         raise ValueError("command argument cannot contain NUL or line breaks")
-    try:
-        text.encode("ascii")
-    except UnicodeEncodeError as exc:
-        raise ValueError("retail command arguments are ASCII only") from exc
+    wire_text.check(text)
     return text
 
 
@@ -755,6 +758,9 @@ class AdminCommands:
     @staticmethod
     def set_next_mission(mission: MissionEntry) -> CommandSpec:
         mission = _require_mission(mission)
+        if map_names.too_long(mission.filename):
+            # A rotation row from game.cfg can be too long too: never queue it.
+            raise ValueError(map_names.why(mission.filename))
         return _spec(
             f"MISSION SETNEXT {mission.queue_index}",
             AdminOperation.MISSION_SETNEXT,
@@ -816,7 +822,7 @@ class AdminCommands:
         message = _validate_argument(message)
         if len(message) > chat_limit():
             raise ValueError(f"chat message cannot exceed {chat_limit()} characters")
-        if len(message.split()) > MAX_CHAT_TOKENS:
+        if len(wire_text.words(message)) > MAX_CHAT_TOKENS:
             raise ValueError(
                 f"chat message cannot exceed {MAX_CHAT_TOKENS} retail tokens"
             )
@@ -862,6 +868,10 @@ def _validate_mission_filename(filename: str) -> str:
         raise ValueError("mission filename must be one retail catalog basename")
     if not re.search(r"\.(?:bms|npj|npz)$", filename, re.IGNORECASE):
         raise ValueError("mission filename must end in .bms, .npj, or .npz")
+    # review-1215 05-missions A1 / 03-console 1: one length check for every
+    # route that adds a map (typed builder AND the Console's raw MISSION ADD).
+    if map_names.too_long(filename):
+        raise ValueError(map_names.why(filename))
     return filename
 
 
@@ -910,7 +920,8 @@ def raw_command(text: str) -> CommandSpec:
     ``AdminCommands`` instead; this exists only for an explicit raw console.
     """
 
-    text = _validate_wire_text(text.strip())
+    # Typed by the owner: curly quotes and the like become plain ones.
+    text = _validate_wire_text(wire_text.fold(text).strip())
     upper = " ".join(text.upper().split())
     tokens = upper.split()
     if not tokens:

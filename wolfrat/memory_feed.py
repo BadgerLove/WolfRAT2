@@ -37,7 +37,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-from wolfrat import jo_players, weather
+from wolfrat import jo_players, weather, wire_text
 from wolfrat.admin_commands import parse_chat
 
 # ---- the chat block CHAT GET walks -----------------------------------------
@@ -84,8 +84,9 @@ def build_chat_payload(block: bytes) -> bytes:
 
 def chat_lines(block: bytes) -> tuple:
     """The tuple ``parse_chat`` gives for the CHAT GET reply of this block
-    (the admin session decodes the reply as ASCII with replacement)."""
-    return parse_chat(build_chat_payload(block).decode("ascii", errors="replace"), 0)
+    (the admin session decodes the reply one byte a character, Latin-1:
+    wire_text.from_wire; both must stay the same for the own-line check)."""
+    return parse_chat(wire_text.from_wire(build_chat_payload(block)), 0)
 
 
 def read_chat_snapshot(mem, sleep: Callable[[float], None] = time.sleep,
@@ -260,6 +261,7 @@ class MemoryFeed:
         self._checked_pid = None        # process whose CHAT GET code was checked
         self._live = False
         self._why_not = ""
+        self._said_why: set = set()     # reasons already logged since it last worked
         self._ticks = 0
         self._map = MapWatch()
         self._roster = RosterWatch()
@@ -336,6 +338,7 @@ class MemoryFeed:
             if server.apply_memory_chat(lines):
                 if not self._live:
                     self._live = True
+                    self._said_why = set()
                     self.status = f"Reading chat, joins/leaves and map changes from the server's memory (process {pid})."
                     self._log(f"[MEMFEED] {self.status}")
             else:
@@ -394,9 +397,17 @@ class MemoryFeed:
                 pass
             if not quiet:
                 self._log(f"[MEMFEED] server memory not readable ({why}) - back to the 5 s admin poll")
-        elif why != self._why_not and not quiet and self._why_not == "":
-            # Once, the first time it can't start (WolfRAT on another PC, ...).
-            self._log(f"[MEMFEED] not reading the server's memory ({why}) - the 5 s admin poll is used")
+            self._said_why = {why}
+        elif not quiet and why not in self._said_why:
+            # Each reason once while it cannot start (WolfRAT on another PC, ...).
+            # Only the first reason was ever said: a later, different one (the
+            # exe check failing after a server update) went unseen (review
+            # 2026-12-15, Server 56).  A handful at most: the set is cleared
+            # when the memory read works again.
+            if len(self._said_why) < 8:
+                self._log(f"[MEMFEED] not reading the server's memory ({why}) - the 5 s admin "
+                          "poll is used")
+            self._said_why.add(why)
         if not quiet:
             self._why_not = why
         self.status = why

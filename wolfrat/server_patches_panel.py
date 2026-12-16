@@ -85,6 +85,9 @@ class ServerPatchesPanel(QGroupBox):
         self._reason = reason
         self._seen = None                 # (path, sizes, mtimes) of the last check
         self.report: Optional[sp.Report] = None
+        # Told the long chat state after each check ('colour' / 'plain' / 'off' /
+        # None): the Chat Bot tab warns when its tick disagrees (01-server 19).
+        self.on_long_chat: Optional[Callable[[Optional[str]], None]] = None
 
         box = QVBoxLayout(self)
         box.setSpacing(6)
@@ -163,6 +166,22 @@ class ServerPatchesPanel(QGroupBox):
         self._seen = stamp
         self.report = sp.check(path, self._live)
         self._show(self.report)
+        self._tell_long_chat()
+
+    def _tell_long_chat(self):
+        if self.on_long_chat is None:
+            return
+        state = None
+        for finding in (self.report.findings if self.report is not None else ()):
+            if finding.key == "long_chat":
+                if finding.level == sp.INFO:
+                    state = "off"
+                elif finding.level == sp.GOOD:
+                    state = "colour" if "with colours" in finding.detail else "plain"
+        try:
+            self.on_long_chat(state)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     def _show_message(self, text: str, headline: str = NO_SERVER_HEADLINE):
