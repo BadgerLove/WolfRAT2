@@ -803,6 +803,18 @@ def _forget_chat_ids_outside(tab, messages):
     tab._seen_chat_ids &= window
 
 
+def speaker_is(player, speaker, players) -> bool:
+    """True when ``player`` (a player-list dict) is the one who spoke: his
+    exact name, and no other player's name differs from it only in case
+    (review-1215 verify N-S7: 'dale' swearing used to get 'Dale' kicked)."""
+    name = str(player.get('name', '') if isinstance(player, dict) else '')
+    if not speaker or name != speaker:
+        return False
+    folded = speaker.casefold()
+    return sum(1 for p in players or ()
+               if isinstance(p, dict) and str(p.get('name', '')).casefold() == folded) == 1
+
+
 def schedule_once(owner: QObject, delay_ms: int, callback):
     """Run one callback from an owner-bound timer that shutdown can cancel."""
 
@@ -6252,7 +6264,7 @@ class ChatBotTab(QWidget):
                     # Find player in current player list
                     found = False
                     for p in self.server.players:
-                        if p.get('name', '').lower() == player_name.lower():
+                        if speaker_is(p, player_name, self.server.players):
                             player_target = player_entry_from_legacy(p)
                             name = player_target.name
                             # Cooldown: ignore if this player triggered within last 2 minutes
@@ -6303,7 +6315,7 @@ class ChatBotTab(QWidget):
                     player_target = None
                     display_name = player_name
                     for p in self.server.players:
-                        if p.get('name', '').lower() == player_name.lower():
+                        if speaker_is(p, player_name, self.server.players):
                             player_target = player_entry_from_legacy(p)
                             display_name = player_target.name
                             break
@@ -6398,7 +6410,7 @@ class ChatBotTab(QWidget):
                         player_target = None
                         display_name = player_name
                         for p in self.server.players:
-                            if p.get('name', '').lower() == player_name.lower():
+                            if speaker_is(p, player_name, self.server.players):
                                 player_target = player_entry_from_legacy(p)
                                 display_name = player_target.name
                                 break
@@ -12177,8 +12189,12 @@ class MapVotingTab(QWidget):
         if not isinstance(chat_messages, list):
             return
         for chat_msg in chat_messages:
+            # Never a wrapped tail: a player's long line could carry the
+            # words onto its second piece (review-1215 verify N-S5).
             if (isinstance(chat_msg, dict) and not chat_msg.get('own')
                     and not chat_msg.get('speaker')
+                    and not chat_msg.get('continued')
+                    and not chat_speaker.is_continuation(str(chat_msg.get('text', '')))
                     and str(chat_msg.get('text', '')).lstrip().startswith("Map Voting Started!")):
                 self._another_vote_seen()
         if not self._vote_active:

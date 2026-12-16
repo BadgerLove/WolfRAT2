@@ -226,6 +226,43 @@ def test_a_colon_further_in_than_any_name_holds_nothing():
     assert not cs.looks_spoken("The next map starts in 10 seconds, see you there: GL")
 
 
+def test_chat_bot_acts_on_the_exact_speaker_only(qtbot, tmp_path, monkeypatch):
+    """review-1215 verify N-S7: 'dale' swearing never gets 'Dale' warned, and
+    while two names differ only by case nobody is."""
+    from wolfrat.app import ChatBotTab
+    targets = []
+    monkeypatch.setattr(app_module, "submit_admin",
+                        lambda owner, op, *a, **k: targets.append(op()))
+
+    class BotServer:
+        def __init__(self):
+            self.players = [{"name": n, "id": i, "team": 1, "revision": 7} for i, n in
+                            enumerate(("Dale", "dale", "Ham"), 3)]
+            self.missions, self.mission_entries, self.chat_messages = [], [], []
+
+        def warn_player(self, player, message=""):
+            return player.name
+
+        def punt_player(self, player, message=""):
+            return player.name
+
+        def __getattr__(self, name):
+            return lambda *a, **k: None
+
+    server = BotServer()
+    tab = ChatBotTab(server, DesktopRuntime.isolated(tmp_path))
+    qtbot.addWidget(tab)
+    tab.bad_words = {"badword": "Warn"}
+    tab.update_chat([])
+    tab.update_chat([{"id": 1, "text": "dale: badword", "speaker": "dale", "said": "badword"}])
+    assert targets == []                             # two names alike: nobody
+    server.players = server.players[1:]               # 'Dale' left
+    tab.update_chat([{"id": 2, "text": "dale: badword", "speaker": "dale", "said": "badword"}])
+    assert targets == ["dale"]
+    assert app_module.speaker_is({"name": "Ham"}, "Ham", [{"name": "Ham"}])
+    assert not app_module.speaker_is({"name": "Ham"}, "ham", [{"name": "Ham"}])
+
+
 def test_connecting_to_another_server_starts_over():
     manager, handed = manager_with(NAMES)
     manager._chat_connected_to("10.0.0.1", 4010)
@@ -444,6 +481,18 @@ def test_one_player_cannot_vote_as_many(voting):
     server._apply_chat(("Griefer: a: !2", "Griefer: b: !2", "Nobody-Here: !2",
                         "Alice: " + "W" * 50, "  Bob: !3", "Griefer: !2", "Griefer: !1"))
     assert tab._votes == {"griefer": 2}
+
+
+def test_a_players_wrapped_tail_does_not_stop_this_wolfrats_map_vote(voting):
+    """review-1215 verify N-S5: only an unnamed line of its own counts as
+    another WolfRAT's 'Map Voting Started!'."""
+    server, tab = voting
+    assert tab._vote_stage == "idle"
+    server._apply_chat(("Griefer: " + "x" * 48, "  Map Voting Started! lol"))
+    assert tab._vote_stage == "idle"
+    server._apply_chat(("Griefer: " + "x" * 48, "  Map Voting Started! lol",
+                        "Map Voting Started! Type !1 - !3"))
+    assert tab._vote_stage == "done"                 # the real line still counts
 
 
 def test_votes_typed_before_the_vote_do_not_count(voting):
