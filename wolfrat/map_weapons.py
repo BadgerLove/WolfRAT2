@@ -458,7 +458,7 @@ class MapWeaponsKeeper:
             return None
         if time.time() - float(when) > self.STATE_SECONDS:
             return None
-        return name, bool(data.get("manual", False))
+        return name, data.get("manual", False) is True     # not bool("false") (verify C14)
 
     def _store_state(self) -> None:
         with self._state_lock:

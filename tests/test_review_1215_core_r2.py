@@ -1,0 +1,73 @@
+"""Second review of the shared core (review-1215 verify, core-r2): the smaller
+new faults, each against the real code."""
+
+import json
+import time
+import types
+
+import pytest
+
+from wolfrat import safe_store
+
+
+@pytest.fixture(autouse=True)
+def fresh_store():
+    safe_store.reset()
+    safe_store.set_logger(lambda _line: None)
+    yield
+    safe_store.reset()
+
+
+# ---- N-S11: a hand-edited wrong kind no longer takes a panel down ----------------------
+
+@pytest.mark.parametrize("saved", [
+    {"mode": ["wolfrat"]},                           # unhashable: used to raise TypeError
+    {"mode": {"x": 1}},
+    {"trigger": "Infinity"},
+    {"trigger": 1e999},                              # json: Infinity -> OverflowError
+])
+def test_auto_balance_panel_opens_with_a_wrong_value(qtbot, tmp_path, saved):
+    pytest.importorskip("PyQt6")
+    from wolfrat.auto_balance import MODE_OFF
+    from wolfrat.auto_balance_panel import SETTINGS_FILE, AutoBalancePanel
+    text = json.dumps(saved).replace("1e+999", "Infinity").replace('"Infinity"', "Infinity")
+    (tmp_path / SETTINGS_FILE).write_text(text, encoding="utf-8")
+    panel = AutoBalancePanel(str(tmp_path), say=lambda _t: None, move=lambda *_a: None,
+                             set_jo_balance=lambda _on: None)
+    qtbot.addWidget(panel)
+    if "mode" in saved:
+        assert panel.mode == MODE_OFF
+
+
+def test_scoreboard_time_panel_opens_with_an_endless_number(qtbot, tmp_path):
+    pytest.importorskip("PyQt6")
+    from wolfrat import scoreboard_time_panel as stp
+    (tmp_path / stp.SETTINGS_FILE).write_text('{"enabled": true, "seconds": Infinity}',
+                                              encoding="utf-8")
+    panel = stp.ScoreboardTimePanel(str(tmp_path))
+    qtbot.addWidget(panel)
+    assert panel.timer.seconds == stp.DEFAULT_SECONDS
+    panel._clock.stop()
+
+
+# ---- C14: "false" typed by hand is not true --------------------------------------------
+
+def test_first_blood_announced_false_as_text_is_false(tmp_path):
+    from wolfrat.first_blood_state import FirstBloodStore
+    path = tmp_path / "wolfrat_first_blood_map.json"
+    path.write_text(json.dumps({"map": "A.bms", "announced": "false", "pid": 1e999}),
+                    encoding="utf-8")
+    store = FirstBloodStore(path)
+    assert store._load() is None or store._load().announced is False   # 1e999 pid: nothing, no crash
+    path.write_text(json.dumps({"map": "A.bms", "announced": "false"}), encoding="utf-8")
+    assert FirstBloodStore(path)._load().announced is False
+
+
+def test_map_weapons_manual_false_as_text_is_false(tmp_path):
+    from wolfrat.map_weapons import MapWeaponsKeeper
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps({"map": "A.bms", "at": time.time(), "manual": "false"}),
+                    encoding="utf-8")
+    keeper = types.SimpleNamespace(_state_path=str(path), STATE_LABEL="state",
+                                   STATE_SECONDS=MapWeaponsKeeper.STATE_SECONDS)
+    assert MapWeaponsKeeper._load_state(keeper, time.time) == ("A.bms", False)
