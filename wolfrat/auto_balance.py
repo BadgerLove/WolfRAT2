@@ -107,7 +107,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-from wolfrat import coop_guard, vote_rules
+from wolfrat import coop_guard, game_modes, vote_rules
 from wolfrat.admin_commands import MAX_CHAT_LEN
 
 MODE_OFF, MODE_JOINTOPS, MODE_WOLFRAT = "off", "jointops", "wolfrat"
@@ -196,9 +196,14 @@ class Note:
 
 def is_team_game(game_type: Optional[int], map_filename: Optional[str]) -> bool:
     """Team modes only, never co-op.  The server's own game type when WolfRAT
-    can read it (same PC), otherwise the map filename (as Map Voting does)."""
+    can read it (same PC), otherwise the map filename (as Map Voting does).
+
+    King of the Hill (0x00001) is balanced like any team mode (Dale 2026-12-16:
+    'KOTH is the same, needs teams sorting like normal'; game_modes.has_teams).
+    The admin swap flips a player between teams 1 and 2 in any game type
+    (kong.c 39047-39048, see extra_teams)."""
     if game_type is not None:
-        return bool(game_type & 0x10000) and not coop_guard.is_coop(game_type)
+        return game_modes.has_teams(game_type) and not coop_guard.is_coop(game_type)
     return vote_rules.game_mode(map_filename) in TEAM_FAMILIES
 
 
