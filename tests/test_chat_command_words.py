@@ -207,7 +207,8 @@ def test_a_vote_for_a_map_of_several_words(rig):
 def test_a_vote_for_a_map_outside_the_rotation_is_refused(rig):
     """review-1215 (Dale 2026-12-15): only maps in the rotation can be voted."""
     rig.game("Griefer", "!vote cross roads")
-    assert rig.server.chat == ["Only maps in the rotation can be voted. Type !list"]
+    # Round 2 N4: names rotation maps itself ('!list' is no longer a public list)
+    assert rig.server.chat == ["Rotation maps only, e.g. rapidstrike"]
     assert not rig.tab._vote_active
 
 

@@ -168,11 +168,19 @@ def choices_lines(typed: str, choices: list, limit: int = 59, max_lines: int = 2
         shown = entry.file if len(titles.get(entry.name, ())) > 1 else entry.name
         if shown not in names:
             names.append(shown)
-    lines, line = [], "Which one? "
+    def trimmed(name, room):
+        return name if len(name) <= room else name[:max(1, room - 3)].rstrip() + "..."
+
+    head = "Which one? "
+    lines, line = [], head
     for index, name in enumerate(names):
-        piece = name if line.endswith("? ") else ", " + name
         # 05 B13: a line broken here gets a ',' too, so keep room for it.
         room = limit if index == len(names) - 1 else limit - 1
+        if line == head:
+            # Round 2 N3: a long first title used to leave a bare 'Which one? ,'
+            # and hide the second map: trim it to fit instead.
+            name = trimmed(name, room - len(head))
+        piece = name if line.endswith("? ") else ", " + name
         if len(line) + len(piece) > room:
             if len(lines) + 1 >= max_lines:
                 more = f" +{len(names) - index} more"
@@ -180,7 +188,7 @@ def choices_lines(typed: str, choices: list, limit: int = 59, max_lines: int = 2
                 lines.append(line + more)
                 return lines
             lines.append(line + ",")
-            line = name
+            line = trimmed(name, room)
         else:
             line += piece
     lines.append(line)
