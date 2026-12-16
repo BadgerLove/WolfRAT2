@@ -51,7 +51,8 @@ from typing import Callable, Optional, Sequence
 
 from wolfrat.admin_commands import WeaponEntry, WeaponMode
 
-_EXTENSION = re.compile(r"\.(bms|npj|mis)$", re.IGNORECASE)   # as weather_dynamic
+_EXTENSION = re.compile(r"\.(bms|npj|npz|mis)$", re.IGNORECASE)   # .npz too (05 B15)
+_MAP_FILE = re.compile(r"\.(?:bms|npj|npz)\b", re.IGNORECASE)
 
 
 def map_key(name: str) -> str:
@@ -62,9 +63,14 @@ def map_key(name: str) -> str:
 
 NO_RULE_ALL_YES = "all_yes"
 NO_RULE_LEAVE = "leave"
+NO_RULE_DEFAULT = "default"
 NO_RULE_LABELS = {
     NO_RULE_ALL_YES: "Every weapon Yes",
-    NO_RULE_LEAVE: "Leave them as they are",
+    # 07 A1: 'Leave them as they are' meant the LAST map's weapons (the game
+    # does not reset its table at a map change), so it says so now.
+    NO_RULE_LEAVE: "Keep the last map's weapons",
+    # 07 A7: the server's own normal weapons, as the owner saved them.
+    NO_RULE_DEFAULT: "My saved default weapons",
 }
 MODE_WORD = {WeaponMode.ALWAYS: "Yes", WeaponMode.ARMORY: "Armory", WeaponMode.NEVER: "No"}
 
@@ -77,6 +83,7 @@ ROUND_OVER_FLAG = 0x024C1928
 RETRY_SECONDS = 3.0
 MAX_ATTEMPTS = 3
 MAX_APPLIES_PER_MAP = 3   # failures + 'changed back' re-applies, then wait for the next map
+ALL_YES = "\x00every weapon Yes"   # a request that is not a map: put every weapon back to Yes
 
 
 @dataclass
@@ -132,10 +139,15 @@ class MapWeaponsConfig:
     enabled: bool = False          # off until the admin ticks it: it overrides game.cfg weapons
     no_rule: str = NO_RULE_ALL_YES
     rules: list = field(default_factory=list)
+    default: dict = field(default_factory=dict)   # weapon name -> mode for NO_RULE_DEFAULT
+
+    def default_rule(self) -> Optional["MapRule"]:
+        return MapRule(match="(maps without a rule)", weapons=dict(self.default)) if self.default else None
 
     def to_json(self) -> dict:
         return {"enabled": self.enabled, "no_rule": self.no_rule,
-                "rules": [rule.to_json() for rule in self.rules]}
+                "rules": [rule.to_json() for rule in self.rules],
+                "default": dict(self.default)}
 
     @classmethod
     def from_json(cls, data: dict) -> "MapWeaponsConfig":
@@ -152,6 +164,11 @@ class MapWeaponsConfig:
                 rule = None
             if rule is not None:
                 config.rules.append(rule)
+        given = data.get("default")
+        for name, word in (given.items() if isinstance(given, dict) else ()):
+            word = str(word).upper()
+            if word in WeaponMode.__members__:
+                config.default[str(name)] = word
         return config
 
 
@@ -189,22 +206,33 @@ def save_config(path: str, config: MapWeaponsConfig) -> bool:
     return safe_store.save(path, config.to_json(), label=LABEL, indent=1, merge=_merge, adopt=adopt)
 
 
+def file_key(name: str) -> str:
+    """The map's exact file name, any case, without its extension:
+    'AS-Villa.bms' -> 'as-villa'. Unlike map_key, nothing else is dropped."""
+    return _EXTENSION.sub("", (name or "").strip()).casefold()
+
+
 def rule_for(map_name: Optional[str], rules: Sequence[MapRule]) -> Optional[MapRule]:
-    """Exact name first, then the longest rule name found inside the map's name
-    (or the map's inside the rule's). No "close spelling" guess: the wrong
-    guess here would hand a map somebody else's weapons."""
-    target = map_key(map_name or "")
+    """The rule saved for exactly this map file (any case, extension or not).
+
+    Review 2026-12-15 (05 B3 / 07): a rule used to also cover any map whose
+    name contained it, so MegaCity's weapons went to MegaCity2 and
+    MegaCityNoHeli, and AS-Villa's to AAS-Villa.  Exact file names only now;
+    a rule that matches no map on the server is marked on the Weapons tab."""
+    target = file_key(map_name or "")
     if not target:
         return None
     for rule in rules:
-        if map_key(rule.match) == target:
+        if file_key(rule.match) == target:
             return rule
-    contained = [(len(map_key(rule.match)), index, rule) for index, rule in enumerate(rules)
-                 if len(map_key(rule.match)) >= 4
-                 and (map_key(rule.match) in target or target in map_key(rule.match))]
-    if contained:
-        return max(contained, key=lambda item: (item[0], -item[1]))[2]
     return None
+
+
+def rule_matches_a_map(rule: MapRule, map_files) -> bool:
+    """True when ``rule`` is for one of ``map_files`` (05 B4: a renamed map
+    loses its rule without a word, so such rules are marked)."""
+    key = file_key(rule.match)
+    return any(file_key(name) == key for name in map_files or ())
 
 
 def targets(entries: Sequence[WeaponEntry], rule: Optional[MapRule],
@@ -216,6 +244,15 @@ def targets(entries: Sequence[WeaponEntry], rule: Optional[MapRule],
             return None
         return {entry.admdef_id: WeaponMode.ALWAYS for entry in entries}
     return {entry.admdef_id: rule.mode_for(entry.name) for entry in entries}
+
+
+def rule_or_default(map_name, config: "MapWeaponsConfig") -> Optional[MapRule]:
+    """The map's own rule, else the saved defaults when the owner picked
+    'My saved default weapons' for maps without a rule (07 A7)."""
+    rule = rule_for(map_name, config.rules)
+    if rule is None and config.no_rule == NO_RULE_DEFAULT:
+        return config.default_rule()
+    return rule
 
 
 @dataclass(frozen=True)
@@ -260,46 +297,84 @@ def full_plan(entries: Sequence[WeaponEntry], wanted: dict) -> list:
                            if entry.admdef_id in wanted and wanted[entry.admdef_id] is not base]
 
 
+def _line_file(line: str) -> str:
+    """The file name of one MISSION LIST line.  Taken up to its extension,
+    so 'AS - Black Rock TAC.npj' stays whole (05 B2: it was cut to 'AS')."""
+    text = re.sub(r"<[^>]*>", "", str(line or "")).strip()
+    head = re.match(r"^\d+\s*[:.]\s*", text)
+    if head:
+        text = text[head.end():]
+    found = _MAP_FILE.search(text)
+    if found:
+        return text[:found.end()].strip()
+    return text.split(" - ")[0].strip()
+
+
 def _mission_rows(lines) -> list:
-    """(file name, current?, next?) for each MISSION LIST line."""
-    import re
+    """(file name, current?, next?, x2?, flipped?) for each MISSION LIST line.
+    '(2x)' / '(IS FLIPPED)' are printed by the server (Kong.c L38659-38680)."""
     rows = []
     for line in lines or ():
-        if " - " not in line:
+        line = str(line)
+        if " - " not in line and not _MAP_FILE.search(line):
             continue
-        name = line.split(" - ")[0].strip()
-        if ":" in name[:5]:
-            name = name.split(":", 1)[1].strip()
-        name = re.sub(r"<[^>]*>", "", name).strip()
+        name = _line_file(line)
         if name:
-            rows.append((name, "<CURRENT MISSION>" in line, "<NEXT MISSION>" in line))
+            rows.append((name, "<CURRENT MISSION>" in line, "<NEXT MISSION>" in line,
+                         "(2x)" in line, "(IS FLIPPED)" in line))
     return rows
 
 
-def next_map_from_missions(lines) -> Optional[str]:
-    """The map the server loads next: the <NEXT MISSION> row, else the row
-    after <CURRENT MISSION> (wrapping), else None."""
-    rows = _mission_rows(lines)
-    for name, _current, is_next in rows:
+def next_from_rows(rows) -> Optional[str]:
+    """The map the server loads next, from (name, current, next, x2, flipped)
+    rows (07 A2; OpenNova novaworld-net-re.md 5.70.4-5.70.5):
+    the <NEXT MISSION> row (a SETNEXT skips an x2 second half); else, when
+    the map being played is x2 and in its first half (not flipped), the SAME
+    map (the server replays it, sides swapped); else the row after it.
+    Several rows marked current: unknown (the after-load apply does the work)."""
+    rows = list(rows)
+    for name, _current, is_next, _x2, _flipped in rows:
         if is_next:
             return name
-    for index, (_name, current, _next) in enumerate(rows):
+    current = [index for index, row in enumerate(rows) if row[1]]
+    if len(current) != 1:
+        return None
+    index = current[0]
+    name, _c, _n, x2, flipped = rows[index]
+    if x2 and not flipped:
+        return name
+    return rows[(index + 1) % len(rows)][0]
+
+
+def next_map_from_missions(lines) -> Optional[str]:
+    """The map the server loads next (see next_from_rows)."""
+    return next_from_rows(_mission_rows(lines))
+
+
+def next_from_entries(entries) -> Optional[str]:
+    """next_from_rows for MissionEntry records: ServerManager's own copy of
+    this rule (protocol._next_mission_filename) used to ignore x2."""
+    rows = [(e.filename, bool(e.is_current), bool(e.is_next), bool(e.double_time),
+             bool(e.is_flipped))
+            for e in sorted(entries or (), key=lambda e: e.queue_index)]
+    return next_from_rows(rows)
+
+
+def current_half(lines) -> Optional[bool]:
+    """True when the map being played is in its second (flipped) half, False
+    in its first, None when the list does not say."""
+    for _name, current, _next, x2, flipped in _mission_rows(lines):
         if current:
-            return rows[(index + 1) % len(rows)][0]
+            return bool(flipped) if x2 else None
     return None
 
 
 def current_map_from_missions(lines) -> Optional[str]:
     """The <CURRENT MISSION> file name from MISSION LIST lines (the parse the
-    Weather and Sprees tabs use)."""
-    import re
+    Weather and Sprees tabs use), kept whole when it holds ' - ' (05 B2)."""
     for line in lines or ():
-        if "<CURRENT MISSION>" in line:
-            current = line.split(" - ")[0].strip()
-            if ":" in current[:5]:
-                current = current.split(":", 1)[1].strip()
-            current = re.sub(r"<[^>]*>", "", current).strip()
-            return current or None
+        if "<CURRENT MISSION>" in str(line):
+            return _line_file(line) or None
     return None
 
 
@@ -359,10 +434,38 @@ class MapWeaponsKeeper:
         self._recheck_after_connect = False
         self._manual = False                     # the admin changed weapons by hand on this map
         self._applies_this_map = 0
+        self._half: Optional[bool] = None        # x2 map: False = first half, True = second
         self.last_status = "Not run yet."
         self.applying: Optional[str] = None      # map whose weapons are being set right now
+        # 07 A9: 'map X applied / changed by hand' survives a WolfRAT restart,
+        # so a restart mid-round does not undo the owner's hand changes.
+        self._state_path = self.path[:-5] + "_state.json" if self.path.endswith(".json") \
+            else self.path + ".state"
+        self._state_lock = threading.Lock()
+        self._restored = self._load_state(clock)
         if start_thread:
             threading.Thread(target=self._run, name="map-weapons", daemon=True).start()
+
+    # ------------------------------------------------------------- state
+    STATE_LABEL = "Map Weapons' last map (wolfrat_map_weapons_state.json)"
+    STATE_SECONDS = 90 * 60    # older than a long round: not the same round any more
+
+    def _load_state(self, clock) -> Optional[tuple]:
+        data = safe_store.load_data(self._state_path, label=self.STATE_LABEL)
+        name = data.get("map") if isinstance(data, dict) else None
+        when = data.get("at") if isinstance(data, dict) else None
+        if not isinstance(name, str) or not name or not isinstance(when, (int, float)):
+            return None
+        if time.time() - float(when) > self.STATE_SECONDS:
+            return None
+        return name, bool(data.get("manual", False))
+
+    def _store_state(self) -> None:
+        with self._state_lock:
+            safe_store.save(self._state_path,
+                            {"map": self.applied_map or "", "manual": bool(self._manual),
+                             "at": round(time.time())},
+                            label=self.STATE_LABEL)
 
     # ------------------------------------------------------------- settings
     def save(self) -> None:
@@ -387,10 +490,11 @@ class MapWeaponsKeeper:
         rule = MapRule(match=match, label=label,
                        weapons={entry.name: entry.mode.value for entry in entries},
                        saved=time.strftime("%Y-%m-%d %H:%M"))
-        self.config.rules = [old for old in self.config.rules if map_key(old.match) != map_key(match)]
+        # exact file names (review-1215): 'AS_Villa' no longer replaces 'AS-Villa'
+        self.config.rules = [old for old in self.config.rules if file_key(old.match) != file_key(match)]
         self.config.rules.append(rule)
         self.save()
-        if map_key(match) and map_key(match) == map_key(self.current_map or ""):
+        if file_key(match) and file_key(match) == file_key(self.current_map or ""):
             self.applied_map = self.current_map   # it IS what the server has right now
             self._manual = False
         return rule
@@ -401,30 +505,55 @@ class MapWeaponsKeeper:
         The maps do not need to be playing. Returns the new rules."""
         made = []
         for map_name, label in maps:
-            key = map_key(map_name)
-            if not key or key == map_key(source.match):
+            key = file_key(map_name)
+            if not key or key == file_key(source.match):
                 continue
             rule = MapRule(match=map_name.strip(), label=label or "", weapons=dict(source.weapons),
                            saved=time.strftime("%Y-%m-%d %H:%M"))
-            self.config.rules = [old for old in self.config.rules if map_key(old.match) != key]
+            self.config.rules = [old for old in self.config.rules if file_key(old.match) != key]
             self.config.rules.append(rule)
             made.append(rule)
         if made:
             self.save()
-        current = map_key(self.current_map or "")
-        if self.config.enabled and current and any(map_key(rule.match) == current for rule in made):
+        current = file_key(self.current_map or "")
+        if self.config.enabled and current and any(file_key(rule.match) == current for rule in made):
             self._manual = False                     # the map being played just got new weapons
             self._applies_this_map = 0
             self._ask(self.current_map, "rule copied")
         return made
 
     def remove_rule(self, match: str) -> None:
-        self.config.rules = [rule for rule in self.config.rules if map_key(rule.match) != map_key(match)]
+        self.config.rules = [rule for rule in self.config.rules if file_key(rule.match) != file_key(match)]
         self.save()
 
+    def save_default(self, entries: Sequence[WeaponEntry]) -> int:
+        """07 A7: the live table becomes 'My saved default weapons' for maps
+        without a rule (the server's own game.cfg weapons, as the owner
+        has them).  Returns how many weapons were saved."""
+        self.config.default = {entry.name: entry.mode.value for entry in entries}
+        self.save()
+        return len(self.config.default)
+
+    def all_yes_now(self, reason: str = "Map Weapons off") -> None:
+        """07 A1: put every weapon back to Yes on the server now (the game
+        keeps the last map's table at a map change, so turning Map Weapons off
+        used to leave a restricted list on for the rest of the evening)."""
+        self._ask(ALL_YES, reason)
+
+    def preparing_next(self) -> Optional[str]:
+        """The next map, while its weapons are already on the server and the
+        current map has not changed yet (07 A10), else None."""
+        recent = self._prepared
+        if not recent or self._clock() - recent[1] >= PREPARED_SECONDS:
+            return None
+        if recent[0] == map_key(self.current_map or ""):
+            return None
+        return self.next_map
+
     # ------------------------------------------------------------- triggers
-    def on_map(self, map_name: Optional[str]) -> None:
-        """Called on every mission poll with the server's current map."""
+    def on_map(self, map_name: Optional[str], half: Optional[bool] = None) -> None:
+        """Called on every mission poll with the server's current map (and,
+        on an x2 map, which half is being played)."""
         if not map_name:
             return
         changed = map_name != self.current_map
@@ -432,6 +561,21 @@ class MapWeaponsKeeper:
         if changed:
             self._manual = False
             self._applies_this_map = 0
+            self._half = half
+            restored, self._restored = self._restored, None
+            if restored is not None and restored[0] == map_name:
+                # 07 A9: WolfRAT restarted on the map it already did: keep the
+                # owner's hand changes, no new apply.
+                self.applied_map, self._manual = map_name, restored[1]
+        elif half is not None and self._half is not None and half != self._half:
+            # 07 A2: the second half of an x2 map: the hand-change mark is
+            # cleared and this map's weapons are checked again.
+            self._half = half
+            self._manual = False
+            self._applies_this_map = 0
+            self.applied_map = None
+        elif half is not None:
+            self._half = half
         if not self.config.enabled:
             return
         if manual_mode.quiet():
@@ -457,14 +601,16 @@ class MapWeaponsKeeper:
             return []
         if manual_mode.quiet():
             return []
-        rule = rule_for(next_map, self.config.rules)
+        rule = rule_or_default(next_map, self.config)
         wanted = targets(entries, rule, self.config.no_rule)
         if wanted is None:
             return []
         steps = full_plan(entries, wanted)
         self._prepared = (map_key(next_map), self._clock())
         name = f"rule '{rule.match}'" if rule else "no rule"
-        self._say(f"{next_map}: {name} set before the switch ({len(steps)} command(s)).")
+        # 07 A11: said before anything is sent, so it says 'sending'; the
+        # server manager logs how many were set once they have run.
+        self._say(f"{next_map}: {name} - sending {len(steps)} command(s) before the switch.")
         return [(step.mode, step.entry) for step in steps]
 
     def round_over(self) -> None:
@@ -489,6 +635,8 @@ class MapWeaponsKeeper:
     def note_manual_change(self) -> None:
         """The admin set weapons by hand: leave this map alone until it changes."""
         self._manual = True
+        if self.applied_map:
+            self._store_state()
 
     def apply_now(self) -> None:
         if self.current_map:
@@ -526,11 +674,29 @@ class MapWeaponsKeeper:
                 finally:
                     self.applying = None
 
+    def _all_yes(self, reason: str) -> Optional[tuple]:
+        try:
+            entries = list(self._list())
+            wanted = {entry.admdef_id: WeaponMode.ALWAYS for entry in entries}
+            steps = plan(entries, wanted)
+            for step in steps:
+                if step.entry is None:
+                    self._set_all(step.mode)
+                else:
+                    self._set_one(step.entry, step.mode)
+            self._say(f"every weapon back to Yes ({reason})" if steps
+                      else f"every weapon is Yes already ({reason})")
+        except Exception as error:  # noqa: BLE001 - on the status line
+            self._say(f"could not put every weapon back to Yes: {type(error).__name__}: {error}")
+        return None
+
     def apply(self, map_name: str, reason: str) -> Optional[tuple]:
         """One map's apply + its later check. Returns a newer request that
         arrived meanwhile (the worker runs it next), else None."""
+        if map_name == ALL_YES:
+            return self._all_yes(reason)
         started = self._clock()
-        rule = rule_for(map_name, self.config.rules)
+        rule = rule_or_default(map_name, self.config)
         name = f"rule '{rule.match}'" if rule else "no rule"
         early = reason == BEFORE_LOAD             # for the NEXT map: the after-load apply still checks it
         if not early:
@@ -544,7 +710,7 @@ class MapWeaponsKeeper:
                     raise RuntimeError("the server sent an empty weapon list")
                 wanted = targets(entries, rule, self.config.no_rule)
                 if wanted is None:
-                    self._say(f"{map_name}: no rule - weapons left as they are ({reason}).")
+                    self._say(f"{map_name}: no rule - the last map's weapons kept ({reason}).")
                     return None
                 steps = plan(entries, wanted)
                 for step in steps:
@@ -577,6 +743,7 @@ class MapWeaponsKeeper:
             self._say(f"{map_name}: {name} - already right ({mix}) ({reason}).")
         if early:
             return None
+        self._store_state()
         self.applying = None                     # set; the later look is only a check
         return self._recheck(map_name, wanted, name)
 

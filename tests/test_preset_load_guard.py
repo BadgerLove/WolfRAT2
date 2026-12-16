@@ -201,7 +201,12 @@ def test_every_list_change_waits_while_a_load_is_running(qtbot, tmp_path, monkey
     assert all("still putting maps on the server (loading '1-coop': 0 of 3 done)" in text
                for _kind, text in boxes)
     with open(tmp_path / "wolfrat_rotations.json", encoding="utf-8") as handle:
-        assert json.load(handle) == {"1-coop": PRESET}  # Save did nothing
+        saved = json.load(handle)
+    # review-1215 05 A4: the Replace kept the old cycle as '_before last change'
+    # when it started; Save during the load added nothing.
+    assert saved.pop("_before last change") == [
+        {"file": f"OLD{i}.bms", "count": 1} for i in (1, 2, 3)]
+    assert saved == {"1-coop": PRESET}  # Save did nothing
 
 
 def test_the_guard_shows_progress_and_frees_up_when_the_load_ends(qtbot, tmp_path, monkeypatch, boxes):

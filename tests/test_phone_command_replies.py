@@ -183,13 +183,18 @@ def test_map_votes(rig):
     refused(rig, "!skip", "Need at least 1 player to vote")
     rig.tab._skip_cooldown_until = __import__("time").time() + 125
     answer = rig.phone("!skip")
-    assert answer["ok"] is False and answer["error"].startswith("Skip on cooldown - 2m ")
+    # review-1215: the 15-minute pause (vote_pause.py), worded 'paused'.
+    assert answer["ok"] is False and answer["error"].startswith("Skip votes paused - 2m ")
     assert rig.server.chat == []
+    rig.tab._skip_cooldown_until = 0
+    # review-1215 08 3.10: one vote at a time, of either kind.
     rig.tab._vote_active = True
-    refused(rig, "!vote crossroads", "Vote already in progress")
+    refused(rig, "!vote crossroads", "A vote is running - type !yes")
+    refused(rig, "!skip", "A vote is running - type !yes")
     rig.tab._vote_active = False
     rig.tab._skip_active = True
-    refused(rig, "!skip", "Skip vote already in progress")
+    refused(rig, "!skip", "A vote is running - type !yes")
+    refused(rig, "!vote crossroads", "A vote is running - type !yes")
 
 
 def test_votes_and_stats_switched_off_say_so_on_the_phone_only(rig):
@@ -256,7 +261,7 @@ def test_several_maps_fit_the_name(rig):
     ("!sky toxic", ["Sky: Toxic until the map changes."], None),
     ("!weather on rare", ["Weather ON: rare - a front every 25-60 min"], None),
     ("!weather status", ["Weather is off. Mods can type !weather on"], None),
-    ("!list", ["Rotation: 1.rapidstrike"], None),
+    ("!list", ["1 map in the rotation."], None),   # review-1215 08 3.4
     ("!startgame", ["Game starting in 5 seconds!"], None),
     ("!startvote", ["Mod Web Admin forced an early end-of-match map vote."], None),
 ])

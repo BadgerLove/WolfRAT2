@@ -172,7 +172,8 @@ def test_missions_controls_that_did_nothing_useful_are_gone(qtbot, tmp_path):
 
     labels = {b.text() for b in tab.findChildren(QPushButton)}
     assert not labels & {"Save Auto\nRotation", "Review\nChat Log"}
-    assert [c.text() for c in tab.findChildren(QCheckBox)] == ["TAC Match priority"]
+    # review-1215 05 A10: the one tick box says what it does now.
+    assert [c.text() for c in tab.findChildren(QCheckBox)] == ["!map prefers\nTAC versions"]
     for gone in ("_ok_clicked", "_review_chat_log", "auto_apply_rotation",
                  "_build_auto_preset", "_auto_refresh_tick", "_toggle_auto_refresh",
                  "_refresh_all"):
@@ -228,18 +229,23 @@ def _mods_tab(qtbot, tmp_path):
     return tab, sent
 
 
-def test_vote_has_no_cooldown(qtbot, tmp_path):
-    """Dale's call (2026-09-21): !vote is NOT rate limited, unlike !skip.
-
-    The old code wrote _vote_cooldown_until and never read it; the dead
-    variable is gone rather than enforced.
-    """
+def test_a_failed_vote_pauses_votes_for_15_minutes(qtbot, tmp_path):
+    """Dale's decision of 2026-12-15 REPLACES his 2026-09-21 'no cooldown
+    for !vote': after a FAILED vote, the same 15-minute pause as after a
+    passed skip, server-wide, kept across a WolfRAT restart (vote_pause.py).
+    A passed vote does not pause.  The full chat-path tests are in
+    test_player_votes_1215.py."""
     tab, sent = _mods_tab(qtbot, tmp_path)
-    tab.server.players = []  # fails the later 2-player gate, proving no earlier gate
-    tab._check_mod_command("dale: !vote crossroads")
-    assert not any("cooldown" in m.lower() for m in sent)
-    assert any("2 players" in m for m in sent)
-    tab._vote_transition_succeeded()
+    pause_server = tab._pause_server()
+    tab._vote_transition_succeeded()                       # passed: no pause
+    assert tab._vote_pause.left(pause_server, "vote") == 0
+    tab._vote_active, tab._vote_map_name = True, "Crossroads"
+    tab._vote_voters, tab._vote_total = set(), 4
+    tab._vote_expired()                                    # failed: 15 minutes
+    assert 14 * 60 < tab._vote_pause.left(pause_server, "vote") <= 15 * 60
+    assert any("Paused 15 min" in m for m in sent)
+    again, _ = _mods_tab(qtbot, tmp_path)                  # a WolfRAT restart
+    assert again._vote_pause.left(pause_server, "vote") > 14 * 60
     assert not hasattr(tab, "_vote_cooldown_until")
 
 

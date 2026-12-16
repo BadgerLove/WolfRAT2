@@ -27,6 +27,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Optional
 
+from .map_names import MAX_FILE_NAME   # the one shared limit (31)
+
 DLL_NAME = "wolfrat_maprescan.dll"
 LOADED_PREFIX = "wolfrat_maprescan_"
 EXPORT_NAME = b"WolfRatMapRescan"
@@ -35,7 +37,6 @@ VERSION = 1
 
 SITE = 0x5268F1                 # call CAdminServer_ProcessFrame in Game_ProcessMainFrame
 ADMIN_PUMP = 0x406F50
-MAX_FILE_NAME = 31              # 32 or more crashes the server as the map loads
 MISSION_EXTENSIONS = (".bms", ".npj", ".npz")
 NAMES, NAME_SHOW = 16, 64
 
