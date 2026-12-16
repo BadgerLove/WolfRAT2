@@ -10150,32 +10150,22 @@ class ModsTab(QWidget):
                 no_player()
                 return None
             online = [p.get('name', '') for p in (self.server.players or ())]
-            folded = {mod_grant._folded(n): n for n in online if n}
-            plain = {}
-            for n in online:
-                if n:
-                    plain.setdefault(mod_grant._plain(n), []).append(n)
-            name, used = None, 0
-            for count in range(len(words), 0, -1):
-                typed = ' '.join(words[:count])
-                hit = folded.get(mod_grant._folded(typed))
-                if hit is None and len(plain.get(mod_grant._plain(typed), ())) == 1 \
-                        and mod_grant._plain(typed):
-                    hit = plain[mod_grant._plain(typed)][0]
-                if hit is not None:
-                    name, used = hit, count
-                    break
-            if name is None:
-                match = mod_grant.match_name(words[0], online)
-                if match.choices:
-                    self.mod_log.addItem(f"[{now}] {display_name} tried to {verb} '{words[0]}' - "
-                                         f"fits {', '.join(match.choices[:6])}")
-                    refuse(mod_grant.choices_line(match.choices), f"Send {verb} choices")
-                    return None
-                if match.name is not None and len(mod_grant._plain(words[0])) < 3:
-                    refuse("Type at least 3 letters of the player's name.", f"Send {verb} usage")
-                    return None
-                name, used = match.name, 1
+            # Exact names first; a loose fit (spaces / punctuation / accents ignored) only
+            # when nothing fits exactly, and 'Which one' whenever they disagree (verify
+            # round 2: '!kick Bob spam' kicked BobSpam).  mod_grant.match_leading_words.
+            match, used = mod_grant.match_leading_words(words, online)
+            if match.choices:
+                self.mod_log.addItem(f"[{now}] {display_name} tried to {verb} "
+                                     f"'{' '.join(words[:max(used, 1)])}' - "
+                                     f"fits {', '.join(match.choices[:6])}")
+                refuse(mod_grant.choices_line(match.choices), f"Send {verb} choices")
+                return None
+            name = match.name
+            if name is not None and mod_grant._folded(name) != mod_grant._folded(' '.join(words[:used])) \
+                    and mod_grant._plain(name) != mod_grant._plain(' '.join(words[:used])) \
+                    and len(mod_grant._plain(words[0])) < 3:
+                refuse("Type at least 3 letters of the player's name.", f"Send {verb} usage")
+                return None
             if name is None:
                 self.mod_log.addItem(f"[{now}] {display_name} tried to {verb} but player not found")
                 no_player()
