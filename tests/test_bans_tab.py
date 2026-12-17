@@ -167,6 +167,12 @@ def test_punt_on_sight_hands_over_the_whole_player_record(tmp_path):
 
 def test_pages_scroll_instead_of_squashing(tmp_path):
     from PyQt6.QtWidgets import QScrollArea
+    # Measured in Qt's plain look: no style sheet on the app (conftest puts the
+    # app's sheet back after every test; set here too so no earlier test decides
+    # it).  It failed whenever start_desktop had run first and left DARK_STYLE on
+    # the app (2026-12-17).  NOT the program's own look: with DARK_STYLE the
+    # Ban list page needs 501 px here and does not fit (see the 2026-12-17 report).
+    _app.setStyleSheet("")
     rig = Rig(tmp_path)
     assert [rig.tab.pages.tabText(i) for i in range(rig.tab.pages.count())] ==         ["Ban list", "Whitelist", "Player history", "Connection checks", "Idle kick"]
     assert all(isinstance(rig.tab.pages.widget(i), QScrollArea) for i in range(5))

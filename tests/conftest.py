@@ -10,10 +10,22 @@
 2. safe_store keeps per-run state (which files failed to load, whether the owner
    has been shown the message); every test starts from a fresh run so one test's
    damaged file never holds another test's saves (review-1215 17-core pattern 1).
+0. Offscreen Qt for the whole run, set here because this file is imported before
+   any test module.  The QApplication is made once, at collection, by the first
+   module that makes one (test_announce_lines.py does, without asking for
+   offscreen); a later module's own ``setdefault("QT_QPA_PLATFORM", "offscreen")``
+   comes too late.  Started without the variable, the whole run was on the real
+   Windows platform (Segoe UI fonts) and the Bans tab's
+   test_pages_scroll_instead_of_squashing failed 484 > 460 while passing alone
+   (2026-12-17).  A run that sets QT_QPA_PLATFORM itself keeps its choice.
 """
-import pytest
+import os
 
-from wolfrat import safe_store
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pytest  # noqa: E402
+
+from wolfrat import safe_store  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -40,6 +52,32 @@ def _fresh_safe_store():
     safe_store.reset()
     yield
     safe_store.reset()
+
+
+@pytest.fixture(autouse=True)
+def _app_style_sheet_put_back():
+    """4. The QApplication is one for the whole run, so a style sheet set on it
+    stays for every later test.  ``start_desktop`` (test_desktop_runtime,
+    test_page_guard ...) and test_now_playing_tab's ``make_tab`` put the
+    program's DARK_STYLE on it and never take it off; the dark look's taller
+    buttons and headers then changed later layout tests (the Bans tab's
+    test_pages_scroll_instead_of_squashing: Ban list 501 px against 449 after
+    start_desktop, 433 px without it - 2026-12-17).  Each test gets the app's
+    style sheet back as it found it; a test that wants the dark look sets it
+    itself."""
+    def app():
+        try:
+            from PyQt6.QtWidgets import QApplication
+        except Exception:             # PyQt6 missing: no app, nothing to put back
+            return None
+        return QApplication.instance()
+
+    before = app()
+    sheet = before.styleSheet() if before is not None else ""
+    yield
+    after = app()
+    if after is not None and after.styleSheet() != sheet:
+        after.setStyleSheet(sheet)
 
 
 @pytest.fixture(autouse=True)
