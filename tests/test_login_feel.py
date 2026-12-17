@@ -1,0 +1,246 @@
+"""The login buttons' feel (Dale 2026-12-17): off looks off, the click comes
+on the press, Enter connects, a connect can be cancelled, Connected is green."""
+
+import threading
+
+from PyQt6.QtCore import QPoint, Qt
+
+from tests.test_core_link_review import FlowServer, finish, make_tab, press_connect
+
+
+class GatedServer(FlowServer):
+    """Each connect waits for its own gate, like a server that is slow to answer."""
+
+    def __init__(self, results):
+        super().__init__([])
+        self.results = list(results)
+        self.gates = [threading.Event() for _ in self.results]
+
+    def connect(self, host, port, username, password):
+        index = len(self.connects)
+        self.connects.append((host, port, username, password))
+        self.gates[index].wait(10)
+        ok = self.results[index]
+        if ok:
+            self.is_connected = True
+        return ok, ("Connected" if ok else "Connection failed: test")
+
+
+def fill(tab, host="127.0.0.1"):
+    tab.host_input.setText(host)
+    tab.port_input.setValue(4010)
+    tab.user_input.setText("admin")
+    tab.pass_input.setText("pw")
+
+
+# ---- 1. a button that is off looks off --------------------------------------
+
+def test_connect_and_disconnect_look_different_when_off(qtbot, tmp_path):
+    from wolfrat.app import DARK_STYLE
+    assert "QPushButton#connectBtn:disabled" in DARK_STYLE
+    assert "QPushButton#disconnectBtn:disabled" in DARK_STYLE
+    tab = make_tab(qtbot, tmp_path, FlowServer([]))
+    try:
+        tab.setStyleSheet(DARK_STYLE)
+        tab.resize(1100, 720)
+        tab.show()
+        for button in (tab.connect_btn, tab.disconnect_btn):
+            button.setEnabled(True)
+            qtbot.wait(20)
+            lit = button.grab().toImage()
+            button.setEnabled(False)
+            qtbot.wait(20)
+            dim = button.grab().toImage()
+            assert lit != dim, button.objectName()
+            # the lettering itself goes dim, not only the edge
+            middle = QPoint(lit.width() // 2, lit.height() // 2)
+            colours_lit = {lit.pixelColor(x, middle.y()).lightness() for x in range(lit.width())}
+            colours_dim = {dim.pixelColor(x, middle.y()).lightness() for x in range(dim.width())}
+            assert max(colours_dim) < max(colours_lit), button.objectName()
+    finally:
+        tab.shutdown()
+
+
+# ---- 2. the click: sound on the press, action on the release, slide off = no ----
+
+def test_button_sounds_on_press_and_fires_on_release_at_once(qtbot, monkeypatch):
+    from wolfrat import app
+    played, fired = [], []
+    monkeypatch.setattr(app.sounds, "play", lambda name: played.append(name))
+    button = app.SatisfyingButton("Go")
+    qtbot.addWidget(button)
+    button.clicked.connect(lambda *_: fired.append(1))
+    button.show()
+    qtbot.mousePress(button, Qt.MouseButton.LeftButton)
+    assert played == ["click"] and fired == [] and button.isDown()
+    qtbot.mouseRelease(button, Qt.MouseButton.LeftButton)
+    assert fired == [1]                 # no wait, no timer
+    assert played == ["click"] and not button.isDown()
+
+
+def test_sliding_off_the_button_cancels_the_click(qtbot, monkeypatch):
+    from wolfrat import app
+    monkeypatch.setattr(app.sounds, "play", lambda name: None)
+    fired = []
+    button = app.SatisfyingButton("Go")
+    qtbot.addWidget(button)
+    button.clicked.connect(lambda *_: fired.append(1))
+    button.show()
+    qtbot.mousePress(button, Qt.MouseButton.LeftButton)
+    qtbot.mouseRelease(button, Qt.MouseButton.LeftButton, pos=QPoint(-40, -40))
+    qtbot.wait(250)                     # longer than the old 120 ms hold
+    assert fired == []
+
+
+def test_right_click_makes_no_sound(qtbot, monkeypatch):
+    from wolfrat import app
+    played = []
+    monkeypatch.setattr(app.sounds, "play", lambda name: played.append(name))
+    button = app.SatisfyingButton("Go")
+    qtbot.addWidget(button)
+    button.show()
+    qtbot.mouseClick(button, Qt.MouseButton.RightButton)
+    assert played == []
+
+
+# ---- 3. Enter connects ------------------------------------------------------
+
+def test_enter_in_each_login_box_presses_connect(qtbot, tmp_path, monkeypatch):
+    from wolfrat import app
+    monkeypatch.setattr(app.sounds, "play", lambda name: None)
+    for box_name in ("host_input", "port_input", "user_input", "pass_input"):
+        server = FlowServer([(True, False)])
+        tab = make_tab(qtbot, tmp_path / box_name, server)
+        try:
+            tab.show()
+            fill(tab)
+            qtbot.keyClick(getattr(tab, box_name), Qt.Key.Key_Return)
+            qtbot.waitUntil(lambda: bool(server.connects), timeout=3000)
+            finish(qtbot, tab)
+            assert server.connects == [("127.0.0.1", 4010, "admin", "pw")], box_name
+            assert tab._by_hand is True, box_name       # the same as the button
+            assert tab.status_label.text() == "Connected", box_name
+        finally:
+            tab.shutdown()
+
+
+def test_enter_does_nothing_while_connected(qtbot, tmp_path, monkeypatch):
+    from wolfrat import app
+    monkeypatch.setattr(app.sounds, "play", lambda name: None)
+    server = FlowServer([(True, False)])
+    tab = make_tab(qtbot, tmp_path, server)
+    try:
+        tab.show()
+        press_connect(qtbot, tab, "127.0.0.1")
+        assert not tab.connect_btn.isEnabled()
+        qtbot.keyClick(tab.pass_input, Qt.Key.Key_Return)
+        qtbot.wait(300)
+        assert len(server.connects) == 1
+    finally:
+        tab.shutdown()
+
+
+# ---- 4. Cancel --------------------------------------------------------------
+
+def test_a_connect_that_hangs_can_be_cancelled(qtbot, tmp_path):
+    server = GatedServer([False, True])
+    tab = make_tab(qtbot, tmp_path, server)
+    try:
+        fill(tab, "10.255.255.1")
+        tab._do_connect(False)                              # the Connect button
+        assert tab.status_label.text() == "Connecting..."
+        assert not tab.connect_btn.isEnabled()
+        assert tab.disconnect_btn.isEnabled() and tab.disconnect_btn.text() == "Cancel"
+        first = tab._connect_thread
+
+        tab._do_disconnect()                                # pressed as Cancel
+        assert tab.status_label.text() == "Not Connected"
+        assert tab.connect_btn.isEnabled()                  # no wait for the network
+        assert not tab.disconnect_btn.isEnabled() and tab.disconnect_btn.text() == "Disconnect"
+        assert not tab.reconnect_timer.isActive()
+
+        # the owner fixes the address and connects while the first try still hangs
+        fill(tab, "127.0.0.1")
+        tab._do_connect(False)
+        second = tab._connect_thread
+        assert second is not first and tab._pending_connect[0] == "127.0.0.1"
+
+        server.gates[0].set()                               # the first try gives up, late
+        first.join(timeout=5)
+        qtbot.wait(100)
+        assert tab.status_label.text() == "Connecting..."   # its result changed nothing
+        assert tab._pending_connect[0] == "127.0.0.1"
+        assert tab._help_popup is None and not tab.reconnect_timer.isActive()
+
+        server.gates[1].set()
+        finish(qtbot, tab)
+        assert tab.status_label.text() == "Connected"
+        assert tab.disconnect_btn.isEnabled() and tab.disconnect_btn.text() == "Disconnect"
+    finally:
+        for gate in server.gates:
+            gate.set()
+        tab.shutdown()
+
+
+def test_cancelled_connect_stays_cancelled(qtbot, tmp_path):
+    server = GatedServer([False])
+    tab = make_tab(qtbot, tmp_path, server)
+    try:
+        fill(tab)
+        tab._do_connect(False)
+        worker = tab._connect_thread
+        tab._do_disconnect()
+        server.gates[0].set()
+        worker.join(timeout=5)
+        qtbot.wait(150)
+        assert tab.status_label.text() == "Not Connected"
+        assert tab.connect_btn.isEnabled() and not tab.disconnect_btn.isEnabled()
+        assert not tab.reconnect_timer.isActive()           # Auto-Reconnect is ticked: still no retry
+        assert tab._help_popup is None
+    finally:
+        server.gates[0].set()
+        tab.shutdown()
+
+
+def test_the_button_says_cancel_while_a_retry_waits(qtbot, tmp_path):
+    server = FlowServer([(False, False)])
+    tab = make_tab(qtbot, tmp_path, server)
+    try:
+        press_connect(qtbot, tab, "127.0.0.1")
+        assert tab.reconnect_timer.isActive()
+        assert tab.disconnect_btn.isEnabled() and tab.disconnect_btn.text() == "Cancel"
+        tab._do_disconnect()
+        assert not tab.reconnect_timer.isActive()
+        assert tab.status_label.text() == "Not Connected"
+        assert not tab.disconnect_btn.isEnabled() and tab.disconnect_btn.text() == "Disconnect"
+    finally:
+        tab.shutdown()
+
+
+def test_a_failed_connect_with_no_retry_leaves_nothing_to_cancel(qtbot, tmp_path):
+    server = FlowServer([(False, False)])
+    tab = make_tab(qtbot, tmp_path, server)
+    try:
+        tab.auto_reconnect_cb.setChecked(False)
+        press_connect(qtbot, tab, "127.0.0.1")
+        assert tab.connect_btn.isEnabled()
+        assert not tab.disconnect_btn.isEnabled() and tab.disconnect_btn.text() == "Disconnect"
+    finally:
+        tab.shutdown()
+
+
+# ---- 5. the status colours --------------------------------------------------
+
+def test_connected_is_green_and_a_real_disconnect_says_disconnected(qtbot, tmp_path):
+    server = FlowServer([(True, False)])
+    tab = make_tab(qtbot, tmp_path, server)
+    try:
+        press_connect(qtbot, tab, "127.0.0.1")
+        assert tab.status_label.text() == "Connected"
+        assert tab.status_label.styleSheet() == tab.STATUS_GREEN
+        assert "#40e040" in tab.STATUS_GREEN and tab.STATUS_GREEN != tab.STATUS_YELLOW
+        tab._do_disconnect()
+        assert tab.status_label.text() == "Disconnected"
+        assert tab.status_label.styleSheet() == tab.STATUS_RED
+    finally:
+        tab.shutdown()

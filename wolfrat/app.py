@@ -269,6 +269,14 @@ QPushButton#connectBtn:pressed {
     border-right: 2px solid #e8c840;
     padding: 5px 16px 7px 16px;
 }
+QPushButton#connectBtn:disabled {
+    background-color: #0d0d00;
+    color: #5e5420;
+    border-top: 2px solid #2a2a10;
+    border-left: 2px solid #2a2a10;
+    border-bottom: 2px solid #050500;
+    border-right: 2px solid #050500;
+}
 QPushButton#disconnectBtn {
     background-color: #1a0000;
     color: #ff6040;
@@ -293,6 +301,14 @@ QPushButton#disconnectBtn:pressed {
     border-bottom: 2px solid #ff6040;
     border-right: 2px solid #ff6040;
     padding: 5px 16px 7px 16px;
+}
+QPushButton#disconnectBtn:disabled {
+    background-color: #0d0404;
+    color: #5e2a1e;
+    border-top: 2px solid #2a1410;
+    border-left: 2px solid #2a1410;
+    border-bottom: 2px solid #050000;
+    border-right: 2px solid #050000;
 }
 QPushButton#warnBtn {
     background-color: #1a1a00;
@@ -499,43 +515,28 @@ QScrollBar::add-page, QScrollBar::sub-page {
 
 
 class SatisfyingButton(QPushButton):
-    """A button that holds its pressed visual for a moment before firing.
-    Makes clicks feel physical instead of instant."""
+    """A button that clicks the moment it is pressed.
 
-    def __init__(self, text="", parent=None, hold_ms=120):
+    The click sound and the pressed look come on the press; the action
+    runs on the release, with no added wait, and sliding off the button
+    before letting go cancels it (Dale 2026-12-17: the old 120 ms hold
+    played the sound and ran the action late, and fired even after the
+    mouse had left the button)."""
+
+    def __init__(self, text="", parent=None, hold_ms=0):
         super().__init__(text, parent)
-        self._hold_ms = hold_ms
-        self._pending = False
-        self._timer = QTimer(self)
-        self._timer.setSingleShot(True)
-        self._timer.timeout.connect(self._fire)
-        # Disconnect the normal clicked signal - we'll fire it after the hold
-        # We use a custom signal instead
+        self._hold_ms = hold_ms      # kept for old callers; no hold any more
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
-            self._pending = True
-            # Let Qt show the :pressed state visually
-            super().mousePressEvent(event)
-        else:
-            super().mousePressEvent(event)
+            sounds.play("click")
+        super().mousePressEvent(event)
 
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton and self._pending:
-            self._pending = False
-            # Hold the pressed look for a bit, then release + fire
-            self._timer.start(self._hold_ms)
-            # Don't call super yet - keeps the button visually pressed
-        else:
-            super().mouseReleaseEvent(event)
-
-    def _fire(self):
-        # Now release the visual and emit clicked
-        # Simulate a clean release
-        self.setDown(False)
-        self.repaint()
-        sounds.play("click")
-        self.clicked.emit()
+    def keyPressEvent(self, event):
+        if (event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Select)
+                and not event.isAutoRepeat()):
+            sounds.play("click")
+        super().keyPressEvent(event)
 
 
 class LogSignals(QObject):
@@ -923,6 +924,7 @@ class ServerTab(QWidget):
         self._reconnect_attempts = 0
         self._pending_connect = None
         self._connect_thread = None
+        self._connect_seq = 0        # one number per connect; a cancelled one is stale
         self._closing = False
         # The server the owner last pressed Connect for (host, port, user,
         # password).  Auto-reconnect goes back to THIS one, never to what is
@@ -1012,6 +1014,10 @@ class ServerTab(QWidget):
         self.pass_input.setPlaceholderText("Password")
         self.pass_input.setEchoMode(QLineEdit.EchoMode.Password)
         conn_layout.addWidget(self.pass_input, 3, 1)
+        # Enter in any of the four boxes presses Connect (Dale 2026-12-17).
+        for box in (self.host_input, self.port_input.lineEdit(),
+                    self.user_input, self.pass_input):
+            box.returnPressed.connect(self._enter_connect)
 
         btn_layout = QHBoxLayout()
         self.connect_btn = SatisfyingButton("Connect")
@@ -1148,6 +1154,26 @@ class ServerTab(QWidget):
         """Players' exes: the Client patcher page."""
         self._client_patcher_slot.addWidget(panel)
 
+    # The status line: red = not connected, yellow = working on it, green = connected.
+    STATUS_RED = "font-size: 14pt; font-weight: bold; color: #ff6040;"
+    STATUS_YELLOW = "font-size: 14pt; font-weight: bold; color: #e8c840;"
+    STATUS_GREEN = "font-size: 14pt; font-weight: bold; color: #40e040;"
+
+    def _enter_connect(self) -> None:
+        """Enter in a login box = the Connect button, when it can be pressed."""
+        if self._closing or not self.connect_btn.isEnabled():
+            return
+        sounds.play("click")
+        self.connect_btn.animateClick()
+
+    def _set_disconnect_button(self, enabled: bool, cancel: bool = False) -> None:
+        """'Cancel' while a connect is running or a retry waits (there is
+        nothing to disconnect from yet), 'Disconnect' otherwise."""
+        self.disconnect_btn.setText("Cancel" if cancel else "Disconnect")
+        self.disconnect_btn.setToolTip(
+            "Stop trying to connect" if cancel else "")
+        self.disconnect_btn.setEnabled(bool(enabled))
+
     def _do_connect(self, *_clicked, target=None):
         """The Connect button (and auto-connect at start) reads the boxes;
         auto-reconnect passes ``target``, the server it was on."""
@@ -1193,9 +1219,11 @@ class ServerTab(QWidget):
             self._reconnect_target = chosen
 
         self.connect_btn.setEnabled(False)
+        # The way out of a connect that hangs (an address that never answers).
+        self._set_disconnect_button(True, cancel=True)
         self.status_label.setText("Connecting...")
         self.status_label.setToolTip(f"{host}:{port}")
-        self.status_label.setStyleSheet("font-size: 14pt; font-weight: bold; color: #e8c840;")
+        self.status_label.setStyleSheet(self.STATUS_YELLOW)
         self.log(f"Connecting to {host}:{port} as {username}...")
         if self.before_connect is not None:
             try:
@@ -1204,19 +1232,26 @@ class ServerTab(QWidget):
                 self.log(f"Manual mode check failed: {error}")
 
         self._pending_connect = (host, port, username, password)
+        self._connect_seq += 1
         self._connect_thread = threading.Thread(
             target=self._connect_in_background,
-            args=(host, port, username, password),
+            args=(host, port, username, password, self._connect_seq),
             name="wolfrat-connect",
             daemon=True,
         )
         self._connect_thread.start()
 
-    def _connect_in_background(self, host, port, username, password):
+    def _connect_in_background(self, host, port, username, password, seq=None):
         try:
             success, msg = self.server.connect(host, port, username, password)
         except Exception as e:
             success, msg = False, f"Connect error: {e}"
+        if seq is not None and seq != self._connect_seq:
+            # Cancelled, or a newer connect took over, while this one was
+            # still waiting on the network: its result is nobody's.  (The
+            # server manager already refused it: the cancel moved its
+            # connection on.)
+            return
         # Plain words for a failure, and what the server's game.cfg /
         # admin.cfg say when it is on this PC (reads files only; off this
         # window's thread).
@@ -1277,9 +1312,9 @@ class ServerTab(QWidget):
                     self._popped.add(key)
                     self._popup("This admin user can't do everything", warning)
             self.status_label.setText("Connected")
-            self.status_label.setStyleSheet("font-size: 14pt; font-weight: bold; color: #e8c840;")
+            self.status_label.setStyleSheet(self.STATUS_GREEN)
             self.connect_btn.setEnabled(False)
-            self.disconnect_btn.setEnabled(True)
+            self._set_disconnect_button(True)
             self.refresh_btn.setEnabled(True)
             try:
                 self.signals.connected_signal.emit()
@@ -1292,6 +1327,9 @@ class ServerTab(QWidget):
             # Presets are loaded on demand via the Load button
         else:
             self.connect_btn.setEnabled(True)
+            # Nothing is running now; a retry that gets armed below turns
+            # the button back on as Cancel.
+            self._set_disconnect_button(False)
             # The reason stays on the page, not only in the wire log (Server 38).
             diagnosis = self._diagnosis
             self.status_label.setText(diagnosis.status if diagnosis else "Not Connected")
@@ -1434,9 +1472,10 @@ class ServerTab(QWidget):
             self.status_label.setText(
                 f"Reconnecting in {delay_s} s (attempt {self._reconnect_attempts})")
         self.status_label.setStyleSheet("font-size: 14pt; font-weight: bold; color: #e8c840;")
-        # Disconnect stays usable while retries wait: it is how the owner
-        # stops a retry loop (Server 42).
-        self.disconnect_btn.setEnabled(True)
+        # The button stays usable while retries wait: it is how the owner
+        # stops a retry loop (Server 42).  It says Cancel: nothing is
+        # connected.
+        self._set_disconnect_button(True, cancel=True)
         self.signals.reconnecting_signal.emit(self._reconnect_attempts)
 
     def _auto_reconnect_toggled(self, on: bool) -> None:
@@ -1447,8 +1486,9 @@ class ServerTab(QWidget):
             return
         self.reconnect_timer.stop()
         self._reconnect_attempts = 0
-        self.disconnect_btn.setEnabled(False)
+        self._set_disconnect_button(False)
         self.status_label.setText("Not Connected")
+        self.status_label.setStyleSheet(self.STATUS_RED)
         self.log("Auto-Reconnect switched off: the waiting retry was cancelled.")
 
     def _handle_connect_failure(self):
@@ -1457,9 +1497,9 @@ class ServerTab(QWidget):
 
     def handle_disconnect_ui(self):
         self.status_label.setText("Disconnected")
-        self.status_label.setStyleSheet("font-size: 14pt; font-weight: bold; color: #ff6040;")
+        self.status_label.setStyleSheet(self.STATUS_RED)
         self.connect_btn.setEnabled(True)
-        self.disconnect_btn.setEnabled(False)
+        self._set_disconnect_button(False)
         self.refresh_btn.setEnabled(False)
         # The old server's name, mode and player count are not this link's
         # any more (Server 40); the next connect fills them in again.
@@ -1495,6 +1535,16 @@ class ServerTab(QWidget):
             self._handle_connect_failure()
 
     def _do_disconnect(self):
+        # Pressed as Cancel (a connect running, or a retry waiting): there
+        # was no link, so the page says 'Not Connected', not 'Disconnected'.
+        only_trying = (not getattr(self.server, "is_connected", False)
+                       and (self._pending_connect is not None
+                            or self.reconnect_timer.isActive()))
+        # A connect still waiting on the network is nobody's from here on:
+        # its late result is dropped, and Connect can be pressed again now.
+        self._connect_seq += 1
+        if self._pending_connect is not None:
+            self._connect_thread = None
         self._manual_disconnect = True
         # The phone page's "game server down" alert reads this: the admin
         # closing the link is never the server going down.
@@ -1510,7 +1560,11 @@ class ServerTab(QWidget):
         server_process.forget()
         single_instance.release_server()
         self.handle_disconnect_ui()
-        self.log("Disconnected from server.")
+        if only_trying:
+            self.status_label.setText("Not Connected")
+            self.log("Connect cancelled.")
+        else:
+            self.log("Disconnected from server.")
         self.signals.disconnected_signal.emit()
 
     def shutdown(self):
