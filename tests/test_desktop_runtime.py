@@ -1,6 +1,7 @@
 from pathlib import Path
 import json
 import os
+import re
 import runpy
 import socket
 import subprocess
@@ -11,6 +12,7 @@ import types
 import pytest
 
 from wolfrat.runtime import DesktopRuntime, parse_launch_args
+from tests.page_count import expected_tab_count
 
 
 def test_isolated_runtime_routes_state_and_disables_external_startup(tmp_path):
@@ -94,7 +96,7 @@ def test_isolated_desktop_constructs_real_tabs_without_external_startup(
     qtbot.addWidget(window)
 
     assert window.runtime is runtime
-    assert window.tabs.count() == 15
+    assert window.tabs.count() == expected_tab_count()
 
     qtbot.wait(750)
 
@@ -185,7 +187,7 @@ def test_desktop_smoke_writes_machine_readable_result(qapp, qtbot, tmp_path):
 
     result = json.loads(result_path.read_text(encoding="utf-8"))
     assert result["ok"] is True
-    assert result["tab_count"] == 15
+    assert result["tab_count"] == expected_tab_count()
     assert result["resources"] == {
         "icon": True,
         "web_templates": True,
@@ -226,10 +228,21 @@ def test_smoke_startup_failure_writes_result_and_returns_nonzero(
 
 
 def test_real_desktop_signal_wiring_updates_visible_state(qapp, qtbot, tmp_path):
-    from wolfrat.app import start_desktop
+    from wolfrat.app import MainWindow, start_desktop
 
     window = start_desktop(qapp, DesktopRuntime.isolated(tmp_path))
     qtbot.addWidget(window)
+    # The version is the code's own (the one the update check and the crash log
+    # use). A test build adds a label ending in TEST after it ('2.10.46
+    # loginbutton TEST'); a release has none. The title before any server name
+    # says which this is, and the named title must carry exactly the same.
+    version = MainWindow._CURRENT_VERSION
+    unnamed = re.fullmatch(
+        rf"WolfRAT {re.escape(version)}(?P<label>(?: \S+)+ TEST)?"
+        r" - Joint Operations Server Admin",
+        window.windowTitle(),
+    )
+    assert unnamed, window.windowTitle()
     player = {
         "id": "12",
         "name": "Alice",
@@ -249,7 +262,7 @@ def test_real_desktop_signal_wiring_updates_visible_state(qapp, qtbot, tmp_path)
     assert window.status_players_label.text() == "Players: 1"
     assert window.server_tab.player_count_label.text() == "1"
     assert window.server_tab.game_mode_label.text() == "AAS"
-    assert window.windowTitle() == "WolfRAT 2.4.11 — Retail Test"
+    assert window.windowTitle() == f"WolfRAT {version}{unnamed['label'] or ''} — Retail Test"
 
     window.close()
 

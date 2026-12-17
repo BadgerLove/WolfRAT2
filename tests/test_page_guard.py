@@ -10,11 +10,15 @@ import pytest
 
 from wolfrat import page_guard
 from wolfrat.runtime import DesktopRuntime
+from tests.page_count import expected_tab_count, local_pages
 
-TABS = 15
+# 15 public pages, plus each local-only page this wolfrat.app really wires in
+# (tests/page_count.py). Exact either way.
+TABS = expected_tab_count()
 
 # The reviewer's bad-file cases that stopped WolfRAT opening at 33f6b11
-# (17-core pattern 2 / A-files.md 2a), minus the Sett one (not in this repo).
+# (17-core pattern 2 / A-files.md 2a), minus the Sett one (not in this repo;
+# its bad-file cases are in the local-only Sett tests).
 # Value: (file contents, the page that may show as broken). A safe settings
 # loader (another fix) may make the page load with its defaults instead:
 # either way the window must open.
@@ -47,6 +51,9 @@ GUARDED = [
     ("GlobalStatsPanel", "Global TAC stats"), ("MissionsStore", "Map list store"),
     ("StatsStore", "Player stats"), ("WolfWebServer", "Web Admin server"),
     ("PhoneBridge", "Phone page link"),
+    # A local-only page goes through the same guard when it is wired in, so
+    # it gets the same test; in a tree without it there is no case to run.
+    *local_pages(),
 ]
 
 
@@ -100,6 +107,7 @@ def test_a_bad_settings_file_never_stops_the_window_opening(qapp, tmp_path, case
 def test_any_page_that_raises_becomes_a_could_not_load_page(qapp, tmp_path, monkeypatch,
                                                             class_name, label):
     import wolfrat.app as app_module
+    version = app_module.MainWindow._CURRENT_VERSION   # what the crash log is given
 
     def boom(*_args, **_kwargs):
         raise RuntimeError(f"test: {class_name} is broken")
@@ -114,7 +122,7 @@ def test_any_page_that_raises_becomes_a_could_not_load_page(qapp, tmp_path, monk
         if class_name.endswith("Tab"):
             assert sum(isinstance(tab, page_guard.BrokenPage) for tab in tabs) == 1
         log = (tmp_path / "wolfrat_crash.log").read_text(encoding="utf-8")
-        assert f"test: {class_name} is broken" in log and "WolfRAT 2.10.44" in log
+        assert f"test: {class_name} is broken" in log and f"WolfRAT {version}  (" in log
         # The notice shows without stopping anything.
         window._show_broken_pages()
         box = window._broken_pages_box
