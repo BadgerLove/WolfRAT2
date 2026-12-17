@@ -307,6 +307,10 @@ class Checker:
         while True:
             with self._lock:
                 if not self._pending:
+                    # Under the lock: a submit from here on starts a new worker. (is_alive()
+                    # is still True until this thread has ended, and an IP queued in that gap
+                    # was left pending with no worker - and refused as 'already queued'.)
+                    self._thread = None
                     return
                 ip, (provider, key) = next(iter(self._pending.items()))
             lookup = self._lookups.get(provider, lookup_ipapi)

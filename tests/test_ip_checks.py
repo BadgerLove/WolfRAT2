@@ -1,5 +1,5 @@
 """Connection checks (2026-09-22): provider parsing, the decision, the cache, the worker."""
-import time
+import threading
 
 import pytest
 
@@ -117,19 +117,75 @@ def test_cache_keeps_verdicts_a_week_and_retries_errors_after_five_minutes():
 
 
 def test_worker_looks_up_each_ip_once_skips_private_and_reports_back(monkeypatch):
+    # ic.time IS the time module: this no-op sleep is global, so nothing below may
+    # wait with time.sleep - it waits on Events instead.
     monkeypatch.setattr(ic.time, "sleep", lambda s: None)
     results = []
     calls = []
+    release = threading.Event()        # the first lookup is held until every submit is in
+    both_back = threading.Event()
+
+    def on_result(verdict):
+        results.append(verdict)
+        if len(results) >= 2:
+            both_back.set()
 
     def fake_lookup(ip, key):
-        calls.append((ip, key)); return Verdict(ip, NOW, proxy=ip.endswith("8"))
-    checker = ic.Checker(results.append, lookups={"ip-api": fake_lookup})
+        calls.append((ip, key))
+        assert release.wait(5), "lookup never released"
+        return Verdict(ip, NOW, proxy=ip.endswith("8"))
+    checker = ic.Checker(on_result, lookups={"ip-api": fake_lookup})
     assert checker.submit("5.6.7.8", "ip-api", "") is True
+    # Still being looked up (held), so this is a duplicate however late the main
+    # thread gets here (it failed ~1 in 10 when the instant fake lookup had
+    # already finished and the IP was no longer queued).
     assert checker.submit("5.6.7.8", "ip-api", "") is False        # already queued
     assert checker.submit("192.168.1.9", "ip-api", "") is False    # private
-    checker.submit("9.9.9.9", "ip-api", "k")
-    deadline = time.time() + 5
-    while len(results) < 2 and time.time() < deadline:
-        time.sleep(0.01)
+    assert checker.submit("9.9.9.9", "ip-api", "k") is True
+    release.set()
+    assert both_back.wait(5), f"results: {[r.ip for r in results]}"
     assert sorted(r.ip for r in results) == ["5.6.7.8", "9.9.9.9"]
     assert ("9.9.9.9", "k") in calls and checker.pending() == 0
+
+
+class _PauseWhenWorkerEnds:
+    """Stands in for Checker._lock: when the worker leaves the lock on its way out
+    (queue empty on the way in and out = the 'return' in _run, not the pop), it says
+    so and waits until the test has submitted - the gap a busy box can open between
+    the worker's last look at the queue and the thread really ending."""
+
+    def __init__(self, checker):
+        self._inner, self._checker = threading.Lock(), checker
+        self.ending, self.submitted = threading.Event(), threading.Event()
+        self._empty_on_entry = False
+
+    def __enter__(self):
+        self._inner.acquire()
+        self._empty_on_entry = not self._checker._pending
+        return self
+
+    def __exit__(self, *exc):
+        ending = self._empty_on_entry and not self._checker._pending
+        self._inner.release()
+        if (ending and threading.current_thread().name == "wolfrat-ip-checks"
+                and not self.ending.is_set()):
+            self.ending.set()
+            self.submitted.wait(5)
+        return False
+
+
+def test_an_ip_queued_while_the_worker_is_ending_is_still_looked_up(monkeypatch):
+    """2026-12-17: the worker saw an empty queue and let go of the lock but was
+    still alive, so submit() did not start a new one: the IP sat in the queue with
+    no worker, and every later submit of it was refused as 'already queued'."""
+    monkeypatch.setattr(ic.time, "sleep", lambda s: None)
+    got = threading.Event()
+    checker = ic.Checker(lambda v: v.ip == "9.9.9.9" and got.set(),
+                         lookups={"ip-api": lambda ip, key: Verdict(ip, NOW)})
+    pause = checker._lock = _PauseWhenWorkerEnds(checker)
+    assert checker.submit("5.6.7.8", "ip-api", "") is True
+    assert pause.ending.wait(5), "worker never reached its end"
+    assert checker.submit("9.9.9.9", "ip-api", "") is True
+    pause.submitted.set()
+    assert got.wait(5), f"9.9.9.9 never looked up; pending()={checker.pending()}"
+    assert checker.pending() == 0
