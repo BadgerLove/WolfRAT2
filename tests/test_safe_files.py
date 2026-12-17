@@ -17,6 +17,7 @@ import textwrap
 
 import pytest
 
+from tests.page_count import expected_tab_count
 from wolfrat import safe_store
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -145,7 +146,7 @@ def test_window_opens_with_every_file_damaged_and_nothing_is_saved_over(tmp_path
     _write_all(tmp_path, lambda n: None if n in skip else make(n))
     out = _build(tmp_path)
     assert "error" not in out, out.get("trace")
-    assert out["tabs"] >= 15
+    assert out["tabs"] == expected_tab_count()
     damaged = {name for kind, name in out["problems"] if kind == "damaged"}
     for name in FILES:
         if name in skip:
@@ -161,7 +162,7 @@ def test_window_opens_with_wrong_kinds_of_values(tmp_path):
         (tmp_path / name).write_text(json.dumps(data), encoding="utf-8")
     out = _build(tmp_path)
     assert "error" not in out, out.get("trace")
-    assert out["tabs"] >= 15
+    assert out["tabs"] == expected_tab_count()
     assert out["presets"] == ["Good"]                         # one bad list left out, not all
     assert out["vote_threshold"] == 51 and out["voting"] is True
     assert out["recurring"] == []
