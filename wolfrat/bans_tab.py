@@ -398,6 +398,26 @@ class BansTab(QWidget):
         self.log_text.setStyleSheet("font-family: Consolas, monospace; font-size: 9pt; background-color: #0a0a00; "
                                     "color: #a89830; border: 1px solid #3a3a00;")
         root.addWidget(self.log_text)
+        self._keep_rows()
+
+    # Whole rows each Ban list table keeps on screen however small the window:
+    # the rest of the page (the buttons under the tables too) always stays in
+    # view and the tables scroll inside themselves (2026-12-17).  Counted in
+    # rows, not pixels: the dark look's header and rows are taller than Qt's
+    # plain ones, and Windows' font is not the test platform's.
+    MIN_TABLE_ROWS = {"online_table": 1, "ban_table": 1}
+
+    def _keep_rows(self) -> None:
+        for name, rows in self.MIN_TABLE_ROWS.items():
+            table = getattr(self, name)
+            table.ensurePolished()
+            table.setMinimumHeight(table.horizontalHeader().sizeHint().height()
+                                   + rows * table.verticalHeader().defaultSectionSize()
+                                   + 2 * table.frameWidth())
+
+    def showEvent(self, event):
+        self._keep_rows()                 # the look may have changed since the tab was built
+        super().showEvent(event)
 
     def _table(self, headers, stretch_col=None):
         table = QTableWidget(0, len(headers))
@@ -434,8 +454,10 @@ class BansTab(QWidget):
         # -- on the server now
         online_box = QGroupBox("On the server now")
         online_layout = QVBoxLayout(online_box)
+        # Tight inside the box (the look's own title room is kept): the page must
+        # fit the main window's 960x650 minimum in the dark look (2026-12-17).
+        online_layout.setContentsMargins(9, 4, 9, 4); online_layout.setSpacing(4)
         self.online_table = self._table(["Name", "IP", "Connection", "Idle", "Visits", "Other names seen on this IP"], 5)
-        self.online_table.setMinimumHeight(84)
         online_layout.addWidget(self.online_table)
         online_row = QHBoxLayout()
         self.ban_name_btn = self._button_cls("Ban name"); self.ban_name_btn.clicked.connect(lambda: self._ban_selected(KIND_NAME))
@@ -449,8 +471,8 @@ class BansTab(QWidget):
             online_row.addWidget(widget)
         online_row.addWidget(QLabel("Reason:")); online_row.addWidget(self.online_reason, 1)
         online_row.addWidget(QLabel("For:")); online_row.addWidget(self.online_expiry)
-        # In the Ban row, not a line of its own: the page must still fit
-        # 1000x560 (test_pages_scroll_instead_of_squashing).
+        # In the Ban row, not a line of its own: the page must fit the real
+        # window in the dark look (tests/test_bans_small_window.py).
         self.game_ban_cb = QCheckBox("Also use the game's own ban")
         self.game_ban_cb.setToolTip(
             "Also use the game's own ban (retail NovaWorld servers).\n"
@@ -469,6 +491,7 @@ class BansTab(QWidget):
         # -- the list
         list_box = QGroupBox("Banned  (select a row, then use the buttons or right-click it)")
         list_layout = QVBoxLayout(list_box)
+        list_layout.setContentsMargins(9, 4, 9, 4); list_layout.setSpacing(4)
         btn_row = QHBoxLayout()
         self.remove_btn = self._button_cls("Remove from list"); self.remove_btn.clicked.connect(self._remove_selected)
         self.copy_block_btn = self._button_cls("Copy firewall block"); self.copy_block_btn.clicked.connect(lambda: self._copy_firewall(True))
@@ -481,7 +504,6 @@ class BansTab(QWidget):
         btn_row.addStretch()
         list_layout.addLayout(btn_row)
         self.ban_table = self._table(["Kind", "Name / address", "Banned with", "Reason", "By", "Added", "Expires", "Hits", "Last seen trying"], 3)
-        self.ban_table.setMinimumHeight(120)
         self.ban_table.itemSelectionChanged.connect(self._sync_buttons)
         self.ban_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.ban_table.customContextMenuRequested.connect(self._ban_table_menu)
@@ -496,12 +518,14 @@ class BansTab(QWidget):
         self.add_value.returnPressed.connect(self._add_typed)
         add_row.addWidget(self.add_value, 2); add_row.addWidget(self.add_reason, 2)
         add_row.addWidget(QLabel("For:")); add_row.addWidget(self.add_expiry); add_row.addWidget(self.add_btn)
-        list_layout.addLayout(add_row)
         self.announce_cb = QCheckBox("Tell the server in chat when a banned player is removed")
         # Remembered (12-bans 3.15): kept in wolfrat_ip_checks.json with the other page settings.
         self.announce_cb.setChecked(getattr(self.checks, "announce_removals", True))
         self.announce_cb.toggled.connect(self._announce_toggled)
-        list_layout.addWidget(self.announce_cb)
+        # At the end of the Add row, not a line of its own (2026-12-17: the page
+        # must fit the main window's minimum size in the dark look).
+        add_row.addSpacing(8); add_row.addWidget(self.announce_cb)
+        list_layout.addLayout(add_row)
         splitter.addWidget(list_box)
         splitter.setStretchFactor(0, 1); splitter.setStretchFactor(1, 2)
         self._sync_buttons()

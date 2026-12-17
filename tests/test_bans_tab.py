@@ -166,22 +166,17 @@ def test_punt_on_sight_hands_over_the_whole_player_record(tmp_path):
 
 
 def test_pages_scroll_instead_of_squashing(tmp_path):
+    """Smaller than anything the main window allows, a page scrolls instead of
+    being squashed.  Whether each page FITS is measured in the real window, in
+    the program's own dark look, at its default and minimum sizes:
+    tests/test_bans_small_window.py (2026-12-17; the old check here ran at
+    1000x560 in Qt's plain look, which the program never uses)."""
     from PyQt6.QtWidgets import QScrollArea
-    # Measured in Qt's plain look: no style sheet on the app (conftest puts the
-    # app's sheet back after every test; set here too so no earlier test decides
-    # it).  It failed whenever start_desktop had run first and left DARK_STYLE on
-    # the app (2026-12-17).  NOT the program's own look: with DARK_STYLE the
-    # Ban list page needs 501 px here and does not fit (see the 2026-12-17 report).
-    _app.setStyleSheet("")
     rig = Rig(tmp_path)
-    assert [rig.tab.pages.tabText(i) for i in range(rig.tab.pages.count())] ==         ["Ban list", "Whitelist", "Player history", "Connection checks", "Idle kick"]
+    assert [rig.tab.pages.tabText(i) for i in range(rig.tab.pages.count())] == \
+        ["Ban list", "Whitelist", "Player history", "Connection checks", "Idle kick"]
     assert all(isinstance(rig.tab.pages.widget(i), QScrollArea) for i in range(5))
-    # a 1024x768 desktop leaves the tab about 560 px: every page must fit without the page scrolling
-    rig.tab.resize(1000, 560); rig.tab.show(); _app.processEvents()
-    for i in range(rig.tab.pages.count()):
-        rig.tab.pages.setCurrentIndex(i); _app.processEvents()
-        scroll = rig.tab.pages.widget(i)
-        assert scroll.widget().sizeHint().height() <= scroll.viewport().height(), rig.tab.pages.tabText(i)
+    assert all(rig.tab.pages.widget(i).widgetResizable() for i in range(5))
 
 
 def test_name_and_ip_rows_say_what_they_were_banned_with(tmp_path):
