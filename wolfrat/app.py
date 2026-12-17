@@ -13,6 +13,8 @@ import random
 import contextlib
 import dataclasses
 import threading
+import gc
+import math as _math
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QTabWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QLabel, QLineEdit, QPushButton, QTextEdit, QTableWidget,
@@ -21,7 +23,9 @@ from PyQt6.QtWidgets import (
     QAbstractItemView, QMenu, QSlider, QPlainTextEdit, QTableView, QSizePolicy,
 )
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject, QAbstractTableModel, QThread, QEvent
+from PyQt6.QtCore import QPointF, QRectF
 from PyQt6.QtGui import QColor, QIcon, QTextCursor
+from PyQt6.QtGui import QBrush, QFont, QLinearGradient, QPainter, QPainterPath, QPen
 
 from wolfrat import vote_rules
 from wolfrat import safe_store
@@ -539,6 +543,312 @@ class SatisfyingButton(QPushButton):
         super().keyPressEvent(event)
 
 
+class ConnectButton(SatisfyingButton):
+    """The login button (Dale 2026-12-17): an empty rectangle whose border
+    and wording say where the link is.
+
+    idle          CONNECT       dim outline; a click connects
+    connecting    CONNECTING    amber lines run out from the middle of the
+                                top and bottom edges, round to the sides
+    connected     CONNECTED     the border closes and stays solid green
+    retrying      RETRYING      amber, a bright spot runs back and forth
+                                (a dropped link WolfRAT is going back to,
+                                as on every map load); a click cancels
+    disconnected  DISCONNECTED  red: WolfRAT is not trying; a click connects
+
+    A connect has no real progress to show (asked / answered), so the
+    moving parts are animations that run until the answer lands; none of
+    them holds the connect itself back.  The button only shows a state: the
+    Server tab decides what a click does."""
+
+    IDLE = "idle"
+    CONNECTING = "connecting"
+    CONNECTED = "connected"
+    RETRYING = "retrying"
+    DISCONNECTED = "disconnected"
+
+    LABELS = {IDLE: "CONNECT", CONNECTING: "CONNECTING", CONNECTED: "CONNECTED",
+              RETRYING: "RETRYING", DISCONNECTED: "DISCONNECTED"}
+    # What the wording changes to under the mouse: what a click would do.
+    HOVER_LABELS = {CONNECTING: "CANCEL", RETRYING: "CANCEL", DISCONNECTED: "CONNECT"}
+
+    GOLD = "#e8c840"
+    DIM_GOLD = "#5a5010"
+    AMBER = "#ffb020"
+    DIM_AMBER = "#5a3c08"
+    GREEN = "#39ff14"
+    RED = "#ff6040"
+    FLASH = "#fff0a0"
+    INSIDE = "#080800"
+
+    FRAME_MS = 16        # only while something moves
+    FLASH_S = 0.22       # the whole button lights on a press
+    TRACE_S = 0.9        # one out-and-clear lap of the connecting lines
+    LOCK_S = 0.28        # the border closing in green once connected
+    GLOW_S = 0.5         # the green wash fading after it closes
+    SCAN_S = 1.6         # the retry spot: there and back
+
+    def __init__(self, parent=None, clock=time.monotonic):
+        super().__init__(self.LABELS[self.IDLE], parent)
+        self._clock = clock
+        self._state = self.IDLE
+        self._since = clock()
+        self._flash = None          # (start, colour)
+        self._lock = None           # (start, how far the lines had got)
+        self._paint_error = None    # the last drawing fault, if there ever was one
+        self._hover = False
+        self._anim = QTimer(self)
+        self._anim.setInterval(self.FRAME_MS)
+        self._anim.timeout.connect(self._tick)
+        self.setMinimumWidth(190)
+        self.setMinimumHeight(36)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    # ---- state ---------------------------------------------------------
+    @property
+    def state(self) -> str:
+        return self._state
+
+    def set_state(self, state: str) -> None:
+        if state not in self.LABELS:
+            raise ValueError(f"unknown connect button state: {state}")
+        if state == self._state:
+            return
+        now = self._clock()
+        if state == self.CONNECTED:
+            # The border closes from wherever the lines had got to.
+            head = self._trace(now)[0] if self._state == self.CONNECTING else 0.0
+            self._lock = (now, head)
+        else:
+            self._lock = None
+        if state == self.DISCONNECTED:
+            self._flash = (now, self.RED)
+        self._state = state
+        self._since = now
+        self.setText(self.LABELS[state])
+        self.setCursor(Qt.CursorShape.ArrowCursor if state == self.CONNECTED
+                       else Qt.CursorShape.PointingHandCursor)
+        self._kick()
+
+    def shown_label(self) -> str:
+        """The wording on the button now (under the mouse: what a click does)."""
+        if self._hover:
+            return self.HOVER_LABELS.get(self._state, self.LABELS[self._state])
+        return self.LABELS[self._state]
+
+    # ---- the moving parts ------------------------------------------------
+    def _trace(self, now):
+        """(head, tail) of the connecting lines, 0 = middle, 1 = met at the sides."""
+        lap = ((now - self._since) % self.TRACE_S) / self.TRACE_S
+        return min(1.0, lap * 2.0), max(0.0, lap * 2.0 - 1.0)
+
+    def border_closed(self, now=None) -> float:
+        """How much of the green border is drawn (1 = all of it)."""
+        if self._state != self.CONNECTED or self._lock is None:
+            return 0.0
+        now = self._clock() if now is None else now
+        start, head = self._lock
+        return head + (1.0 - head) * min(1.0, max(0.0, (now - start) / self.LOCK_S))
+
+    def _flash_alpha(self, now) -> int:
+        if self._flash is None:
+            return 0
+        age = now - self._flash[0]
+        return int(200 * (1.0 - age / self.FLASH_S)) if 0 <= age < self.FLASH_S else 0
+
+    def is_moving(self, now=None) -> bool:
+        now = self._clock() if now is None else now
+        if self._state in (self.CONNECTING, self.RETRYING):
+            return True
+        if self._flash_alpha(now) > 0:
+            return True
+        return (self._state == self.CONNECTED and self._lock is not None
+                and now - self._lock[0] < self.LOCK_S + self.GLOW_S)
+
+    def _kick(self) -> None:
+        if not self._anim.isActive():
+            self._anim.start()
+        self.update()
+
+    def _tick(self) -> None:
+        if not self.is_moving():
+            self._anim.stop()
+        if self.isVisible():
+            self.update()
+
+    # ---- mouse -----------------------------------------------------------
+    def mousePressEvent(self, event):
+        if (event.button() == Qt.MouseButton.LeftButton
+                and self._state != self.CONNECTED):
+            self._flash = (self._clock(), self.FLASH)
+            self._kick()
+        super().mousePressEvent(event)
+
+    def enterEvent(self, event):
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    # ---- drawing -----------------------------------------------------------
+    @staticmethod
+    def _arm(rect, d0, d1, side, from_top):
+        """Points of one line from the middle of the top (or bottom) edge
+        out to a corner and on to the middle of that side; d0..d1 = 0..1."""
+        half_w, half_h = rect.width() / 2.0, rect.height() / 2.0
+        length = half_w + half_h
+        edge_y = rect.top() if from_top else rect.bottom()
+        down = 1.0 if from_top else -1.0
+        centre = rect.center().x()
+
+        def at(part):
+            run = part * length
+            if run <= half_w:
+                return QPointF(centre + side * run, edge_y)
+            return QPointF(centre + side * half_w, edge_y + down * (run - half_w))
+
+        points = [at(d0)]
+        corner = half_w / length
+        if d0 < corner < d1:
+            points.append(at(corner))
+        points.append(at(d1))
+        return points
+
+    def _draw_arms(self, painter, rect, d0, d1, colour, width=2.6):
+        # Nothing under a pixel long is drawn.
+        length = rect.width() / 2.0 + rect.height() / 2.0
+        if (d1 - d0) * length < 1.0:
+            return
+        path = QPainterPath()
+        for side in (1.0, -1.0):
+            for from_top in (True, False):
+                points = self._arm(rect, d0, d1, side, from_top)
+                path.moveTo(points[0])
+                for point in points[1:]:
+                    if abs(point.x() - path.currentPosition().x()) \
+                            + abs(point.y() - path.currentPosition().y()) >= 0.5:
+                        path.lineTo(point)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for glow, alpha in ((width + 4.0, 50), (width, 255)):
+            tint = QColor(colour)
+            tint.setAlpha(alpha)
+            pen = QPen(tint, glow)
+            pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
+            painter.setPen(pen)
+            painter.drawPath(path)
+
+    def _draw_spot(self, painter, rect, where, y):
+        half = rect.width() * 0.16
+        centre = rect.left() + where * rect.width()
+        fade = QLinearGradient(centre - half, 0.0, centre + half, 0.0)
+        clear = QColor(self.AMBER)
+        clear.setAlpha(0)
+        fade.setColorAt(0.0, clear)
+        fade.setColorAt(0.5, QColor("#fff2c0"))
+        fade.setColorAt(1.0, clear)
+        pen = QPen(QBrush(fade), 3.0)
+        pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+        painter.setPen(pen)
+        painter.drawLine(QPointF(max(rect.left(), centre - half), y),
+                         QPointF(min(rect.right(), centre + half), y))
+
+    def paintEvent(self, event):
+        # Python's garbage collector must not run in the middle of a paint:
+        # this handler makes many small objects, so a collection would often
+        # start right here, and when it then frees old Qt windows while Qt
+        # is drawing, the program dies (stack overflow / access violation;
+        # 10 of 10 test runs without this, 0 of 10 with it, 2026-12-17).
+        # The collection simply happens a moment later instead.
+        was_on = gc.isenabled()
+        gc.disable()
+        try:
+            self._paint()
+        except Exception as error:
+            # A drawing fault must never take WolfRAT down with it (an
+            # error that escapes a paint ends the whole program): the
+            # button stays blank for that frame and the fault is kept.
+            if self._paint_error is None:
+                wire_log(f"Login button could not draw itself: {error!r}")
+            self._paint_error = repr(error)
+        finally:
+            if was_on:
+                gc.enable()
+
+    def _paint(self):
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            self._draw(painter, self._clock())
+        finally:
+            painter.end()
+
+    def _draw(self, painter, now):
+        rect = QRectF(self.rect()).adjusted(3.0, 3.0, -3.0, -3.0)
+        if rect.width() < 24.0 or rect.height() < 12.0:
+            return                      # squeezed to nothing: no room to draw
+        state = self._state
+        can_click = state != self.CONNECTED
+        lit = can_click and (self._hover or self.hasFocus())
+
+        painter.fillRect(rect, QColor(self.INSIDE))       # the inside stays empty
+
+        if state == self.CONNECTED:
+            closed = self.border_closed(now)
+            age = now - self._lock[0] - self.LOCK_S if self._lock else self.GLOW_S
+            wash = QColor(self.GREEN)
+            if closed < 1.0:
+                wash.setAlpha(0)
+            else:
+                wash.setAlpha(int(28 + 90 * max(0.0, 1.0 - age / self.GLOW_S)))
+            painter.fillRect(rect, wash)
+            self._outline(painter, rect, "#0f3a08", 1.2)
+            self._draw_arms(painter, rect, 0.0, closed, self.GREEN)
+            text_colour = self.GREEN
+        elif state == self.CONNECTING:
+            self._outline(painter, rect, self.DIM_AMBER, 1.2)
+            head, tail = self._trace(now)
+            self._draw_arms(painter, rect, tail, head, self.AMBER)
+            text_colour = self.AMBER
+        elif state == self.RETRYING:
+            self._outline(painter, rect, self.DIM_AMBER, 1.2)
+            where = 0.5 - 0.5 * _math.cos(2.0 * _math.pi * (now - self._since) / self.SCAN_S)
+            self._draw_spot(painter, rect, where, rect.top())
+            self._draw_spot(painter, rect, 1.0 - where, rect.bottom())
+            text_colour = self.AMBER
+        elif state == self.DISCONNECTED:
+            self._outline(painter, rect, self.GOLD if lit else self.RED, 2.0)
+            text_colour = self.GOLD if lit else self.RED
+        else:
+            self._outline(painter, rect, self.GOLD if lit else self.DIM_GOLD, 2.0 if lit else 1.6)
+            text_colour = self.GOLD
+
+        alpha = self._flash_alpha(now)
+        if alpha:
+            flash = QColor(self._flash[1])
+            flash.setAlpha(alpha)
+            painter.fillRect(rect, flash)
+
+        font = QFont(self.font())
+        font.setBold(True)
+        font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 2.0)
+        painter.setFont(font)
+        painter.setPen(QColor(text_colour))
+        if self.isDown() and can_click:
+            rect = rect.translated(0.0, 1.0)
+        painter.drawText(rect, int(Qt.AlignmentFlag.AlignCenter), self.shown_label())
+
+    @staticmethod
+    def _outline(painter, rect, colour, width):
+        painter.setPen(QPen(QColor(colour), width))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(rect)
+
+
 class LogSignals(QObject):
     """Thread-safe signal emitter for protocol callbacks."""
     connected_signal = pyqtSignal()
@@ -1020,9 +1330,9 @@ class ServerTab(QWidget):
             box.returnPressed.connect(self._enter_connect)
 
         btn_layout = QHBoxLayout()
-        self.connect_btn = SatisfyingButton("Connect")
+        self.connect_btn = ConnectButton()
         self.connect_btn.setObjectName("connectBtn")
-        self.connect_btn.clicked.connect(self._do_connect)
+        self.connect_btn.clicked.connect(self._connect_clicked)
         btn_layout.addWidget(self.connect_btn)
 
         self.disconnect_btn = SatisfyingButton("Disconnect")
@@ -1161,18 +1471,27 @@ class ServerTab(QWidget):
 
     def _enter_connect(self) -> None:
         """Enter in a login box = the Connect button, when it can be pressed."""
-        if self._closing or not self.connect_btn.isEnabled():
+        # Never while it is trying: there a press of the button means Cancel.
+        if self._closing or self.connect_btn.state not in (
+                ConnectButton.IDLE, ConnectButton.DISCONNECTED):
             return
         sounds.play("click")
         self.connect_btn.animateClick()
 
-    def _set_disconnect_button(self, enabled: bool, cancel: bool = False) -> None:
-        """'Cancel' while a connect is running or a retry waits (there is
-        nothing to disconnect from yet), 'Disconnect' otherwise."""
-        self.disconnect_btn.setText("Cancel" if cancel else "Disconnect")
-        self.disconnect_btn.setToolTip(
-            "Stop trying to connect" if cancel else "")
-        self.disconnect_btn.setEnabled(bool(enabled))
+    def _connect_clicked(self, *_checked) -> None:
+        """The login button: connect when nothing is going on, cancel while
+        WolfRAT is trying; once connected it only shows the state (the
+        Disconnect button beside it ends a link)."""
+        state = self.connect_btn.state
+        if state in (ConnectButton.IDLE, ConnectButton.DISCONNECTED):
+            self._do_connect(False)
+        elif state in (ConnectButton.CONNECTING, ConnectButton.RETRYING):
+            self._do_disconnect()
+
+    def _set_link_state(self, state: str) -> None:
+        """The login button's state; Disconnect is live only on a real link."""
+        self.connect_btn.set_state(state)
+        self.disconnect_btn.setEnabled(state == ConnectButton.CONNECTED)
 
     def _do_connect(self, *_clicked, target=None):
         """The Connect button (and auto-connect at start) reads the boxes;
@@ -1218,9 +1537,11 @@ class ServerTab(QWidget):
                 self._login_rejects = 0
             self._reconnect_target = chosen
 
-        self.connect_btn.setEnabled(False)
-        # The way out of a connect that hangs (an address that never answers).
-        self._set_disconnect_button(True, cancel=True)
+        # A try WolfRAT makes by itself after a drop stays 'retrying' (the
+        # map-load case); one the owner or the start-up asked for runs the
+        # connecting lines.  Either way a press of the button cancels it.
+        self._set_link_state(ConnectButton.RETRYING if target is not None
+                             else ConnectButton.CONNECTING)
         self.status_label.setText("Connecting...")
         self.status_label.setToolTip(f"{host}:{port}")
         self.status_label.setStyleSheet(self.STATUS_YELLOW)
@@ -1313,8 +1634,7 @@ class ServerTab(QWidget):
                     self._popup("This admin user can't do everything", warning)
             self.status_label.setText("Connected")
             self.status_label.setStyleSheet(self.STATUS_GREEN)
-            self.connect_btn.setEnabled(False)
-            self._set_disconnect_button(True)
+            self._set_link_state(ConnectButton.CONNECTED)
             self.refresh_btn.setEnabled(True)
             try:
                 self.signals.connected_signal.emit()
@@ -1326,10 +1646,9 @@ class ServerTab(QWidget):
             # Don't auto-apply rotation - it wipes the server's actual maps
             # Presets are loaded on demand via the Load button
         else:
-            self.connect_btn.setEnabled(True)
-            # Nothing is running now; a retry that gets armed below turns
-            # the button back on as Cancel.
-            self._set_disconnect_button(False)
+            # Not trying now: red.  A retry that gets armed below turns the
+            # button to 'retrying' before anything is drawn.
+            self._set_link_state(ConnectButton.DISCONNECTED)
             # The reason stays on the page, not only in the wire log (Server 38).
             diagnosis = self._diagnosis
             self.status_label.setText(diagnosis.status if diagnosis else "Not Connected")
@@ -1472,10 +1791,9 @@ class ServerTab(QWidget):
             self.status_label.setText(
                 f"Reconnecting in {delay_s} s (attempt {self._reconnect_attempts})")
         self.status_label.setStyleSheet("font-size: 14pt; font-weight: bold; color: #e8c840;")
-        # The button stays usable while retries wait: it is how the owner
-        # stops a retry loop (Server 42).  It says Cancel: nothing is
-        # connected.
-        self._set_disconnect_button(True, cancel=True)
+        # The login button says RETRYING and stays usable while retries
+        # wait: pressing it is how the owner stops a retry loop (Server 42).
+        self._set_link_state(ConnectButton.RETRYING)
         self.signals.reconnecting_signal.emit(self._reconnect_attempts)
 
     def _auto_reconnect_toggled(self, on: bool) -> None:
@@ -1486,7 +1804,7 @@ class ServerTab(QWidget):
             return
         self.reconnect_timer.stop()
         self._reconnect_attempts = 0
-        self._set_disconnect_button(False)
+        self._set_link_state(ConnectButton.IDLE)
         self.status_label.setText("Not Connected")
         self.status_label.setStyleSheet(self.STATUS_RED)
         self.log("Auto-Reconnect switched off: the waiting retry was cancelled.")
@@ -1498,8 +1816,15 @@ class ServerTab(QWidget):
     def handle_disconnect_ui(self):
         self.status_label.setText("Disconnected")
         self.status_label.setStyleSheet(self.STATUS_RED)
-        self.connect_btn.setEnabled(True)
-        self._set_disconnect_button(False)
+        if self._manual_disconnect:
+            # Ended on purpose (Disconnect, or a cancel): as at start-up.
+            self._set_link_state(ConnectButton.IDLE)
+        elif self._pending_connect is None:
+            # A lost link: red, unless a retry is armed just below.
+            self._set_link_state(ConnectButton.DISCONNECTED)
+        else:
+            # A connect is already running: the button keeps showing it.
+            self.disconnect_btn.setEnabled(False)
         self.refresh_btn.setEnabled(False)
         # The old server's name, mode and player count are not this link's
         # any more (Server 40); the next connect fills them in again.

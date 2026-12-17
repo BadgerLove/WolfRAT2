@@ -35,7 +35,7 @@ def fill(tab, host="127.0.0.1"):
 
 # ---- 1. a button that is off looks off --------------------------------------
 
-def test_connect_and_disconnect_look_different_when_off(qtbot, tmp_path):
+def test_disconnect_looks_different_when_off(qtbot, tmp_path):
     from wolfrat.app import DARK_STYLE
     assert "QPushButton#connectBtn:disabled" in DARK_STYLE
     assert "QPushButton#disconnectBtn:disabled" in DARK_STYLE
@@ -44,7 +44,7 @@ def test_connect_and_disconnect_look_different_when_off(qtbot, tmp_path):
         tab.setStyleSheet(DARK_STYLE)
         tab.resize(1100, 720)
         tab.show()
-        for button in (tab.connect_btn, tab.disconnect_btn):
+        for button in (tab.disconnect_btn,):       # the login button draws itself now
             button.setEnabled(True)
             qtbot.wait(20)
             lit = button.grab().toImage()
@@ -132,7 +132,7 @@ def test_enter_does_nothing_while_connected(qtbot, tmp_path, monkeypatch):
     try:
         tab.show()
         press_connect(qtbot, tab, "127.0.0.1")
-        assert not tab.connect_btn.isEnabled()
+        assert tab.connect_btn.state == "connected"
         qtbot.keyClick(tab.pass_input, Qt.Key.Key_Return)
         qtbot.wait(300)
         assert len(server.connects) == 1
@@ -149,14 +149,14 @@ def test_a_connect_that_hangs_can_be_cancelled(qtbot, tmp_path):
         fill(tab, "10.255.255.1")
         tab._do_connect(False)                              # the Connect button
         assert tab.status_label.text() == "Connecting..."
-        assert not tab.connect_btn.isEnabled()
-        assert tab.disconnect_btn.isEnabled() and tab.disconnect_btn.text() == "Cancel"
+        assert tab.connect_btn.state == "connecting"
+        assert not tab.disconnect_btn.isEnabled()           # nothing to disconnect from yet
         first = tab._connect_thread
 
-        tab._do_disconnect()                                # pressed as Cancel
+        tab._connect_clicked()                              # the button, pressed as Cancel
         assert tab.status_label.text() == "Not Connected"
-        assert tab.connect_btn.isEnabled()                  # no wait for the network
-        assert not tab.disconnect_btn.isEnabled() and tab.disconnect_btn.text() == "Disconnect"
+        assert tab.connect_btn.state == "idle"              # no wait for the network
+        assert not tab.disconnect_btn.isEnabled()
         assert not tab.reconnect_timer.isActive()
 
         # the owner fixes the address and connects while the first try still hangs
@@ -175,7 +175,7 @@ def test_a_connect_that_hangs_can_be_cancelled(qtbot, tmp_path):
         server.gates[1].set()
         finish(qtbot, tab)
         assert tab.status_label.text() == "Connected"
-        assert tab.disconnect_btn.isEnabled() and tab.disconnect_btn.text() == "Disconnect"
+        assert tab.connect_btn.state == "connected" and tab.disconnect_btn.isEnabled()
     finally:
         for gate in server.gates:
             gate.set()
@@ -194,7 +194,7 @@ def test_cancelled_connect_stays_cancelled(qtbot, tmp_path):
         worker.join(timeout=5)
         qtbot.wait(150)
         assert tab.status_label.text() == "Not Connected"
-        assert tab.connect_btn.isEnabled() and not tab.disconnect_btn.isEnabled()
+        assert tab.connect_btn.state == "idle" and not tab.disconnect_btn.isEnabled()
         assert not tab.reconnect_timer.isActive()           # Auto-Reconnect is ticked: still no retry
         assert tab._help_popup is None
     finally:
@@ -202,17 +202,18 @@ def test_cancelled_connect_stays_cancelled(qtbot, tmp_path):
         tab.shutdown()
 
 
-def test_the_button_says_cancel_while_a_retry_waits(qtbot, tmp_path):
+def test_the_button_says_retrying_while_a_retry_waits_and_a_press_cancels(qtbot, tmp_path):
     server = FlowServer([(False, False)])
     tab = make_tab(qtbot, tmp_path, server)
     try:
         press_connect(qtbot, tab, "127.0.0.1")
         assert tab.reconnect_timer.isActive()
-        assert tab.disconnect_btn.isEnabled() and tab.disconnect_btn.text() == "Cancel"
-        tab._do_disconnect()
+        assert tab.connect_btn.state == "retrying" and tab.connect_btn.text() == "RETRYING"
+        assert not tab.disconnect_btn.isEnabled()
+        tab._connect_clicked()
         assert not tab.reconnect_timer.isActive()
         assert tab.status_label.text() == "Not Connected"
-        assert not tab.disconnect_btn.isEnabled() and tab.disconnect_btn.text() == "Disconnect"
+        assert tab.connect_btn.state == "idle" and not tab.disconnect_btn.isEnabled()
     finally:
         tab.shutdown()
 
@@ -223,8 +224,8 @@ def test_a_failed_connect_with_no_retry_leaves_nothing_to_cancel(qtbot, tmp_path
     try:
         tab.auto_reconnect_cb.setChecked(False)
         press_connect(qtbot, tab, "127.0.0.1")
-        assert tab.connect_btn.isEnabled()
-        assert not tab.disconnect_btn.isEnabled() and tab.disconnect_btn.text() == "Disconnect"
+        assert tab.connect_btn.state == "disconnected"     # red: WolfRAT is not trying
+        assert not tab.disconnect_btn.isEnabled()
     finally:
         tab.shutdown()
 

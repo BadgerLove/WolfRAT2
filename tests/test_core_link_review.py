@@ -338,7 +338,7 @@ def test_retries_can_be_stopped_and_the_page_says_what_is_going_on(qtbot, tmp_pa
         press_connect(qtbot, tab, "127.0.0.1")
         assert tab.reconnect_timer.isActive()
         assert tab.status_label.text().startswith("Reconnecting in 3 s")
-        assert tab.disconnect_btn.isEnabled()            # the way to stop the loop
+        assert tab.connect_btn.state == "retrying"       # pressing it is the way to stop the loop
         tab.auto_reconnect_cb.setChecked(False)          # unticking stops the waiting try
         assert not tab.reconnect_timer.isActive()
         assert tab.status_label.text() == "Not Connected"
