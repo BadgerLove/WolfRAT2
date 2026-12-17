@@ -12,6 +12,7 @@ them name bans still work.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import time
@@ -80,6 +81,29 @@ def _fit(text: str, limit: int = MAX_CHAT_LEN) -> str:
     return (cut or text[:limit - 3]) + "..."
 
 _TABLE_STYLE = "QTableWidget { background: #0a0a00; color: #d0c060; gridline-color: #2a2a00; }"
+
+
+@contextlib.contextmanager
+def _columns_held(table):
+    """While a table is being filled, its columns do not re-measure themselves.
+
+    The tables size their columns to their contents (``BansTab._table``).  Left
+    on during a fill, every single ``setItem`` made a showing table measure
+    every row again: 206 players took 10 s on the window's own thread (45 s on
+    the live server), every 30 s, for as long as the Player history page was
+    open (Dale 2026-12-17).  The modes are put back at the end, which measures
+    once."""
+    header = table.horizontalHeader()
+    modes = [header.sectionResizeMode(i) for i in range(header.count())]
+    table.setUpdatesEnabled(False)
+    for i in range(header.count()):
+        header.setSectionResizeMode(i, QHeaderView.ResizeMode.Fixed)
+    try:
+        yield
+    finally:
+        for i, mode in enumerate(modes):
+            header.setSectionResizeMode(i, mode)
+        table.setUpdatesEnabled(True)
 
 
 class ImportDialog(QDialog):
@@ -418,6 +442,41 @@ class BansTab(QWidget):
     def showEvent(self, event):
         self._keep_rows()                 # the look may have changed since the tab was built
         super().showEvent(event)
+
+    def _put_rows(self, table, rows) -> bool:
+        """Show ``rows`` in ``table``; True when anything was written.
+
+        ``rows`` is ``[[(text, colour or None), ...], ...]``.  Two things keep
+        this off the window's back (Dale 2026-12-17, 'massive freezes' with the
+        Player history page open):
+
+        - a table that already shows exactly these rows is left alone (the
+          30 s housekeeping asked for a whole refill every time);
+        - otherwise only the cells that differ are written, with the columns'
+          own re-measuring held until the end (``_columns_held``).
+        """
+        shown_all = getattr(self, "_shown_rows", None)
+        if shown_all is None:
+            shown_all = self._shown_rows = {}
+        old = shown_all.get(id(table))
+        if old is not None and table.rowCount() != len(old):
+            old = None                           # the table is not what was written: write it all
+        if old == rows:
+            return False
+        with _columns_held(table):
+            table.setRowCount(len(rows))
+            for r, cells in enumerate(rows):
+                before = old[r] if old is not None and r < len(old) else ()
+                for c, cell in enumerate(cells):
+                    if c < len(before) and before[c] == cell:
+                        continue
+                    text, colour = cell
+                    item = QTableWidgetItem(text)
+                    if colour:
+                        item.setForeground(QColor(colour))
+                    table.setItem(r, c, item)
+        shown_all[id(table)] = [list(cells) for cells in rows]
+        return True
 
     def _table(self, headers, stretch_col=None):
         table = QTableWidget(0, len(headers))
@@ -1433,9 +1492,8 @@ class BansTab(QWidget):
             kept.rebuild(list(self._online), self._fill_online)
 
     def _fill_online(self):
-        table = self.online_table
-        table.setRowCount(len(self._online))
-        for row, player in enumerate(self._online):
+        rows = []
+        for player in self._online:
             name = str(player.get("name", ""))
             ip = self._ips.get(name, "")
             rec = self.history.get(name)
@@ -1445,15 +1503,15 @@ class BansTab(QWidget):
             idle_text = "-" if idle is None else (f"{idle // 60}:{idle % 60:02d}" if idle >= 60 else f"{idle}s")
             cells = [name, self._with_country(ip), verdict_text, idle_text, str(rec.visits) if rec else "-",
                      ", ".join(others[:6]) or "-"]
-            for col, text in enumerate(cells):
-                item = QTableWidgetItem(text)
-                if col == 5 and others:
-                    item.setForeground(QColor("#ff9040"))
-                if col == 2 and verdict_text not in ("-", "checking...") and not verdict_text.startswith("clear"):
-                    item.setForeground(QColor("#ff6040"))
-                if col == 3 and idle is not None and self.idle_cfg.enabled and idle >= (self.idle_cfg.minutes - 1) * 60:
-                    item.setForeground(QColor("#ff6040"))
-                table.setItem(row, col, item)
+            colours = [None] * len(cells)
+            if others:
+                colours[5] = "#ff9040"
+            if verdict_text not in ("-", "checking...") and not verdict_text.startswith("clear"):
+                colours[2] = "#ff6040"
+            if idle is not None and self.idle_cfg.enabled and idle >= (self.idle_cfg.minutes - 1) * 60:
+                colours[3] = "#ff6040"
+            rows.append(list(zip(cells, colours)))
+        self._put_rows(self.online_table, rows)
 
     def _refresh_ban_table(self):
         entries = self._sorted_entries()
@@ -1466,29 +1524,25 @@ class BansTab(QWidget):
 
     def _fill_ban_table(self, entries):
         now = self._clock()
-        table = self.ban_table
-        table.setRowCount(len(entries))
-        for row, e in enumerate(entries):
+        rows = []
+        for e in entries:
             last = "-"
             if e.last_hit_at:
                 last = f"{e.last_hit_name} {e.last_hit_ip} {describe_when(e.last_hit_at, now)}".strip()
             cells = [e.kind, self._with_country(e.value) if e.kind == KIND_IP else e.value, e.linked or "-", e.reason, e.added_by,
                      time.strftime("%Y-%m-%d", time.localtime(e.added_at)) if e.added_at else "-",
                      br.format_expiry(e.expires_at), str(e.hits), last]
-            for col, text in enumerate(cells):
-                item = QTableWidgetItem(text)
-                if not e.is_live(now):
-                    item.setForeground(QColor("#606040"))
-                table.setItem(row, col, item)
+            colour = None if e.is_live(now) else "#606040"
+            rows.append([(text, colour) for text in cells])
+        self._put_rows(self.ban_table, rows)
 
     def _refresh_white_table(self):
-        table = self.white_table
-        table.setRowCount(len(self.bans.whitelist))
-        for row, e in enumerate(self.bans.whitelist):
+        rows = []
+        for e in self.bans.whitelist:
             cells = [e.kind, self._with_country(e.value) if e.kind == KIND_IP else e.value, e.reason, e.added_by,
                      time.strftime("%Y-%m-%d", time.localtime(e.added_at)) if e.added_at else "-"]
-            for col, text in enumerate(cells):
-                table.setItem(row, col, QTableWidgetItem(text))
+            rows.append([(text, None) for text in cells])
+        self._put_rows(self.white_table, rows)
 
     def _refresh_history(self):
         records = self.history.search(self.search.text())
@@ -1500,13 +1554,12 @@ class BansTab(QWidget):
 
     def _fill_history(self, records):
         now = self._clock()
-        table = self.hist_table
-        table.setRowCount(len(records))
-        for row, rec in enumerate(records):
+        rows = []
+        for rec in records:
             cells = [rec.name, self._with_country(rec.last_ip()), str(len(rec.ips)), str(rec.visits),
                      describe_when(rec.first_seen, now), describe_when(rec.last_seen, now)]
-            for col, text in enumerate(cells):
-                table.setItem(row, col, QTableWidgetItem(text))
+            rows.append([(text, None) for text in cells])
+        self._put_rows(self.hist_table, rows)
 
     def _show_history_detail(self):
         row = self.hist_table.currentRow()
