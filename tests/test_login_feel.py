@@ -3,9 +3,46 @@ on the press, Enter connects, a connect can be cancelled, Connected is green."""
 
 import threading
 
-from PyQt6.QtCore import QPoint, Qt
+import pytest
+from PyQt6 import sip
+from PyQt6.QtCore import QCoreApplication, QEvent, QPoint, Qt
 
 from tests.test_core_link_review import FlowServer, finish, make_tab, press_connect
+
+
+@pytest.fixture(autouse=True)
+def _windows_die_at_a_safe_moment(qtbot, monkeypatch):
+    """Every widget a test gives qtbot is held here until Qt has deleted it.
+
+    qtbot keeps only a weak reference.  A ServerTab sits in a reference
+    cycle, so once a test lets go of it (the Enter test below makes four in a
+    loop; every test lets go of its own when it ends) only Python's garbage
+    collector frees it, at whatever moment a collection happens to start.
+    The login button animates for a moment after a connect, so that moment
+    can be inside the button's own timer slot: the collection deletes tab,
+    button and timer under the running slot and the process dies with an
+    access violation, or the slot raises 'wrapped C/C++ object of type
+    ConnectButton has been deleted' (2026-12-17: 1 of 5 runs of this file
+    alone; with a collection forced into that slot, 6 of 6).  The real
+    WolfRAT is not affected: its Server tab belongs to the main window's tab
+    bar, so Python's collector never deletes it.
+
+    Held here, a widget lives until pytest-qt has closed it and called
+    deleteLater() on it (before fixtures are torn down), and the deletion is
+    carried out here, between tests, where none of it is running."""
+    kept = []
+    real_add = qtbot.addWidget
+
+    def add(widget, *args, **kwargs):
+        kept.append(widget)
+        return real_add(widget, *args, **kwargs)
+
+    monkeypatch.setattr(qtbot, "addWidget", add)
+    yield
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    left = [type(widget).__name__ for widget in kept if not sip.isdeleted(widget)]
+    kept.clear()
+    assert not left, f"widgets qtbot did not delete: {left}"
 
 
 class GatedServer(FlowServer):

@@ -6,6 +6,10 @@ from PyQt6.QtCore import Qt
 
 from tests.test_core_link_review import FlowServer, finish, make_tab, press_connect
 from tests.test_login_feel import GatedServer, fill
+# Autouse: every widget handed to qtbot is held until Qt has deleted it, so
+# the garbage collector never frees a tab or button from inside its own
+# animation timer (see the fixture's note in test_login_feel).
+from tests.test_login_feel import _windows_die_at_a_safe_moment  # noqa: F401
 
 
 class Clock:
