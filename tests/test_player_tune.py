@@ -19,11 +19,18 @@ G = 70                       # the server Extra
 T0 = 1_700_000_000.0         # wall-clock seconds
 
 
-def _damaged(folder):
-    """The newest kept copy of a broken tune file (safe_store: .damaged-<date>, never written over)."""
-    kept = list(folder.glob(pt.FILE_NAME + ".damaged-*"))
-    assert kept, "no damaged copy kept"
-    return max(kept, key=lambda p: (p.stat().st_mtime_ns, len(p.name), p.name))
+def _damaged_names(folder):
+    return {p.name for p in folder.glob(pt.FILE_NAME + ".damaged-*")}
+
+
+def _damaged(folder, before=frozenset()):
+    """The copy of a broken tune file that the last load kept (safe_store:
+    .damaged-<date>, never written over): the one that was not there ``before``.
+    (Not 'the newest by mtime': two copies made in one file-time tick tie, and a
+    ...-S-2 copy then outranked the ...-S+1 one made after it.)"""
+    kept = sorted(_damaged_names(folder) - set(before))
+    assert len(kept) == 1, f"expected one new damaged copy, found {kept}"
+    return folder / kept[0]
 
 
 def _row(name="ez", slot=3, ping=60, center=G, **counts):
@@ -763,9 +770,11 @@ def test_a_broken_file_is_kept_as_bad_and_it_starts_empty(tmp_path):
     for broken in ({"version": 1, "players": ["ez"]},
                    ["not", "a", "table"]):
         path.write_text(json.dumps(broken), encoding="utf-8")
+        before = _damaged_names(tmp_path)
         t = pt.PlayerTuner(path)
         assert t.players == {} and t.problem and not path.exists()
-        assert json.loads(_damaged(tmp_path).read_text(encoding="utf-8")) == broken   # each kept, none written over
+        assert json.loads(_damaged(tmp_path, before).read_text(encoding="utf-8")) == broken   # each kept, none written over
+        assert before < _damaged_names(tmp_path)                                               # the older ones still there
     # A file that cannot be read is not what the .v2 copy is for.
     assert not (tmp_path / (pt.FILE_NAME + ".v2")).exists()
     # It works on from empty and writes a good file again, once the owner has
@@ -1151,8 +1160,9 @@ def test_a_version_3_file_keeps_the_recent_shots_and_a_wrong_one_is_a_broken_fil
     for wrong in ("lots", None, True, [1], float("nan")):
         data["players"]["Kit"]["window_up_wins"] = wrong
         path.write_text(json.dumps(data), encoding="utf-8")
+        before = _damaged_names(tmp_path)
         broken = pt.PlayerTuner(path)
-        assert broken.players == {} and path.exists() and _damaged(tmp_path).exists()
+        assert broken.players == {} and path.exists() and _damaged(tmp_path, before).exists()
         assert "window_up_wins is not a number" in broken.problem
     # A count below 0 there is read as 0, like a score.
     data["players"]["Kit"]["window_up_wins"] = -5

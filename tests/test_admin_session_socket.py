@@ -247,8 +247,10 @@ def test_real_session_reconnects_after_reply_timeout():
 
 def test_socket_transport_close_is_abortive_for_retail_cleanup():
     observed: list[bytes | BaseException] = []
+    accepted = threading.Event()
 
     def observe_close(peer: socket.socket) -> None:
+        accepted.set()
         try:
             observed.append(peer.recv(1))
         except BaseException as error:
@@ -257,6 +259,10 @@ def test_socket_transport_close_is_abortive_for_retail_cleanup():
     with loopback_retail_server(observe_close) as (host, port):
         transport = SocketTransport()
         transport.connect(host, port, timeout=0.5)
+        # Nothing is exchanged here, so wait until the peer holds the connection:
+        # leaving the block first closes the listener under a peer that has not
+        # reached accept() yet (WinError 10038 - the old 'flaky' failure).
+        assert accepted.wait(2), "loopback peer never accepted"
         transport.close()
 
     assert len(observed) == 1
