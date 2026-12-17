@@ -71,9 +71,21 @@ class StrayReplyError(RequestNotSentError):
 class LoginRejectedError(AdminSessionError):
     """The server did not accept the admin user name / password.
 
-    JO answers a good login at once and sends nothing at all for a bad one
-    (kong.c CAdminServer_HandleLogin @0x405870, L39999-40053; its caller at
-    L40872 ignores the failure), so a bad login shows as no reply."""
+    JO answers a good login at once and CLOSES the connection on a bad one:
+    CAdminServer_HandleLogin @0x405870 returns 0, ProcessClientData @0x406EC0
+    passes it on in eax and ProcessFrame disconnects the client (live exe
+    0x406FCC test eax,eax -> 0x406FD3 call DisconnectClient @0x402CB0 =
+    closesocket; checked with capstone 2026-12-17).  Until 2.10.45 this said
+    'sends nothing at all' and waited for a timeout that never came, so a
+    wrong password showed as 'retail server closed with 8 bytes outstanding'
+    and WolfRAT retried for ever."""
+
+
+class IpRestrictedError(AdminSessionError):
+    """The server closed the connection before its challenge: the address
+    WolfRAT connects from is not allowed by an ip_restrict line in admin.cfg
+    (CAdminServer_AcceptConnection @0x405580, kong.c L39864-39930: log line
+    'New connection blocked - invalid IP', closesocket, no challenge)."""
 
 
 class BadCredentialError(ValueError):
@@ -338,9 +350,14 @@ class RetailAdminSession:
             raise BadCredentialError(
                 f"{field} must be ASCII: the game's login takes plain English "
                 "letters, digits and signs only") from error
-        if len(encoded) > 32:
+        # The server keeps 31: HandleLogin NULs bytes 31 and 63 (kong.c
+        # L40016 + L40018), so a 32nd character is dropped and a stored 32-character
+        # password can never match (2.10.45 allowed 32).
+        if len(encoded) > 31:
             raise BadCredentialError(
-                f"{field} exceeds the 32-byte retail auth field (32 characters at most)")
+                f"the {field} is {len(encoded)} characters long: the game server keeps "
+                "only the first 31, so it can never match. Use 31 characters or fewer "
+                "(in WolfRAT and in admin.cfg)")
 
     def stay_down_after_drop(self) -> None:
         """Once logged in, never log in again by itself after a drop."""
@@ -583,7 +600,14 @@ class RetailAdminSession:
             raise AdminSessionError("session is closed")
         try:
             transport.connect(self._host, self._port, self._timeout)
-            challenge = self._read_frame(transport)
+            try:
+                challenge = self._read_frame(transport)
+            except ConnectionError as error:
+                # Accepted, then closed before the challenge: ip_restrict.
+                raise IpRestrictedError(
+                    "the server closed the connection before the login: this PC's "
+                    "address is not allowed by the ip_restrict lines in its admin.cfg"
+                ) from error
             if len(challenge) != 33 or challenge[-1:] != b"\x00":
                 raise RetailProtocolError(
                     "retail challenge must be 32 bytes followed by NUL"
@@ -594,12 +618,18 @@ class RetailAdminSession:
             transport.sendall(self._frame(auth_payload))
             try:
                 login_reply = self._decode_text(self._read_frame(transport))
-            except (TimeoutError, socket.timeout) as error:
-                # The challenge came, the login reply never did: that is
-                # how JO answers a wrong user name or password.
+            except ConnectionError as error:
+                # The challenge came, then the server closed the connection:
+                # that is how JO answers a wrong user name or password.
                 raise LoginRejectedError(
                     "the server did not accept this admin user name / password "
-                    "(no answer to the login)"
+                    "(it closed the connection after the login)"
+                ) from error
+            except (TimeoutError, socket.timeout) as error:
+                # No answer at all is NOT a wrong password (that closes the
+                # connection): a server busy loading a map.  Retried as usual.
+                raise TimeoutError(
+                    "the server did not answer the login in time (busy loading a map?)"
                 ) from error
             if "logged in" not in login_reply.lower():
                 raise LoginRejectedError(

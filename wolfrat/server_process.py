@@ -113,6 +113,22 @@ def on_another_pc() -> bool:
 
 def tcp_rows() -> list[tuple]:
     """[(local ip, local port, remote ip, remote port, pid), ...] for IPv4 TCP."""
+    return [row[1:] for row in _tcp_rows_with_state()]
+
+
+_MIB_TCP_STATE_LISTEN = 2
+
+
+def listening_rows() -> list[tuple]:
+    """[(local ip, local port, pid), ...] for every IPv4 TCP port a program on
+    this PC listens on (what the login help reads: which game server takes
+    admin connections on which port)."""
+    return [(lip, lport, pid) for state, lip, lport, _rip, _rport, pid
+            in _tcp_rows_with_state() if state == _MIB_TCP_STATE_LISTEN]
+
+
+def _tcp_rows_with_state() -> list[tuple]:
+    """[(state, local ip, local port, remote ip, remote port, pid), ...]."""
     if sys.platform != "win32":
         return []
     iphlpapi = ctypes.WinDLL("iphlpapi")
@@ -137,8 +153,9 @@ def tcp_rows() -> list[tuple]:
     rows = []
     for i in range(count):
         # MIB_TCPROW_OWNER_PID: state, local addr, local port, remote addr, remote port, pid
-        _, laddr, lport, raddr, rport, pid = struct.unpack_from("<IIIIII", raw, 4 + i * 24)
-        rows.append((socket.inet_ntoa(struct.pack("<I", laddr)), socket.ntohs(lport & 0xFFFF),
+        state, laddr, lport, raddr, rport, pid = struct.unpack_from("<IIIIII", raw, 4 + i * 24)
+        rows.append((int(state), socket.inet_ntoa(struct.pack("<I", laddr)),
+                     socket.ntohs(lport & 0xFFFF),
                      socket.inet_ntoa(struct.pack("<I", raddr)), socket.ntohs(rport & 0xFFFF),
                      int(pid)))
     return rows

@@ -224,14 +224,34 @@ def test_auto_reconnect_goes_back_to_the_server_it_was_on(qtbot, tmp_path):
 
 
 def test_a_wrong_password_stops_auto_reconnect(qtbot, tmp_path):
-    server = FlowServer([(False, True)])
+    """One quiet retry first (2026-12-17: on TAC a map change reloads the whole
+    server, and a good login caught in that moment is closed the same way),
+    then it stops."""
+    server = FlowServer([(False, True), (False, True)])
     tab = make_tab(qtbot, tmp_path, server)
     try:
         assert tab.auto_reconnect_cb.isChecked()
         press_connect(qtbot, tab, "127.0.0.1", password="wrong")
-        assert not tab.reconnect_timer.isActive()           # no retry, nothing more logged
+        assert tab.reconnect_timer.isActive()               # the one retry
+        tab._auto_reconnect_tick()
+        finish(qtbot, tab)
+        assert not tab.reconnect_timer.isActive()           # no more, nothing more logged
         assert tab.status_label.text() == "Wrong user name or password"
+        assert len(server.connects) == 2
+    finally:
+        tab.shutdown()
+
+
+def test_a_password_the_game_can_never_take_stops_at_once(qtbot, tmp_path):
+    from wolfrat import login_help
+    server = FlowServer([(False, True)])
+    server.last_failure = login_help.BAD_CREDENTIAL
+    tab = make_tab(qtbot, tmp_path, server)
+    try:
+        press_connect(qtbot, tab, "127.0.0.1", password="x" * 40)
+        assert not tab.reconnect_timer.isActive()
         assert len(server.connects) == 1
+        assert tab.help_box.isVisible() or tab.help_box.text()
     finally:
         tab.shutdown()
 

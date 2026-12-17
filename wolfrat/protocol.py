@@ -34,13 +34,12 @@ from .admin_commands import (
     WeaponMode,
 )
 from . import chat_out, wire_text
+from . import login_help
 from .coop_guard import REFUSAL as COOP_REFUSAL
 from . import chat_speaker
 from . import map_names
 from .admin_session import (
-    BadCredentialError,
     CommandResult,
-    LoginRejectedError,
     RawResult,
     RequestPriority,
     RetailAdminSession,
@@ -343,6 +342,16 @@ class ServerManager:
         # tab stops auto-reconnect instead of writing them into the server's
         # admin log every 30 s for ever (review 2026-12-15, Server 8).
         self.login_rejected = False
+        # What the last connect failure was, for the Server tab's plain words
+        # (login_help kinds: no_listener, ip_blocked, wrong_login, ...);
+        # None after a good connect.  (host, port, username, error text) too.
+        self.last_failure: Optional[str] = None
+        self.last_failure_info: Optional[tuple] = None
+        # The admin user's rights, read once per (host, port, user) per run
+        # with a word the server does not know (login_help.rights_from_usage):
+        # (host, port, user) -> the rights bits WolfRAT needs that it has.
+        self._rights_checked: dict = {}
+        self.rights_warning: Optional[str] = None
 
     @property
     def proto(self) -> _ProtocolView:
@@ -416,6 +425,8 @@ class ServerManager:
     def connect(self, host, port=4000, username="", password=""):
         generation = self.disconnect()
         self.login_rejected = False
+        self.last_failure = None
+        self.last_failure_info = None
         with self._lock:
             if self._closed:
                 return False, "Connection failed: server manager is closed"
@@ -458,6 +469,7 @@ class ServerManager:
                 self._wire_seen.clear()
             self._chat_connected_to(host, port)
             self.connect_refused = False
+            self._check_rights(session, host, port, username)
             self._apply_result(first)
             self._log(f"Connected to {host}:{port}")
             if self.on_session_ready is not None:
@@ -487,9 +499,36 @@ class ServerManager:
             if session is not None:
                 session.close()
             self.connect_refused = _connect_refused(error)
-            self.login_rejected = isinstance(error, (LoginRejectedError, BadCredentialError))
+            self.last_failure = login_help.classify(error)
+            self.last_failure_info = (host, port, username, str(error))
+            self.login_rejected = self.last_failure in login_help.STOP_KINDS
             self._log(f"Connection failed: {error}")
             return False, f"Connection failed: {error}"
+
+    def _check_rights(self, session, host, port, username) -> None:
+        """Once per (host, port, user) per run: may this admin user do
+        everything WolfRAT does?  A user with rights 3F (the old wiki's
+        advice) logs in fine and then every CHAT is refused without a word.
+        The answer is a USAGE line; nothing on the server changes (its admin
+        log notes 'User command (name) - HELP').  Never fails the connect."""
+        key = (str(host).lower(), int(port), str(username).lower())
+        if key in self._rights_checked:
+            bits = self._rights_checked[key]
+        else:
+            bits = None
+            try:
+                result = session.execute(AdminCommands.rights()).result(timeout=20)
+                replies = tuple(getattr(result, "replies", ()) or ())
+                bits = login_help.rights_from_usage(replies[-1]) if replies else None
+            except Exception as error:
+                self._log(f"Admin rights check skipped: {error}")
+            if bits is None:
+                self.rights_warning = None
+                return
+            self._rights_checked[key] = bits
+        self.rights_warning = login_help.rights_warning(bits, username)
+        if self.rights_warning:
+            self._log(f"WARNING: {self.rights_warning}")
 
     def disconnect(self) -> int:
         """Disconnect and return the generation that invalidated prior work."""

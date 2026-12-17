@@ -86,6 +86,7 @@ class AdminOperation(Enum):
     CHAT_SEND = "chat_send"
     TOD = "tod"
     TODRATE = "todrate"
+    RIGHTS = "rights"
     RAW = "raw"
 
 
@@ -662,6 +663,14 @@ class AdminCommands:
     @staticmethod
     def game_state() -> CommandSpec:
         return _spec("GET GAMESTATE", AdminOperation.GET_GAMESTATE, parser=parse_game_state)
+
+    @staticmethod
+    def rights() -> CommandSpec:
+        """A word the server does not know: it answers 'USAGE - [QUIT | GET
+        ...]' with exactly the verbs this admin user may use and changes
+        nothing (kong.c CAdminServer_DispatchCommand @0x406720, LABEL_43).
+        login_help.rights_from_usage reads it."""
+        return _spec("HELP", AdminOperation.RIGHTS)
 
     @staticmethod
     def game_settings() -> CommandSpec:

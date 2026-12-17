@@ -27,6 +27,7 @@ from wolfrat import vote_rules
 from wolfrat import safe_store
 from wolfrat import map_match
 from wolfrat import first_blood_memory
+from wolfrat import login_help
 from wolfrat import first_blood_state
 from wolfrat import memory_feed
 from wolfrat import kill_feed_memory
@@ -931,6 +932,16 @@ class ServerTab(QWidget):
         # of these may be a server stall and gets a few more tries.
         self._logged_in_with = set()
         self._login_rejects = 0
+        # Login help (Dale 2026-12-17: 'to a new user it fails silent'): the
+        # last failure in plain words (login_help.Diagnosis, made on the
+        # connect thread), whether the Connect button started this try, the
+        # text last written to the log (written again only when it changes),
+        # and which pop-ups were already shown (until the next good connect).
+        self._diagnosis = None
+        self._by_hand = False
+        self._last_help_text = None
+        self._popped = set()
+        self._help_popup = None
         # MainWindow sets this: told (host, port) before the socket opens,
         # so Manual mode is decided before the first player list arrives.
         self.before_connect = None
@@ -1062,6 +1073,17 @@ class ServerTab(QWidget):
         info_group.setLayout(info_layout)
         left.addWidget(info_group)
 
+        # Why the last connect failed (or what the admin user may not do), in
+        # plain words: on the page, not only in the wire log (Dale 2026-12-17).
+        self.help_box = QLabel()
+        self.help_box.setWordWrap(True)
+        self.help_box.setTextFormat(Qt.TextFormat.PlainText)
+        self.help_box.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.help_box.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self.help_box.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        self.help_box.setVisible(False)
+        left.addWidget(self.help_box)
+
         # Saved servers
         saved_group = QGroupBox("Saved Servers")
         saved_layout = QVBoxLayout()
@@ -1135,6 +1157,10 @@ class ServerTab(QWidget):
         self.server.disconnected_on_purpose = False
         self.reconnect_timer.stop()
 
+        # The Connect button passes its 'checked' flag; start-up auto-connect
+        # and auto-reconnect pass nothing / a target (no pop-up for those
+        # unless the login can never work).
+        self._by_hand = bool(_clicked) and target is None
         if target is not None:
             host, port, username, password = target
         else:
@@ -1191,6 +1217,20 @@ class ServerTab(QWidget):
             success, msg = self.server.connect(host, port, username, password)
         except Exception as e:
             success, msg = False, f"Connect error: {e}"
+        # Plain words for a failure, and what the server's game.cfg /
+        # admin.cfg say when it is on this PC (reads files only; off this
+        # window's thread).
+        diagnosis = None
+        kind = None if success else getattr(self.server, "last_failure", None)
+        if kind:
+            try:
+                info = getattr(self.server, "last_failure_info", None) or (host, port, username, "")
+                diagnosis = login_help.diagnose(
+                    kind, host, port, username, password, str(info[3]),
+                    wolfrat_folder=str(self.runtime.data_dir))
+            except Exception as error:      # never let the help break a connect
+                diagnosis = login_help.explain(kind, host, port, str(error))
+        self._diagnosis = diagnosis
         if self._closing:
             if success:
                 self.server.disconnect()
@@ -1226,6 +1266,16 @@ class ServerTab(QWidget):
             self._reconnect_attempts = 0
             self._login_rejects = 0
             self._logged_in_with.add(pending)
+            self._last_help_text = None
+            self._popped.clear()
+            self._show_help(None)
+            warning = getattr(self.server, "rights_warning", None)
+            if isinstance(warning, str) and warning:
+                self._show_help(warning)
+                key = ("rights",) + tuple(pending[:3])
+                if key not in self._popped:
+                    self._popped.add(key)
+                    self._popup("This admin user can't do everything", warning)
             self.status_label.setText("Connected")
             self.status_label.setStyleSheet("font-size: 14pt; font-weight: bold; color: #e8c840;")
             self.connect_btn.setEnabled(False)
@@ -1243,41 +1293,105 @@ class ServerTab(QWidget):
         else:
             self.connect_btn.setEnabled(True)
             # The reason stays on the page, not only in the wire log (Server 38).
-            self.status_label.setText("Not Connected")
-            self.status_label.setToolTip(str(msg))
+            diagnosis = self._diagnosis
+            self.status_label.setText(diagnosis.status if diagnosis else "Not Connected")
+            self.status_label.setToolTip(diagnosis.text() if diagnosis else str(msg))
             self.status_label.setStyleSheet("font-size: 14pt; font-weight: bold; color: #ff6040;")
-            if getattr(self.server, "login_rejected", False) and self._stop_after_login_reject(pending):
+            if diagnosis is not None:
+                text = diagnosis.text()
+                self._show_help(text, problem=True)
+                if text != self._last_help_text:
+                    # Once per change, not on every 30 s retry.
+                    for line in text.split("\n"):
+                        self.log(line)
+                    self._last_help_text = text
+            stopping = (getattr(self.server, "login_rejected", False)
+                        and self._stop_after_login_reject(pending))
+            # A login that can't work: one box when WolfRAT gives up (not on
+            # the quiet retry before).  Anything else: a box only when the
+            # Connect button was pressed, never for start-up or auto-reconnect.
+            can_not_work = diagnosis is not None and diagnosis.kind in login_help.STOP_KINDS
+            if diagnosis is not None and (stopping or (self._by_hand and not can_not_work)):
+                key = (diagnosis.kind, diagnosis.text())
+                if key not in self._popped:
+                    self._popped.add(key)
+                    text = diagnosis.text()
+                    if stopping:
+                        text += ("\n\nWolfRAT has stopped retrying (every try is written into "
+                                 "the server's admin log): press Connect when it is fixed.")
+                    self._popup(diagnosis.status, text)
+            if stopping:
                 return
             self._handle_connect_failure()
 
-    # A login the server never answered: JO answers a good login at once and
-    # says nothing at all to a bad one (kong.c CAdminServer_HandleLogin
-    # @0x405870, L39999-40053: no reply on failure).  Every try writes the name
-    # and password into the server's admin log, so WolfRAT stops trying.
-    # Credentials that already worked this session get this many more tries
-    # first: a server stalling between the challenge and the reply looks the
-    # same.
+    def _show_help(self, text, problem=False) -> None:
+        """The plain-words box under Server Status; None hides it."""
+        if not text:
+            self.help_box.setVisible(False)
+            self.help_box.clear()
+            return
+        colour = "#ff6040" if problem else "#e8c840"
+        self.help_box.setStyleSheet(
+            f"border: 1px solid {colour}; border-radius: 4px; padding: 6px; color: {colour};")
+        self.help_box.setText(text)
+        self.help_box.setVisible(True)
+
+    def _popup(self, title: str, text: str) -> None:
+        """One box that does not block WolfRAT (the polls, the phone page and
+        the chat bot carry on while it is open)."""
+        try:
+            if self._help_popup is not None:
+                self._help_popup.close()
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle("WolfRAT")
+            box.setText(title)
+            box.setInformativeText(text)
+            box.setTextFormat(Qt.TextFormat.PlainText)
+            box.setModal(False)
+            box.show()
+            self._help_popup = box
+        except Exception as error:
+            self.log(f"Could not show the login help box: {error}")
+
+    # A login the server refused: it closes the connection on a wrong name /
+    # password (live exe 0x406FCC -> DisconnectClient) or, before the login,
+    # on an address no ip_restrict line allows (AcceptConnection @0x405580).
+    # Every try is written into the server's admin log, and retrying cannot
+    # fix it, so WolfRAT stops.  A login that already worked this session gets
+    # this many more tries first, one never used gets one: on TAC a map change
+    # reloads the whole server, and a good login caught in that moment is cut
+    # off the same way.  A name / password the game can never take gets none.
     LOGIN_REJECT_RETRIES = 2
+    LOGIN_REJECT_RETRIES_NEW = 1
 
     def _stop_after_login_reject(self, pending) -> bool:
-        """True when auto-reconnect must stop: wrong user name or password."""
+        """True when auto-reconnect must stop: the login can't work."""
         self._login_rejects += 1
+        kind = getattr(self.server, "last_failure", None)
         worked_before = pending is not None and pending in self._logged_in_with
-        if worked_before and self._login_rejects <= self.LOGIN_REJECT_RETRIES:
-            self.log("The server did not answer the login (it may be busy) - "
-                     f"trying again ({self._login_rejects} of {self.LOGIN_REJECT_RETRIES}).")
+        if kind == login_help.BAD_CREDENTIAL:
+            allowed = 0
+        elif worked_before:
+            allowed = self.LOGIN_REJECT_RETRIES
+        else:
+            allowed = self.LOGIN_REJECT_RETRIES_NEW
+        if self._login_rejects <= allowed:
+            self.log("The server refused the login - trying again in case it was in the "
+                     f"middle of a map change ({self._login_rejects} of {allowed}).")
             return False
         self.reconnect_timer.stop()
         self._reconnect_attempts = 0
-        self.status_label.setText("Wrong user name or password")
+        diagnosis = self._diagnosis
+        status = diagnosis.status if diagnosis else "Wrong user name or password"
+        self.status_label.setText(status)
         self.status_label.setStyleSheet("font-size: 14pt; font-weight: bold; color: #ff6040;")
-        self.log("The server did not accept this admin user name / password. Auto-reconnect "
-                 "has stopped (each try is written in the server's admin log): check them and "
-                 "press Connect.")
+        self.log(f"{status}. Auto-reconnect has stopped (each try is written in the server's "
+                 "admin log): fix it and press Connect.")
         try:
             self.signals.log_signal.emit(
-                "Connection failed: the server did not accept this admin user name / password. "
-                "WolfRAT stopped retrying - check them on the Server tab and press Connect.")
+                f"Connection failed: {status}. WolfRAT stopped retrying - see the Server tab, "
+                "fix it and press Connect.")
         except Exception:
             pass
         return True
@@ -1311,7 +1425,14 @@ class ServerTab(QWidget):
         delay_s = delay_ms // 1000
         self.log(f"{reason} in {delay_s}s... (Attempt {self._reconnect_attempts})")
         self.reconnect_timer.start(delay_ms)
-        self.status_label.setText(f"Reconnecting in {delay_s} s (attempt {self._reconnect_attempts})")
+        # After a failed connect the reason stays in the status line (Dale
+        # 2026-12-17: 'Reconnecting' alone told a new owner nothing).
+        diagnosis = self._diagnosis if reason.startswith("Connection failed") else None
+        if diagnosis is not None:
+            self.status_label.setText(f"{diagnosis.status} - trying again in {delay_s} s")
+        else:
+            self.status_label.setText(
+                f"Reconnecting in {delay_s} s (attempt {self._reconnect_attempts})")
         self.status_label.setStyleSheet("font-size: 14pt; font-weight: bold; color: #e8c840;")
         # Disconnect stays usable while retries wait: it is how the owner
         # stops a retry loop (Server 42).

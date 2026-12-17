@@ -964,17 +964,33 @@ class LinkFixesTests(unittest.TestCase):
         self.assertTrue(transport.pending_bytes())
         self.assertEqual(b"x", transport.recv(1, 1))  # a peek, not a read
 
-    def test_a_login_with_no_answer_is_a_wrong_password(self):
-        """JO sends nothing back to a bad login (kong.c HandleLogin)."""
+    def test_a_login_with_no_answer_is_not_called_a_wrong_password(self):
+        """JO CLOSES the connection on a bad login (live exe 0x406FCC); a
+        login with no answer at all is a busy server (2.10.45 called it a
+        wrong password)."""
         transport = ScriptedTransport([server_frame(b"W" * 32 + b"\x00")])
         session = self._session(transport, timeout=0.05)
+        self.addCleanup(session.close)
+        with self.assertRaises(TimeoutError) as caught:
+            session.execute_raw("GET GAMESTATE").result(timeout=2)
+        self.assertNotIsInstance(caught.exception, LoginRejectedError)
+
+    def test_a_login_the_server_closes_on_is_a_wrong_password(self):
+        class ClosesAfterLogin(ScriptedTransport):
+            def recv(self, size, timeout):
+                if not self._incoming:
+                    return b""               # the server closed the socket
+                return super().recv(size, timeout)
+
+        transport = ClosesAfterLogin([server_frame(b"W" * 32 + b"\x00")])
+        session = self._session(transport, timeout=0.5)
         self.addCleanup(session.close)
         with self.assertRaises(LoginRejectedError) as caught:
             session.execute_raw("GET GAMESTATE").result(timeout=2)
         self.assertIn("user name / password", str(caught.exception))
 
     def test_a_password_the_game_cannot_take_is_refused_at_once(self):
-        for password in ("pässword", "x" * 33):
+        for password in ("pässword", "x" * 33, "x" * 32):
             with self.assertRaises(BadCredentialError):
                 RetailAdminSession("127.0.0.1", username="admin", password=password)
             with self.assertRaises(ValueError):           # still a ValueError for old callers
