@@ -1233,7 +1233,9 @@ class WolfWebServer:
         try:
             if stop_requested.is_set():
                 return
-            runner = web.AppRunner(self._create_application())
+            runner = web.AppRunner(
+                self._create_application(), shutdown_timeout=SHUTDOWN_SECONDS
+            )
             with self._state_lock:
                 if lifecycle_id != self._lifecycle_id:
                     return
@@ -1241,7 +1243,7 @@ class WolfWebServer:
             loop.run_until_complete(runner.setup())
             if stop_requested.is_set():
                 return
-            site = web.TCPSite(runner, host, port, shutdown_timeout=SHUTDOWN_SECONDS)
+            site = web.TCPSite(runner, host, port)
             loop.run_until_complete(site.start())
             if stop_requested.is_set():
                 return
