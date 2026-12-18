@@ -109,6 +109,34 @@ class Result:
                      f"{MAX_FILE_NAME} characters crashes the server when the map loads. Rename it.")
         return text
 
+    def chat_line(self) -> str:
+        """The !reload answer in game chat (Dale, 2026-12-18): short, the
+        first new names only; the full line goes to the log."""
+        if self.added_total:
+            shown = ", ".join(self.added[:CHAT_NAMES])
+            more = self.added_total - min(len(self.added), CHAT_NAMES)
+            text = f"Map list reloaded: {self.added_total} new ({shown}" + (
+                f" +{more} more)" if more > 0 else ")")
+        else:
+            text = "Map list reloaded: no new maps"
+        if self.removed_total:
+            text += f", {self.removed_total} gone"
+        if self.too_long:
+            text += (". DO NOT ADD " + ", ".join(self.too_long[:2])
+                     + ": file name too long")
+        return text
+
+
+CHAT_NAMES = 3          # new map names named in the !reload chat line
+
+
+def failed_chat_line(reason) -> str:
+    """The !reload answer when the rescan did not run (the reason cut short)."""
+    reason = " ".join(str(reason or "").split()) or "no reason given"
+    if len(reason) > 80:
+        reason = reason[:77].rstrip() + "..."
+    return f"Map reload failed: {reason}"
+
 
 # ------------------------------------------------------------ the helper DLL
 def bundled_dll_path() -> Optional[str]:
@@ -336,5 +364,5 @@ def rescan(pid: int, data_dir: str, known_files: Iterable[str] = (), *, timeout:
             close()
 
 
-__all__ = ["rescan", "Result", "MapRescanError", "server_folder", "mission_files", "too_long",
+__all__ = ["rescan", "Result", "MapRescanError", "failed_chat_line", "server_folder", "mission_files", "too_long",
            "materialize_dll", "MAX_FILE_NAME"]

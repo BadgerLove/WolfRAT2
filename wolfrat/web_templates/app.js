@@ -64,6 +64,7 @@ const COMMANDS = [
     ['!list', '', 'Show the rotation in game chat'],
     ['!add', '<name>', 'Add a map to the rotation'],
     ['!remove', '<name>', 'Take a map out of the rotation'],
+    ['!reload', '', 'Read the map files again (new maps, no restart)'],
     ['!gametime', '<1-240>', 'Round time in minutes'],
     ['!time', '<hhmm>', 'Time of day'],
     ['!startgame', '', 'End the start delay now'],

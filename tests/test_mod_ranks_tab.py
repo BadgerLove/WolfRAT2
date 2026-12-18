@@ -138,7 +138,7 @@ def test_admin_is_an_ordinary_rank_it_can_be_unticked_renamed_and_deleted(tmp_pa
     assert all(box.isEnabled() for box in boxes.values())
     # On a server from before, Admin still has everything it had; !mod is new and off.
     # commands added after Admin stopped being built in start unticked, for Admin too
-    later = ("mod", "autobalance", "mmrbalance")
+    later = ("mod", "autobalance", "mmrbalance", "reload")
     assert all(box.isChecked() for key, box in boxes.items() if key not in later)
     assert not any(boxes[key].isChecked() for key in later)
     assert not boxes["mod"].isChecked()

@@ -33,7 +33,7 @@ from .admin_commands import (
     WeaponEntry,
     WeaponMode,
 )
-from . import chat_out, wire_text
+from . import chat_markup, chat_out, wire_text
 from . import login_help
 from .coop_guard import REFUSAL as COOP_REFUSAL
 from . import chat_speaker
@@ -2868,6 +2868,37 @@ class ServerManager:
                 self._on_raw_chat(raw)
         if self._on_chat and (fresh or heartbeat):
             self._on_chat(list(fresh))
+
+    def add_own_line(self, line: str) -> Optional[dict]:
+        """A line WolfRAT sent to everyone through the chat helper, added to
+        the chat feed as one of WolfRAT's own (Dale, 2026-12-18).
+
+        Helper lines never reach the server's chat log, so CHAT GET and the
+        memory feed never read them back: from 2.10.45 (every WolfRAT line
+        through the helper when it is loaded) the phone's chat and the Chat
+        tab lost WolfRAT's replies ('Map not found', 'Added ... to rotation').
+        The words are kept without colour codes ('raw' keeps the line as
+        sent).  Marked ``own``: shown, never read as a player's command."""
+        raw = str(line or "")
+        text = " ".join(chat_markup.visible(raw).split())
+        if not text:
+            return None
+        with self._chat_lock:
+            self._chat_message_id += 1
+            message = {
+                "id": self._chat_message_id,
+                "time": "",          # as a line read back from the server
+                "text": text,
+                "raw": raw,
+                "own": True,
+                "helper": True,
+                "speaker": None,
+                "said": text,
+            }
+            # A new list, not an in-place trim: the phone's thread reads it.
+            self.chat_messages = (self.chat_messages + [message])[-500:]
+            self._hand_out_chat([message])
+        return message
 
     def _require_session(
         self,

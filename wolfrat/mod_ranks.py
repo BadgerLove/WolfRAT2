@@ -78,6 +78,8 @@ PERMISSION_GROUPS = (
     ("Rotation", (
         ("add", "!add - add a map to the rotation", ("!add",)),
         ("remove", "!remove - remove a map from the rotation", ("!remove",)),
+        # Added 2026-12-18 (Dale): off for every rank, Admin too, until the owner ticks it.
+        ("reload", "!reload - read the map files again (new maps, no restart)", ("!reload",)),
     )),
     # Off for every rank, Admin too, until the owner ticks it (mod_grant.py).
     ("Making moderators", (

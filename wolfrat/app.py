@@ -132,7 +132,7 @@ from wolfrat import __version__ as VERSION   # typed once, in wolfrat/__init__.p
 # The label of a test build, shown after the version ('WolfRAT X.Y.Z <label>');
 # "" for a release. The only place it is typed: every title, label and log line
 # that shows the version is built from VERSION and this.
-BUILD_LABEL = "lagcomp11 TEST"
+BUILD_LABEL = "webreload TEST"
 
 
 def version_text(label_separator=" "):
@@ -3505,17 +3505,37 @@ class MissionsTab(QWidget):
     def _rescan_maps(self):
         if self._rescan_running or self._feed_busy("Rescan Maps"):
             return
-        pids = weather.find_process_ids()
-        if not pids:
+        if not self._start_rescan():
             self.server._log(
                 "Rescan Maps: WolfRAT must be connected to the server and "
                 "running on the server's own PC."
             )
-            return
+
+    def rescan_from_chat(self, say):
+        """!reload (Dale, 2026-12-18): the Rescan Maps button, typed by a
+        moderator or on the phone.  Returns None when the rescan started
+        (``say(line)`` gets one chat line with the result when it is done),
+        else the reason it could not start, short enough for game chat.
+        No message boxes on the PC for a typed reload: the log has it."""
+        if self._rescan_running:
+            return "The map list is already being reloaded."
+        if self._feed_busy_text() is not None:
+            return "Maps are still being loaded. Try !reload later."
+        if not self._start_rescan(say):
+            return "!reload needs WolfRAT on the server's own PC."
+        return None
+
+    def _start_rescan(self, say=None):
+        """Start the rescan on its own thread; False when the server's
+        process is not on this PC.  ``say``: a typed !reload's reply."""
+        pids = weather.find_process_ids()
+        if not pids:
+            return False
         pid = pids[0]
         known = [m.get('file', '') for m in self._all_maps]
         data_dir = str(self.runtime.data_dir)
         self._rescan_running = True
+        self._rescan_reply = say
         self.rescan_btn.setEnabled(False)
         self.server._log("Rescan Maps: asking the server to read its map files again...")
 
@@ -3529,10 +3549,27 @@ class MissionsTab(QWidget):
             self._rescan_done.emit(outcome)
 
         threading.Thread(target=work, name="map-rescan", daemon=True).start()
+        return True
 
     def _rescan_finished(self, outcome):
         self._rescan_running = False
         self.rescan_btn.setEnabled(True)
+        say, self._rescan_reply = getattr(self, "_rescan_reply", None), None
+        if say is not None:
+            # A typed !reload: the result in game chat, the full line in the log.
+            if isinstance(outcome, map_rescan.Result):
+                self.server._log(outcome.line())
+                when_connected(self.server, self.server.refresh_available_maps, None, "!reload")
+                when_connected(self.server, self.server.refresh_missions, None, "!reload")
+                line = outcome.chat_line()
+            else:
+                self.server._log(f"!reload: {outcome}")
+                line = map_rescan.failed_chat_line(outcome)
+            try:
+                say(line)
+            except Exception as error:      # the rescan itself is done either way
+                wire_log(f"[MISSIONS] !reload reply not sent: {error}")
+            return
         if isinstance(outcome, map_rescan.Result):
             self.server._log(outcome.line())
             # The server's list has new numbers now: read both lists again
@@ -10289,6 +10326,10 @@ class ModsTab(QWidget):
         phone, "Try it now": manual_mode.by_hand())."""
         return say_public(self, message, tone=chat_out.REPLY, context=context)
 
+    # !reload: MainWindow points this at MissionsTab.rescan_from_chat (the
+    # Rescan Maps button).  None (tests, no Missions tab) = not available.
+    reload_maps = None
+
     # Chat commands any player may use (answered before the mod check).
     PLAYER_COMMANDS = frozenset({
         '!stats', '!rank', '!kd', '!ping', '!mycomp', '!mycmd', '!list',
@@ -10308,6 +10349,7 @@ class ModsTab(QWidget):
             '!setnext', '!add', '!remove', '!1', '!2', '!3', '!4', '!5',
             '!startvote', '!startgame', '!mixteams', '!balanceteams', '!time',
             '!gametime', '!mod', '!unmod', '!autobalance', '!mmrbalance',
+            '!reload',
             *weather.CHAT_COMMANDS,
         }
 
@@ -10761,6 +10803,9 @@ class ModsTab(QWidget):
         ("Rotation (mods)", (
             ("!add <name>", "Add a map to the rotation", False),
             ("!remove <name>", "Remove a map from the rotation", False),
+            ("!reload", "Read the map files again: maps copied into the server folder "
+             "can be added without restarting the server (the Rescan Maps button). "
+             "WolfRAT must run on the server's PC. Off for every rank until ticked", False),
         )),
         ("Making moderators (mods - tick '!mod / !unmod' for a rank on the Ranks page)", (
             ("!mod <player> [rank]", "Give a player on the server a rank: !mod Badger Moderator. "
@@ -12208,6 +12253,29 @@ class ModsTab(QWidget):
             else:
                 map_not_found(map_name)
                 self.mod_log.addItem(f"[{now}] {sender} tried !remove but '{map_name}' not found")
+
+        elif cmd == '!reload':
+            # The Rescan Maps button, typed (Dale, 2026-12-18).  The answer
+            # comes when the rescan is done, a few seconds later.
+            starter = self.reload_maps
+            if starter is None:
+                refuse("!reload is not available on this WolfRAT.", "Refuse !reload")
+                return
+            hand = manual_mode.acting_by_hand()
+
+            def answer(line):
+                if hand:
+                    with manual_mode.by_hand():
+                        self._send_mod_chat(line, "Send !reload result")
+                else:
+                    self._send_mod_chat(line, "Send !reload result")
+
+            reason = starter(answer)
+            if reason:
+                refuse(reason, "Refuse !reload")
+                self.mod_log.addItem(f"[{now}] {sender} tried !reload: {reason}")
+                return
+            self.mod_log.addItem(f"[{now}] {sender} reloaded the map list (!reload)")
 
     def _schedule_vote_milestones(self, vote_id):
         schedule_once(
@@ -15484,6 +15552,26 @@ class MainWindow(QMainWindow):
             except Exception as exc:                   # never let the timer die
                 wire_log(f"[WHISPER] fixed private lines: {exc}")
 
+    def _route_line(self, name, text, everyone):
+        """chat_out.route.line and the spree / lead lines: one line through the
+        chat helper (rank_tone.queue_line), added to the chat feed when it
+        went to everyone (``_feed_own_line``)."""
+        sent = self.rank_tone.queue_line(name, text, tone=-1, everyone=everyone)
+        if sent and everyone:
+            self._feed_own_line(text)
+        return sent
+
+    def _feed_own_line(self, text):
+        """A line the chat helper took for everyone, added to the chat feed as
+        WolfRAT's own.  Helper lines never reach the server's chat log, so
+        without this the phone and the Chat tab never showed WolfRAT's
+        replies (Dale, 2026-12-18: '!add' answered in game, nothing on the web
+        admin since 2.10.45)."""
+        try:
+            self.server.add_own_line(text)
+        except Exception as error:      # never cost the line itself
+            wire_log(f"[CHAT] helper line not added to the chat feed: {error}")
+
     def _queue_web_command(self, text):
         """Web server thread: hand a typed phone command to this window's thread."""
         from concurrent.futures import Future
@@ -15935,6 +16023,8 @@ class MainWindow(QMainWindow):
             (getattr(self.server, "game_settings", None) or {}).get("gametime"))[0]
         self.players_tab.balance_layout.addWidget(self.auto_balance_panel)
         self.mods_tab.auto_balance_panel = self.auto_balance_panel     # !autobalance / !mmrbalance
+        # !reload = the Rescan Maps button (None when the Missions page did not load)
+        self.mods_tab.reload_maps = getattr(self.missions_tab, "rescan_from_chat", None)
 
         # Stats back for a player who drops and rejoins.
         def _keep_stats_log(text):
@@ -16047,14 +16137,13 @@ class MainWindow(QMainWindow):
         # Folded to what the game can show like every other helper line (a
         # typed curly apostrophe arrived as '?', 10 #11); the tab holds its own
         # lines in Manual mode before this.
-        self.spree_tab.broadcast_line = lambda name, text: self.rank_tone.queue_line(
-            name, wire_text.fold(text), tone=-1, everyone=True)
+        self.spree_tab.broadcast_line = lambda name, text: self._route_line(
+            name, wire_text.fold(text), True)
         self.spree_tab.broadcast_ready = self.rank_tone.ready
         # Every other public line (app.say_public) goes the same way when it fits
         # one helper line (review 2026-12-15 pattern 3).
         chat_out.route.ready = self.rank_tone.ready
-        chat_out.route.line = lambda name, text, everyone: self.rank_tone.queue_line(
-            name, text, tone=-1, everyone=everyone)
+        chat_out.route.line = self._route_line
         chat_out.route.players = lambda: [
             str(p.get('name', '')) for p in (self.server.players or ())
             if str(p.get('id', '')) != '0']
@@ -16300,6 +16389,8 @@ class MainWindow(QMainWindow):
             return False
         line = wire_text.fold(chat_out.coloured(text, tone))
         sent = bool(helper.queue_line(name, line, tone=-1, everyone=everyone))
+        if sent and everyone:
+            self._feed_own_line(line)       # Dale 2026-12-18: shown on the phone too
         self.private_problem = "" if sent else (
             getattr(helper, "last_problem", "") or "the private-line helper did not take it")
         return sent

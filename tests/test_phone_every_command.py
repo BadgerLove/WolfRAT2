@@ -176,6 +176,25 @@ def balance_is(ab_off=False, mmr_off=False):
     return check
 
 
+RELOAD_LINE = "Map list reloaded: 1 new (crossroads.bms)"
+
+
+def reload_first(rig):
+    """The Missions tab's Rescan Maps, as MainWindow wires it: answers at once here."""
+    rig.reloads = []
+
+    def start(say):
+        rig.reloads.append(say)
+        say(RELOAD_LINE)
+        return None
+    rig.tab.reload_maps = start
+
+
+def reloaded(rig):
+    assert len(rig.reloads) == 1
+    assert rig.server.chat == [RELOAD_LINE] and rig.server.calls == []
+
+
 # command: (what is typed on the phone, how it shows it reached its handler[, set up first])
 PHONE = {
     "!warn": ("!warn Griefer stop that", player_call("warn_player", "Griefer", "stop that")),
@@ -201,6 +220,7 @@ PHONE = {
         says("Added Crossroads to rotation"))),
     "!remove": ("!remove rapid strike", both(
         server_call("remove_mission", 0), says("Removed Rapid Strike from rotation"))),
+    "!reload": ("!reload", reloaded, reload_first),
     "!startvote": ("!startvote", forced_vote),
     "!startgame": ("!startgame", game_started),
     "!mixteams": ("!mixteams", server_call("shuffle_teams")),
