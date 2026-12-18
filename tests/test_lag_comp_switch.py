@@ -35,7 +35,8 @@ def helper_block(base, version=4, status=1, **fields):
     b = lc._Shared()
     b.magic, b.version, b.status = lc.MAGIC, version, status
     b.size = {1: lc._OFF["targets"], 2: lc._V2_SIZE, 3: lc._V3_SIZE, 4: lc._V4_SIZE,
-              5: lc._V5_SIZE, 6: lc._V6_SIZE, 7: lc._V7_SIZE, 8: lc._V8_SIZE}[version]
+              5: lc._V5_SIZE, 6: lc._V6_SIZE, 7: lc._V7_SIZE, 8: lc._V8_SIZE,
+              9: lc._V9_SIZE}[version]   # 9: the header only (tests that need the ring add it)
     (b.bone_call, b.bone_func), (b.leg_call, b.leg_func), (b.tick_call, b.tick_func) = SITES
     b.bone_wrap, b.leg_wrap, b.tick_wrap = wraps(base)
     b.extra_ms, b.max_ms, b.min_ping_ms = 70, 400, 80

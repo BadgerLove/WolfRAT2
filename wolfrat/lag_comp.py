@@ -39,7 +39,9 @@ DLL_NAME = "wolfrat_lagcomp.dll"
 LOADED_PREFIX = "wolfrat_lagcomp_"
 EXPORT_NAME = b"WolfRatLagComp"
 MAGIC = 0x31434C57
-VERSION = 8              # 8 = server send budget, corpse pass-through, closest-hit order,
+VERSION = 10             # 10 = diagnostic controls and pose history (v11)
+                         # 9 = the shot log (helper v10, a diagnostic build; appended)
+                         # 8 = server send budget, corpse pass-through, closest-hit order,
                          # live-bone align, and 50-250p tournament scaling
                          # (7 = the knife, and a shooter's own crew mates left where they are
                          # (6 = auto-tune per player: each player's own Extra, tested
@@ -99,6 +101,40 @@ SEND_BUDGET_HIGH = 1150
 SEND_BUDGET_MAX = 1600
 HIT_FIX_OFF = 0
 HIT_FIX_ON = 1
+
+# The shot log (helper version 10 = block version 9, 2026-12-17; a DIAGNOSTIC test
+# build: the helper only ADDS a log, every decision is version 9's). The helper
+# writes one record per bullet step on four events: LOST (plain JO hit a live
+# person, lag comp did not), GAINED (the reverse), ALLMISS (someone alive was
+# sent to the bone test and every answer missed; rate limited) and a 1-in-16
+# sample of HIT. WolfRAT drains the ring on each poll into
+# wolfrat_lag_comp_shots.jsonl in its data folder. Layout and sources:
+# wolfrat-vault/Development/Lag Comp v10 - Shot Log Report.md.
+SHOT_LOG_OFF = 0
+SHOT_LOG_ON = 1
+SHOT_KINDS = {1: "LOST", 2: "GAINED", 3: "ALLMISS", 4: "HIT"}
+SHOT_FIX_NAMES = ((1 << 0, "corpse"), (1 << 1, "order"), (1 << 2, "bone_aligned"),
+                  (1 << 3, "warp"), (1 << 4, "target_aligned"), (1 << 5, "crew"),
+                  (1 << 6, "crew_near"), (1 << 7, "hitfix"), (1 << 8, "watch"),
+                  (1 << 9, "no_rewind_test"))
+SHOT_SHIFT_STATES = {0: "not moved", 1: "moved", 2: "warp", 3: "crew"}
+SHOT_ANS_WHATIF_RAN = 0x100
+SHOT_ANS_PLAIN = 0x200
+SHOT_ANS_DECIDED = 0x400
+SHOT_ANS_NOREWIND = 0x800
+SHOT_ANS_TUNE_RAN = 0x1000
+SHOT_ANS_TUNE0 = 13
+SHOT_VIC_DEAD = 0x100
+SHOT_VIC_AI = 0x200
+SHOT_VIC_SOMEONE = 0x400
+# MoveOrder (entity+0x12C) stance bits: kong.c L129721-129724 (move speed halved on
+# 0x200, quartered on 0x100), L187469-187472 (the HUD's stance: 0x200 first, then
+# 0x100); OpenNova interface/hud-re.md L493: 0x200 crouch, 0x100 prone.
+MOVE_ORDER_PRONE = 0x100
+MOVE_ORDER_CROUCH = 0x200
+SHOT_LOG_FILE = "wolfrat_lag_comp_shots.jsonl"
+SHOT_LOG_MAX_BYTES = 64 * 1024 * 1024     # then it becomes .jsonl.1 (one old copy kept)
+SHOT_LOG_MAX_DRAIN = 4096                  # records taken in one poll at most
 
 # Retail 1.7.5.7 / TAC / FMJ call sites, so WolfRAT can spot onHook's own
 # lag compensation before loading its helper DLL.
@@ -349,7 +385,22 @@ class _Shared(ctypes.LittleEndianStructure):
                 ("order_saved", ctypes.c_uint32),
                 ("live_bone_aligned", ctypes.c_uint32),
                 ("send_budget_addr", ctypes.c_uint32),
-                ("reserved8", ctypes.c_uint32 * 4)]
+                ("reserved8", ctypes.c_uint32 * 4),
+                # version 9, appended (helper v10, 2026-12-17): the shot log's header.
+                # The ring of records follows it in the helper's block (at
+                # shot_log_offset) but is NOT part of this structure: it is read
+                # apart, only the records that are new (drain_shot_log).
+                ("shot_log_mode", ctypes.c_int32),        # WolfRAT: 1 = record
+                ("shot_log_cap", ctypes.c_uint32),        # records in the ring (1,024)
+                ("shot_log_rec_size", ctypes.c_uint32),   # bytes a record (184)
+                ("shot_log_offset", ctypes.c_uint32),     # where the ring starts in the block
+                ("shot_log_head", ctypes.c_uint32),       # records written (the helper)
+                ("shot_log_read", ctypes.c_uint32),       # records taken (WolfRAT)
+                ("shot_log_dropped", ctypes.c_uint32),    # ring full: not written
+                ("shot_log_skipped", ctypes.c_uint32),    # ALLMISS over its rate limits
+                ("shot_log_sampled_out", ctypes.c_uint32),  # HIT steps not in the 1-in-16
+                ("shot_log_seen", ctypes.c_uint32 * 5),   # by kind 1..4, written or not
+                ("reserved9", ctypes.c_uint32 * 3)]
 
 
 class _TuneStep(ctypes.LittleEndianStructure):
@@ -376,7 +427,9 @@ _V5_SIZE = _OFF["pt_apply"]                # 28,964: claymore shrapnel counted a
 # And a version 6 helper's block is 50,980 bytes for good.
 _V6_SIZE = _OFF["knife_mode"]              # 50,980: auto-tune per player
 _V7_SIZE = _OFF["send_budget_bytes"]       # 51,084: the knife, crew mates left alone
-_V8_SIZE = SHARED_SIZE                     # 51,132: send budget + hit fixes
+# Pinned too: a version 8 helper's block is 51,132 bytes for good.
+_V8_SIZE = _OFF["shot_log_mode"]           # 51,132: send budget + hit fixes
+_V9_SIZE = SHARED_SIZE                     # 51,200: the shot log's header (the ring follows)
 _TUNE_ROW = ctypes.sizeof(_PlayerTune)
 # The helper checks the same numbers when it is built (SPEC.md).
 assert ctypes.sizeof(_WhatIf) == 68
@@ -387,7 +440,10 @@ assert _TUNE_ROW == 88
 assert _OFF["player_tune"] == 28980
 assert _V6_SIZE == 50980, "the version 6 part of the block must not move"
 assert _V7_SIZE == 51084, "the version 7 part of the block must not move"
-assert _V8_SIZE == ctypes.sizeof(_Shared) == 51132, "version 8 block is 51,132 bytes"
+assert _V8_SIZE == 51132, "the version 8 part of the block must not move"
+assert _V9_SIZE == ctypes.sizeof(_Shared) == 51200, "the version 9 header ends at 51,200 bytes"
+assert _OFF["shot_log_head"] == 51148 and _OFF["shot_log_read"] == 51152
+assert _OFF["shot_log_seen"] == 51168 and _OFF["reserved9"] == 51188
 assert _OFF["owner_heartbeat"] == _OFF["owner_pid"] + 4
 
 
@@ -641,6 +697,18 @@ class Stats:
     order_saved: int = 0                   # closer live person beat an earlier array slot
     live_bone_aligned: int = 0             # bone checks aligned to live entity->Position
     send_budget_addr: int = 0              # address of g_EntitySendBudget in the server
+    has_v9: bool = False                   # helper version 10 (block 9): the shot log
+    shot_log_mode: int = 0                 # what the helper holds: 1 = recording
+    shot_log_cap: int = 0                  # records in its ring
+    shot_log_rec_size: int = 0             # bytes a record
+    shot_log_offset: int = 0               # where the ring starts in the block
+    shot_log_head: int = 0                 # records written since the helper was loaded
+    shot_log_read: int = 0                 # records taken by WolfRAT
+    shot_log_dropped: int = 0              # the ring was full
+    shot_log_skipped: int = 0              # ALLMISS over the helper's rate limits
+    shot_log_sampled_out: int = 0          # HIT steps the 1-in-16 sample left out
+    shot_log_seen: list = field(default_factory=list)   # by kind: [0, LOST, GAINED, ALLMISS, HIT]
+    block_size: int = 0                    # the size the helper's block says it is
 
     @property
     def gain_percent(self) -> Optional[float]:
@@ -714,6 +782,7 @@ def parse_stats(raw: bytes, now_ticks: Optional[int] = None) -> tuple[_Shared, S
     has_v6 = len(raw) >= _V6_SIZE and ver >= 6 and sz >= _V6_SIZE
     has_v7 = len(raw) >= _V7_SIZE and ver >= 7 and sz >= _V7_SIZE
     has_v8 = len(raw) >= _V8_SIZE and ver >= 8 and sz >= _V8_SIZE
+    has_v9 = len(raw) >= _V9_SIZE and ver >= 9 and sz >= _V9_SIZE
     if len(raw) < SHARED_SIZE:
         raw = raw + b"\0" * (SHARED_SIZE - len(raw))
     shared = _Shared.from_buffer_copy(raw[:SHARED_SIZE])
@@ -872,6 +941,23 @@ def parse_stats(raw: bytes, now_ticks: Optional[int] = None) -> tuple[_Shared, S
         stats.order_saved = int(shared.order_saved)
         stats.live_bone_aligned = int(shared.live_bone_aligned)
         stats.send_budget_addr = int(shared.send_budget_addr)
+    # Version 9 (helper v10): the shot log's header. A pending reset does not clear it
+    # (neither does the helper's own reset: it is a log, not a count of this session).
+    stats.block_size = int(sz)
+    stats.has_v9 = has_v9
+    if has_v9:
+        stats.shot_log_mode = int(shared.shot_log_mode)
+        stats.shot_log_cap = int(shared.shot_log_cap)
+        stats.shot_log_rec_size = int(shared.shot_log_rec_size)
+        stats.shot_log_offset = int(shared.shot_log_offset)
+        stats.shot_log_head = int(shared.shot_log_head)
+        stats.shot_log_read = int(shared.shot_log_read)
+        stats.shot_log_dropped = int(shared.shot_log_dropped)
+        stats.shot_log_skipped = int(shared.shot_log_skipped)
+        stats.shot_log_sampled_out = int(shared.shot_log_sampled_out)
+        stats.shot_log_seen = [int(n) for n in shared.shot_log_seen]
+        if ver == 10:
+            stats.shot_log_seen.extend(shared.reserved9[:2])  # ALTONLY, SWITCH
     return shared, stats
 
 
@@ -1707,6 +1793,13 @@ def _write_settings(proc: ServerProcess, shared: int, settings: Settings, enable
             # The knife (version 7), before the helper is enabled.  An older
             # block has no such field: past its end is other memory.
             write_knife_mode(proc, shared, knife_mode_for(s))
+        if ver >= 9 and sz >= _V9_SIZE:
+            # The shot log (helper v10, a diagnostic build): recording while the
+            # helper is on (On and Watch); off with it. Before the send budget, so a
+            # read that fails there cannot skip it. An older block has no such field:
+            # past its end is other memory, never written.
+            proc.write(shared + _OFF["shot_log_mode"],
+                       struct.pack("<i", SHOT_LOG_ON if enabled else SHOT_LOG_OFF))
         if ver >= 8 and sz >= _V8_SIZE:
             budget = s.send_budget if enabled else SEND_BUDGET_OFF
             hit_fix = HIT_FIX_ON if (enabled and not s.observe) else HIT_FIX_OFF
@@ -2359,6 +2452,339 @@ class EventLogger:
                 **(v8_record(stats) if stats.has_v8 else {}),
             ))
         return added
+
+
+# ------------------------------------------------ the shot log (helper version 10)
+class ShotRecord(ctypes.LittleEndianStructure):
+    """One record of the helper's shot log ring (block version 9). The same layout
+    as WlcShot in the helper's payload.c (184 bytes; checked below)."""
+    _pack_ = 4
+    _fields_ = [("seq", ctypes.c_uint32), ("tick", ctypes.c_uint32), ("time_ms", ctypes.c_uint32),
+                ("kind", ctypes.c_int32), ("shooter_slot", ctypes.c_int32),
+                ("target_slot", ctypes.c_int32), ("shooter_entity", ctypes.c_uint32),
+                ("target_entity", ctypes.c_uint32), ("shooter_ping", ctypes.c_int32),
+                ("target_ping", ctypes.c_int32), ("rewind_q8", ctypes.c_uint32),
+                ("rewind_ms", ctypes.c_int32), ("extra_ms", ctypes.c_int32),
+                ("tick_us", ctypes.c_int32), ("dist_mm", ctypes.c_int32),
+                ("shift_mm", ctypes.c_int32 * 3), ("shift_state", ctypes.c_int32),
+                ("tgt_move_mm", ctypes.c_int32 * 3), ("tgt_dz8_mm", ctypes.c_int32),
+                ("tgt_live_minus_table_mm", ctypes.c_int32 * 3),
+                ("sht_move_mm", ctypes.c_int32 * 3), ("miss_live_mm", ctypes.c_int32),
+                ("miss_rew_mm", ctypes.c_int32), ("ammo_flags", ctypes.c_uint32),
+                ("step_mm", ctypes.c_int32), ("bullet_radius_mm", ctypes.c_int32),
+                ("wall_mm", ctypes.c_int32), ("tgt_flags", ctypes.c_uint32),
+                ("sht_flags", ctypes.c_uint32), ("tgt_move_order", ctypes.c_uint32),
+                ("sht_move_order", ctypes.c_uint32), ("fixes", ctypes.c_uint32),
+                ("answers", ctypes.c_uint32), ("plain_victim", ctypes.c_int32),
+                ("decided_victim", ctypes.c_int32), ("candidates", ctypes.c_int32),
+                ("near_count", ctypes.c_int32), ("reserved", ctypes.c_uint32)]
+
+    @classmethod
+    def example_for_tests(cls) -> "ShotRecord":
+        """A LOST record as the helper writes one (for tests and the report tool's)."""
+        r = cls()
+        r.seq, r.tick, r.time_ms, r.kind = 1, 5000, 1000000, 1
+        r.shooter_slot, r.target_slot = 3, 5
+        r.shooter_entity, r.target_entity = 0x0D550000, 0x0D560000
+        r.shooter_ping, r.target_ping, r.rewind_q8, r.rewind_ms = 141, 40, 3376, 211
+        r.extra_ms, r.tick_us, r.dist_mm = 70, 16000, 6000
+        r.shift_mm[:] = [-120, 40, 0]
+        r.shift_state = 1
+        r.tgt_move_mm[:] = [8, 30, 120]
+        r.sht_move_mm[:] = [0, 0, -1]
+        r.miss_live_mm, r.miss_rew_mm = 0, 125
+        r.step_mm, r.bullet_radius_mm, r.wall_mm = 15000, 99, -1
+        r.tgt_flags = r.sht_flags = 0x100
+        r.tgt_move_order = MOVE_ORDER_CROUCH
+        r.fixes = 0x80
+        r.answers = SHOT_ANS_WHATIF_RAN | SHOT_ANS_PLAIN | SHOT_ANS_NOREWIND | 1
+        r.plain_victim = SHOT_VIC_SOMEONE | 6
+        r.candidates = r.near_count = 1
+        return r
+
+
+assert ctypes.sizeof(ShotRecord) == 184, "a shot log record is 184 bytes"
+assert ShotRecord.shift_mm.offset == 60 and ShotRecord.tgt_move_mm.offset == 76
+assert ShotRecord.sht_move_mm.offset == 104 and ShotRecord.ammo_flags.offset == 124
+assert ShotRecord.tgt_flags.offset == 140 and ShotRecord.fixes.offset == 156
+assert ShotRecord.near_count.offset == 176
+
+
+from wolfrat import lag_diagnostics as _diag
+
+
+class ShotRecord11(ShotRecord):
+    _pack_ = 4
+    _fields_ = [("v11", _diag.Extension)]
+
+
+assert ctypes.sizeof(ShotRecord11) == 432 and ShotRecord11.v11.offset == 184
+
+
+@dataclass
+class ShotDrain:
+    """What one drain of the ring took: the records, who was in each slot (name and
+    entity, read in the same go), and the helper's counters."""
+    records: list = field(default_factory=list)
+    names: dict = field(default_factory=dict)      # slot -> name
+    entities: dict = field(default_factory=dict)   # slot -> entity
+    now_ticks: int = 0                             # this PC's tick count at the drain
+    head: int = 0
+    ack_pending: bool = False  # v11 only; acknowledge after the file closes
+    read_before: int = 0
+    read_after: int = 0
+    dropped: int = 0
+    skipped: int = 0
+    sampled_out: int = 0
+    seen: list = field(default_factory=list)
+    mode: int = 0
+    cap: int = 0
+    problem: str = ""                              # why nothing could be taken ('' = fine)
+
+
+def drain_shot_log(pid: int, state: Optional["State"], memory,
+                   limit: int = SHOT_LOG_MAX_DRAIN) -> ShotDrain:
+    """Take the records the helper wrote since the last drain, and move its read
+    index past them on v10. On v11 only propose read_after; the caller acknowledges
+    the batch once the log write succeeds. A retry can duplicate a line, not erase it.
+
+    Only this build's own helper while it is on and only a block version 9 or
+    later (an older helper has no ring: nothing is read or written). The
+    helper never writes over a record WolfRAT has not taken (a full ring drops
+    the new one and counts it), so a record is whole once ``head`` is past it;
+    each record's own number is checked as well and a drain stops at the first
+    that does not fit. Raises LagCompError when the server cannot be read."""
+    out = ShotDrain()
+    if (state is None or not state.on or not state.shared or state.stats is None
+            or not state.stats.has_v9):
+        return out
+    shared = state.shared
+    with ServerProcess(pid, read_only=True) as proc:
+        version = struct.unpack("<I", proc.read(shared + 4, 4))[0]
+        record_type = ShotRecord11 if version == 10 else ShotRecord
+        rec_size = ctypes.sizeof(record_type)
+        size = struct.unpack("<I", proc.read(shared + 8, 4))[0]
+        head_raw = proc.read(shared + _OFF["shot_log_mode"], _V9_SIZE - _V8_SIZE)
+        (mode, cap, rsize, offset, head, read, dropped, skipped, sampled,
+         s0, s1, s2, s3, s4) = struct.unpack_from("<i13I", head_raw)
+        out.now_ticks = _tick_count()
+        out.mode, out.cap, out.head, out.read_before = mode, cap, head, read
+        out.read_after = read
+        out.dropped, out.skipped, out.sampled_out = dropped, skipped, sampled
+        out.seen = [s0, s1, s2, s3, s4]
+        if version == 10:
+            out.seen.extend(struct.unpack_from("<2I", head_raw, 56))
+        if not (version in (9, 10) and 1 <= cap <= 1024 and rec_size == rsize and offset == _V9_SIZE
+                and offset + cap * rsize <= size):
+            out.problem = ("the helper's shot log does not look right (ring of %d x %d bytes "
+                           "at %d in a block of %d)" % (cap, rsize, offset, size))
+            return out
+        waiting = (head - read) & 0xFFFFFFFF
+        if waiting > cap:
+            # Cannot happen with this helper (it never writes past an unread record).
+            # Start again at its head rather than read records that are not whole.
+            memory.write(shared + _OFF["shot_log_read"], struct.pack("<I", head))
+            out.read_after = head
+            out.problem = "the shot log's read index was %d records behind; it starts again" % waiting
+            return out
+        n = min(waiting, max(0, int(limit)))
+        if not n:
+            return out
+        first = read % cap
+        part = min(n, cap - first)
+        data = proc.read(shared + offset + first * rsize, part * rsize)
+        if n > part:
+            data += proc.read(shared + offset, (n - part) * rsize)
+        players_raw = proc.read(shared + _OFF["players"], SLOTS * ctypes.sizeof(_Player))
+    for i in range(n):
+        rec = record_type.from_buffer_copy(data, i * rsize)
+        if version == 10 and (rec.v11.ext != 1 or rec.kind not in _diag.KINDS):
+            out.problem = "invalid diagnostic extension in record %d" % (read + i)
+            break
+        if rec.seq != (read + i + 1) & 0xFFFFFFFF:
+            out.problem = "record %d of the shot log was not whole yet" % (read + i)
+            break
+        out.records.append(rec)
+    player_size = ctypes.sizeof(_Player)
+    for slot in {r.shooter_slot for r in out.records} | {r.target_slot for r in out.records} | {
+            (r.plain_victim & 0xFF) - 1 for r in out.records if r.plain_victim & 0xFF} | {
+            (r.decided_victim & 0xFF) - 1 for r in out.records if r.decided_victim & 0xFF}:
+        if 0 <= slot < SLOTS:
+            p = _Player.from_buffer_copy(players_raw[slot * player_size:(slot + 1) * player_size])
+            out.names[slot] = p.name.split(b"\0")[0].decode("latin-1", "replace")
+            out.entities[slot] = int(p.entity)
+    if out.records:
+        out.read_after = (read + len(out.records)) & 0xFFFFFFFF
+        if version == 9:  # legacy test helper acknowledges directly
+            memory.write(shared + _OFF["shot_log_read"], struct.pack("<I", out.read_after))
+        else:
+            out.ack_pending = True
+    return out
+
+
+def _stance(word: int) -> str:
+    """MoveOrder's stance as the game's HUD reads it: crouch first, then prone."""
+    return "crouch" if word & MOVE_ORDER_CROUCH else "prone" if word & MOVE_ORDER_PRONE else "stand"
+
+
+def _shot_victim(code: int, names: dict) -> Optional[dict]:
+    if not code:
+        return None
+    slot = (code & 0xFF) - 1
+    return {"slot": slot if slot >= 0 else None,
+            "name": names.get(slot) if slot >= 0 else None,
+            "dead": bool(code & SHOT_VIC_DEAD), "ai": bool(code & SHOT_VIC_AI)}
+
+
+def _mm_or_none(values) -> list:
+    return [None if v == -1 else int(v) for v in values]
+
+
+def shot_record_json(rec: ShotRecord, names: dict, pid: int, epoch: float,
+                     offsets: Optional[list] = None, entities: Optional[dict] = None) -> str:
+    """One record as a line of wolfrat_lag_comp_shots.jsonl. ``names`` / ``entities``:
+    slot -> name / entity from the same drain; a name is marked unsure when the slot
+    held another entity by then (the player left and someone else came in)."""
+    import json
+    import time
+    entities = entities or {}
+
+    def name(slot: int, entity: int):
+        if slot < 0:
+            return None, True
+        sure = entities.get(slot, entity) == entity
+        return names.get(slot), sure
+
+    shooter, shooter_sure = name(rec.shooter_slot, rec.shooter_entity)
+    target, target_sure = name(rec.target_slot, rec.target_entity)
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(epoch)) + ".%03d" % (
+        int(epoch * 1000) % 1000)
+    answers = int(rec.answers)
+    what_if = ([bool(answers & (1 << c)) for c in range(WHATIF_COLS)]
+               if answers & SHOT_ANS_WHATIF_RAN else None)
+    tune = ([bool(answers & (1 << (SHOT_ANS_TUNE0 + k))) for k in range(3)]
+            if answers & SHOT_ANS_TUNE_RAN else None)
+    payload = {
+        "v": 1, "kind": SHOT_KINDS.get(int(rec.kind), str(int(rec.kind))),
+        "time": stamp, "epoch": round(epoch, 3), "pid": pid, "seq": int(rec.seq),
+        "tick": int(rec.tick),
+        "shooter": shooter, "shooter_slot": int(rec.shooter_slot),
+        "target": target, "target_slot": int(rec.target_slot) if rec.target_slot >= 0 else None,
+        "target_ai": not (rec.tgt_flags & 0x100),
+        "names_sure": bool(shooter_sure and target_sure),
+        "shooter_ping": int(rec.shooter_ping),
+        "target_ping": int(rec.target_ping) if rec.target_ping >= 0 else None,
+        "rewind_ms": int(rec.rewind_ms), "rewind_q8": int(rec.rewind_q8),
+        "extra_ms": int(rec.extra_ms), "tick_us": int(rec.tick_us), "dist_mm": int(rec.dist_mm),
+        "shift_mm": [int(v) for v in rec.shift_mm],
+        "shift_state": SHOT_SHIFT_STATES.get(int(rec.shift_state), str(int(rec.shift_state))),
+        "target_move_mm": _mm_or_none(rec.tgt_move_mm),
+        "target_dz8_mm": int(rec.tgt_dz8_mm) if rec.tgt_move_mm[1] != -1 else None,
+        "target_live_minus_table_mm": [int(v) for v in rec.tgt_live_minus_table_mm],
+        "shooter_move_mm": _mm_or_none(rec.sht_move_mm),
+        "miss_live_mm": int(rec.miss_live_mm), "miss_rewound_mm": int(rec.miss_rew_mm),
+        "ammo_flags": int(rec.ammo_flags), "step_mm": int(rec.step_mm),
+        "bullet_radius_mm": int(rec.bullet_radius_mm),
+        "wall_mm": int(rec.wall_mm) if rec.wall_mm >= 0 else None,
+        "target_flags": int(rec.tgt_flags), "shooter_flags": int(rec.sht_flags),
+        "target_move_order": int(rec.tgt_move_order),
+        "shooter_move_order": int(rec.sht_move_order),
+        "target_stance": _stance(int(rec.tgt_move_order)),
+        "shooter_stance": _stance(int(rec.sht_move_order)),
+        "fixes": [n for bit, n in SHOT_FIX_NAMES if rec.fixes & bit], "fixes_raw": int(rec.fixes),
+        "answers": {"plain": bool(answers & SHOT_ANS_PLAIN),
+                    "decided": bool(answers & SHOT_ANS_DECIDED),
+                    "no_rewind": bool(answers & SHOT_ANS_NOREWIND),
+                    "what_if": what_if, "tune": tune},
+        "answers_raw": answers,
+        "plain_victim": _shot_victim(int(rec.plain_victim), names),
+        "decided_victim": _shot_victim(int(rec.decided_victim), names),
+        "candidates": int(rec.candidates), "near": int(rec.near_count),
+    }
+    if isinstance(rec, ShotRecord11):
+        _diag.enrich(payload, rec, names, entities, name_hash, _stance)
+    if offsets is not None and what_if is not None:
+        payload["what_if_offsets"] = [None if o == WHATIF_PLAIN else int(o) for o in offsets]
+    return json.dumps(payload, separators=(",", ":"))
+
+
+class ShotLogger:
+    """wolfrat_lag_comp_shots.jsonl in WolfRAT's data folder: one line per record
+    taken from the helper, and a COUNTS line with the helper's own counters
+    (seen by kind, dropped, rate-limited, sampled out) when they moved, at most
+    every 30 s. At SHOT_LOG_MAX_BYTES the file becomes ``.jsonl.1`` (the one old
+    copy kept; an older .1 is deleted). A failed write is said once."""
+
+    COUNTS_EVERY_S = 30.0
+
+    def __init__(self, data_dir: str, log: Optional[Callable[[str], None]] = None,
+                 max_bytes: int = SHOT_LOG_MAX_BYTES):
+        self.path = os.path.join(data_dir, SHOT_LOG_FILE)
+        self.max_bytes = max_bytes
+        self._log = log
+        self.problem = ""
+        self._counts: dict = {}          # pid -> (last counters, when written)
+        self.written = 0                 # record lines written by this WolfRAT
+
+    def _rotate(self) -> None:
+        try:
+            if os.path.getsize(self.path) < self.max_bytes:
+                return
+        except OSError:
+            return
+        os.replace(self.path, self.path + ".1")
+
+    def write(self, drain: ShotDrain, pid: int, now: Optional[float] = None,
+              offsets: Optional[list] = None) -> int:
+        """Append what one drain took. Returns the record lines written."""
+        import json
+        import time
+        now = time.time() if now is None else now
+        lines = []
+        for rec in drain.records:
+            age_ms = (drain.now_ticks - rec.time_ms) & 0xFFFFFFFF
+            if age_ms > 0x7FFFFFFF:
+                age_ms = 0
+            lines.append(shot_record_json(rec, drain.names, pid, now - age_ms / 1000.0,
+                                          offsets, drain.entities))
+        counters = (drain.head, drain.dropped, drain.skipped, drain.sampled_out,
+                    tuple(drain.seen))
+        last = self._counts.get(pid)
+        if drain.cap and (last is None or (last[0] != counters
+                                           and now - last[1] >= self.COUNTS_EVERY_S)):
+            kinds = _diag.KINDS if len(drain.seen) >= 7 else SHOT_KINDS
+            seen = list(drain.seen) + [0] * len(kinds) + [0]
+            lines.append(json.dumps({
+                "v": 1, "kind": "COUNTS",
+                "time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+                "epoch": round(now, 3), "pid": pid, "mode": drain.mode, "cap": drain.cap,
+                "head": drain.head, "read": drain.read_after, "dropped": drain.dropped,
+                "skipped": drain.skipped, "sampled_out": drain.sampled_out,
+                "seen": {kinds[k]: int(seen[k]) for k in kinds},
+                "problem": drain.problem or None}, separators=(",", ":")))
+        has_counts = len(lines) > len(drain.records)
+        if not lines:
+            return 0
+        try:
+            os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+            self._rotate()
+            with open(self.path, "a", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+        except Exception as exc:
+            why = f"{exc.__class__.__name__}: {exc}"
+            if why != self.problem and self._log is not None:
+                self._log("Lag compensation: could not write the shot log "
+                          f"({SHOT_LOG_FILE}) - {why}. Lag compensation is not affected.")
+            self.problem = why
+            return 0
+        if self.problem and self._log is not None:
+            self._log("Lag compensation: the shot log is being written again.")
+        self.problem = ""
+        if has_counts:
+            self._counts[pid] = (counters, now)
+        n = len(drain.records)
+        self.written += n
+        return n
 
 
 def prepare_helper(data_dir: str) -> tuple[Optional[str], str]:

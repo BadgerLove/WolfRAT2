@@ -303,6 +303,11 @@ class LagCompPanel(QWidget):
         self._poll_now = poll_now
         self._history = lc.HistoryBook(str(history_file))
         self._events = lc.EventLogger(str(Path(history_file).parent), log=log)
+        # The shot log (helper v10, a diagnostic test build): what the helper
+        # recorded per shot, taken on each poll into wolfrat_lag_comp_shots.jsonl.
+        self._shots = lc.ShotLogger(str(Path(history_file).parent), log=log)
+        self._shot_problem = ""         # said once
+        self._shot_pid_said = None      # "recording" said once per server process
         # Auto-tune per player (2026-11-23): WolfRAT learns each player's own
         # Extra from the helper's tune rows and writes it back (player_tune.py).
         # (The log callback must not hold the page: a cycle would keep a closed
@@ -953,8 +958,36 @@ class LagCompPanel(QWidget):
             # Never over another WolfRAT that runs it: two stamps in turn were
             # two owners (Server 10).
             lc.stamp_owner(memory, state)
+            self._drain_shots(memory, state)
         self._tune_tick(state, memory if writable else None)
         self._record_background(state)
+
+    def _drain_shots(self, memory, state: lc.State) -> None:
+        """The helper's shot log (helper v10) into wolfrat_lag_comp_shots.jsonl: only
+        this build's own helper while it is on and has the log (block version 9). An
+        older helper has none: nothing is read or written. Never stops anything else."""
+        if not (state.on and state.stats is not None and state.stats.has_v9):
+            return
+        try:
+            drain = lc.drain_shot_log(self._pid, state, memory)
+            written = self._shots.write(drain, self._pid, offsets=state.stats.what_if_offsets or None)
+            if drain.ack_pending and written == len(drain.records):
+                # The same single owner and poll as the read. No acknowledgement on disk error.
+                import struct
+                memory.write(state.shared + lc._OFF["shot_log_read"], struct.pack("<I", drain.read_after))
+        except Exception as exc:
+            why = f"{exc.__class__.__name__}: {exc}"
+            if why != self._shot_problem:
+                self._log("Lag compensation: could not read the shot log - " + why)
+            self._shot_problem = why
+            return
+        if drain.problem and drain.problem != self._shot_problem:
+            self._log("Lag compensation: shot log: " + drain.problem)
+        self._shot_problem = drain.problem
+        if drain.mode and not drain.problem and not self._shots.problem and self._shot_pid_said != self._pid:
+            self._shot_pid_said = self._pid
+            self._log("Lag compensation: recording the shot log (test build) to "
+                      + self._shots.path)
 
     def _helper_text(self) -> str:
         return ("⚪ Off - " + (self._helper_problem or lc.HELPER_NOT_AVAILABLE + ".")

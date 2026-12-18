@@ -1147,7 +1147,7 @@ def _crew(s):
 
 
 def test_version_7_block_layout_matches_the_spec():
-    assert lc.VERSION == 8
+    assert lc.VERSION == 10                 # helper v11 (diagnostics) = block version 10
     assert [(k, lc._OFF[k], getattr(lc._Shared, k).size) for k, _, _ in V7_LAYOUT] == \
         list(V7_LAYOUT)
     # knifeMode is the one signed field (int32_t); the others are uint32_t.
@@ -1159,7 +1159,9 @@ def test_version_7_block_layout_matches_the_spec():
     # and version 7 stays 51,084 bytes where version 8 begins.
     assert lc._OFF["knife_mode"] == lc._V6_SIZE == V6_BYTES == 50980
     assert lc._OFF["reserved7"] + 32 == lc._V7_SIZE == lc._OFF["send_budget_bytes"] == V7_BYTES
-    assert lc._V8_SIZE == lc.SHARED_SIZE == lc.ctypes.sizeof(lc._Shared) == 51132
+    # Version 8 is pinned where it ends (51,132) now that version 9 comes after it.
+    assert lc._V8_SIZE == lc._OFF["shot_log_mode"] == 51132
+    assert lc._V9_SIZE == lc.SHARED_SIZE == lc.ctypes.sizeof(lc._Shared) == 51200
     assert (lc._V2_SIZE, lc._V3_SIZE, lc._V4_SIZE, lc._V5_SIZE, lc._V6_SIZE, lc._V7_SIZE) == (
         26344, 28420, 28948, 28964, 50980, 51084)
     assert lc._OFF["player_tune"] == 28980 and lc._OFF["pt_apply"] == 28964
