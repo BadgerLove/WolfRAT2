@@ -10,6 +10,7 @@ What must hold:
 """
 
 import json
+import struct
 from pathlib import Path
 
 import pytest
@@ -155,8 +156,146 @@ def test_the_2_10_49_block_on_disk_is_current_for_a_server_without_121(tmp_path)
 
 # ---- telling #121 from server memory ------------------------------------------------
 
-def test_detection_is_pending_and_says_no_until_the_recipe_is_in():
-    assert sky.PENDING_RECIPE and sky.SKY_DOME_RECIPE is None
+class ByteMemory:
+    """Byte-addressed sparse server memory; a read of any byte not set fails
+    the way ReadProcessMemory does."""
+
+    def __init__(self):
+        self.bytes = {}
+        self.reads = 0
+        self.writes = 0
+
+    def put(self, address, data):
+        for i, b in enumerate(data):
+            self.bytes[address + i] = b
+
+    def put_u32(self, address, value):
+        self.put(address, struct.pack("<I", value))
+
+    def read(self, address, size):
+        self.reads += 1
+        try:
+            return bytes(self.bytes[address + i] for i in range(size))
+        except KeyError:
+            raise OSError("unmapped") from None
+
+    def write(self, address, data):         # the recipe must never call this
+        self.writes += 1
+        raise AssertionError("detection wrote to server memory")
+
+
+STOCK_TABLE = 0x0082D290
+STOCK_COUNT = 0x0082EEEC
+COPY_TABLE = 0x7F310000                     # where #121 keeps its copy (any address)
+NAMES = ("skybase", "skybright", "skyhighlight", "cloudbase", "cloudhighlight", "cloudedge")
+
+
+def stock_server():
+    """b9971c82 as it runs without #121 (stock, or an older TAC DLL)."""
+    m = ByteMemory()
+    m.put_u32(0x004F525D, STOCK_TABLE + 1)
+    m.put_u32(0x004F5256, STOCK_COUNT)
+    m.put_u32(STOCK_COUNT, 165)
+    m.put(STOCK_TABLE + 1 + 44 * 164, b"crash\0")
+    return m
+
+
+def server_121(count_at=0x7F320000):
+    """The same exe with #121: copied table (165 + the six), count 171."""
+    m = stock_server()                       # the original table is left as it was
+    m.put_u32(0x004F525D, COPY_TABLE + 1)
+    m.put_u32(0x004F5256, count_at)
+    m.put_u32(count_at, 171)
+    for i, name in enumerate(NAMES):
+        m.put(COPY_TABLE + 1 + 44 * (165 + i), name.encode() + b"\0" + b"\xCC" * 8)
+    return m
+
+
+def test_the_recipe_is_in():
+    assert sky.PENDING_RECIPE is False and sky.SKY_DOME_RECIPE is sky.sky_dome_recipe
+    assert sky.DOME_TABLE_NAME_IMM == 0x004F525D and sky.DOME_TABLE_NAME_STOCK == 0x0082D291
+    assert sky.DOME_COUNT_PTR_IMM == 0x004F5256 and sky.DOME_ACTION_COUNT == 171
+
+
+def test_stock_server_is_no_and_121_is_yes():
+    stock = stock_server()
+    assert sky.server_has_sky_dome(stock) is False
+    assert stock.writes == 0
+    with_121 = server_121()
+    assert sky.server_has_sky_dome(with_121) is True
+    assert with_121.writes == 0
+
+
+def test_121_with_the_count_left_in_place_is_yes():
+    """The recipe follows the pointer: the count may stay at 0x82EEEC."""
+    m = server_121(count_at=STOCK_COUNT)
+    assert sky.server_has_sky_dome(m) is True
+
+
+def test_table_still_stock_is_no_even_with_everything_else():
+    m = server_121()
+    m.put_u32(0x004F525D, 0x0082D291)
+    for i, name in enumerate(NAMES):           # even if the stock table had the names
+        m.put(0x0082D291 + 44 * (165 + i), name.encode() + b"\0")
+    assert sky.server_has_sky_dome(m) is False
+
+
+@pytest.mark.parametrize("count", [165, 170, 172, 0, 0xFFFFFFFF])
+def test_count_not_171_is_no(count):
+    m = server_121()
+    m.put_u32(0x7F320000, count)
+    assert sky.server_has_sky_dome(m) is False
+
+
+@pytest.mark.parametrize("index, wrong", [
+    (165, b"skybasf\0"), (165, b"skybase2"), (165, b"\0\0\0\0\0\0\0\0"), (165, b"Skybase\0"),
+    (170, b"cloudedgf\0"), (170, b"cloudedges"), (170, b"skybase\0\0\0"),
+])
+def test_wrong_name_at_165_or_170_is_no(index, wrong):
+    m = server_121()
+    m.put(COPY_TABLE + 1 + 44 * index, wrong)
+    assert sky.server_has_sky_dome(m) is False
+
+
+def test_names_in_the_wrong_slots_is_no():
+    m = server_121()
+    m.put(COPY_TABLE + 1 + 44 * 165, b"cloudedge\0")
+    m.put(COPY_TABLE + 1 + 44 * 170, b"skybase\0\0\0")
+    assert sky.server_has_sky_dome(m) is False
+
+
+@pytest.mark.parametrize("gone", [
+    (0x004F525D, 4),                         # the table operand
+    (0x004F5256, 4),                         # the count operand
+    (0x7F320000, 4),                         # the count itself
+    (COPY_TABLE + 1 + 44 * 165, 8),          # the skybase name
+    (COPY_TABLE + 1 + 44 * 170, 10),         # the cloudedge name
+])
+def test_any_read_error_is_no(gone):
+    m = server_121()
+    address, size = gone
+    del m.bytes[address + size - 1]          # one byte unmapped is enough
+    assert sky.server_has_sky_dome(m) is False
+
+
+def test_a_reader_that_raises_anything_or_returns_short_is_no():
+    class Raises:
+        def read(self, address, size):
+            raise RuntimeError("closed")
+
+    class Short(ByteMemory):
+        def read(self, address, size):
+            return super().read(address, size)[:-1]
+
+    assert sky.server_has_sky_dome(Raises()) is False
+    short = Short()
+    short.bytes = server_121().bytes
+    assert sky.server_has_sky_dome(short) is False
+    assert sky.server_has_sky_dome(None) is False
+
+
+def test_fake_server_without_the_recipe_fixture_is_no():
+    """The real recipe on the sky fake (nothing at the code addresses): no."""
     assert sky.server_has_sky_dome(FakeSkyServer(dome=True)) is False
 
 

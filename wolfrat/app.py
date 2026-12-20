@@ -132,7 +132,7 @@ from wolfrat import __version__ as VERSION   # typed once, in wolfrat/__init__.p
 # The label of a test build, shown after the version ('WolfRAT X.Y.Z <label>');
 # "" for a release. The only place it is typed: every title, label and log line
 # that shows the version is built from VERSION and this.
-BUILD_LABEL = ""
+BUILD_LABEL = "sky dome TEST"
 
 
 def version_text(label_separator=" "):

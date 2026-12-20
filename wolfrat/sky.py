@@ -669,15 +669,50 @@ def server_can_do_sky(memory) -> bool:
 
 
 # ---- TAC #121 (sky dome colours) on the server -----------------------------
-# PENDING_RECIPE: the DLL helper (tac121-skydome) writes the exact way to tell
-# from SERVER memory that #121 is active into 'Design notes' of
-# Jointops_64Hz/vault/Systems/Sky Dome Colours (TAC 121).md.  Until it is here,
-# SKY_DOME_RECIPE is None and server_has_sky_dome() says False: the sky dome
-# lines never go into server.wac (an action name the game does not know may
-# stop the whole script), and the Sky page / phone show the six as not
-# available.  Never guess this: a wrong True breaks every server.wac line.
-PENDING_RECIPE = True
-SKY_DOME_RECIPE = None
+# The recipe is the DLL helper's (tac121-skydome), from 'Design notes' of
+# Jointops_64Hz/vault/Systems/Sky Dome Colours (TAC 121).md, for server exe
+# b9971c82.  #121 copies the 165-entry WAC action table into its own memory,
+# appends the six as entries 165..170 and repoints the readers; the original
+# table at 0x0082D290 is left as it was.  So, in SERVER memory:
+#   1. t1 = u32 @ 0x004F525D (imm32 of 'mov ebx, table+1' at 0x4F525C in
+#      Script_Compile's name walk).  Stock / any older DLL: 0x0082D291.
+#   2. c = u32 @ 0x004F5256 (operand of 'cmp [count], edi' at 0x4F5254);
+#      u32 @ c must be 171 (stock 165, c = 0x0082EEEC).
+#   3. the name at t1 + 44*165 is 'skybase' and at t1 + 44*170 'cloudedge'.
+# All three or no; any read error = no.  A wrong True would put action names
+# the game does not know into server.wac and stop the whole script, so the
+# answer only becomes yes on all three.
+DOME_TABLE_NAME_IMM = 0x004F525D     # imm32 = action table + 1 (the name field)
+DOME_TABLE_NAME_STOCK = 0x0082D291   # stock and every pre-#121 DLL
+DOME_COUNT_PTR_IMM = 0x004F5256      # imm32 = address of the action count
+DOME_ACTION_COUNT = 171              # 165 + the six
+DOME_FIRST_NAME = (165, b"skybase\0")
+DOME_LAST_NAME = (170, b"cloudedge\0")
+
+
+def _u32(memory, address: int) -> int:
+    data = bytes(memory.read(address, 4))
+    if len(data) != 4:
+        raise ValueError("short read")
+    return struct.unpack("<I", data)[0]
+
+
+def sky_dome_recipe(memory) -> bool:
+    """The three checks above, read only.  Raises on a read error (the caller
+    turns that into False)."""
+    names = _u32(memory, DOME_TABLE_NAME_IMM)
+    if names == DOME_TABLE_NAME_STOCK:
+        return False
+    if _u32(memory, _u32(memory, DOME_COUNT_PTR_IMM)) != DOME_ACTION_COUNT:
+        return False
+    for index, name in (DOME_FIRST_NAME, DOME_LAST_NAME):
+        if bytes(memory.read(names + ACTION_SIZE * index, len(name))) != name:
+            return False
+    return True
+
+
+PENDING_RECIPE = False
+SKY_DOME_RECIPE = sky_dome_recipe
 
 
 def server_has_sky_dome(memory) -> bool:

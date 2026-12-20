@@ -18,8 +18,9 @@ DOME_ACTIONS = ("skybase", "skybright", "skyhighlight", "cloudbase", "cloudhighl
 
 @pytest.fixture
 def dome_recipe(monkeypatch):
-    """Stand-in for the #121 detection recipe (PENDING_RECIPE in sky.py): the
-    fake server says itself whether its DLL has #121."""
+    """Stand-in for the #121 detection recipe (sky.sky_dome_recipe, tested on
+    its own in test_sky_dome.py): the fake server says itself whether its DLL
+    has #121."""
     monkeypatch.setattr(sky, "SKY_DOME_RECIPE", lambda memory: getattr(memory, "dome", False))
 MAP_OWN = {"ceiling": sky.CEILING_MAP_OWN, "floor": sky.FLOOR_MAP_OWN}   # the action never writes these
 
