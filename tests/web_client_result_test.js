@@ -2143,6 +2143,42 @@ test('a sky tile posts the scene and how long to keep it; Back to the map\'s own
     assert.strictEqual(page.el('operation-result').textContent, `Error: Sky ${LONG_DASH} Unknown sky scene`);
 });
 
+test('Sky dome (TAC #121): the tile shows the sky and a strip of the six; the page says plainly when they cannot show', async () => {
+    const epstein = {id: 'epstein', label: 'Epstein', own: false, colours: {fog: '#ffc68a', horizon: '#ffc68a', sun: '#564925', ground: '#252321',
+        skybase: '#080b1b', skybright: '#ae0000', skyhighlight: '#cd6e00', cloudbase: '#2b1d1e', cloudhighlight: '#060703', cloudedge: '#97ae53'}};
+    const half = {id: 'half', label: 'Half', own: true, colours: {skybright: '#ae0000', cloudedge: 'url(x)'}};
+    const features = {...SKY_FEATURES, sky_scenes: [...SKY_SCENES, epstein, half]};
+    const why = "Sky, sun glow and clouds: not available - needs the TAC DLL with sky colours (#121) on the server and players' PCs.";
+    const page = await signedInPage(stateWith({features, sky: {...SKY_OWN, dome_problem: why}}));
+    const tiles = page.el('sky-tiles');
+    assert(page.shown('sky-dome'));
+    assert.strictEqual(page.el('sky-dome').textContent, why);
+    assert(!page.shown('sky-problem'), 'the rest of a scene still goes out');
+    assert.strictEqual(count(tiles.innerHTML, ' disabled>'), 0, 'the tiles still work');
+    assert(tiles.innerHTML.includes('data-sky="epstein"><span class="sw" style="background:linear-gradient(180deg,rgb(8,11,27) 0%,rgb(174,0,0) 30%,'
+        + 'rgb(255,198,138) 45%,rgb(255,198,138) 60%,rgb(52,45,26) 60%,rgb(31,27,16) 100%)"></span>'
+        + '<span class="dome na"><i style="background:rgb(8,11,27)"></i><i style="background:rgb(174,0,0)"></i><i style="background:rgb(205,110,0)"></i>'
+        + '<i style="background:rgb(43,29,30)"></i><i style="background:rgb(6,7,3)"></i><i style="background:rgb(151,174,83)"></i></span>'
+        + '<span class="nm">Epstein</span></button>'), tiles.innerHTML);
+    // a colour left to the map is a grey dot; a colour that is not #rrggbb never reaches the page
+    assert(tiles.innerHTML.includes('<span class="dome na"><i class="mo"></i><i style="background:rgb(174,0,0)"></i><i class="mo"></i><i class="mo"></i><i class="mo"></i><i class="mo"></i></span>'), tiles.innerHTML);
+    assert(!tiles.innerHTML.includes('url('));
+    // scenes without any sky dome colour: no strip, the picture as before
+    assert(tiles.innerHTML.includes('data-sky="bloodmoon"><span class="sw" style="background:linear-gradient(180deg,rgb(220,30,30) 0%,rgb(180,20,20) 60%,rgb(60,16,16) 60%,rgb(36,9,9) 100%)"></span><span class="nm">'));
+
+    // the server gets #121 (and the lines): the note goes, the strip is no longer dimmed
+    send(page, stateWith({features, sky: {...SKY_OWN, dome_problem: null}}));
+    assert(!page.shown('sky-dome'));
+    assert(tiles.innerHTML.includes('<span class="dome"><i style="background:rgb(8,11,27)"></i>'), 'built again when the dome state changes');
+    assert(!tiles.innerHTML.includes('dome na'));
+    // an older WolfRAT sends no dome_problem at all: nothing said
+    send(page, stateWith({features, sky: SKY_OWN}));
+    assert(!page.shown('sky-dome'));
+    // a hostile reason is text
+    send(page, stateWith({features, sky: {...SKY_OWN, dome_problem: '<b>x</b>'}}));
+    assert.strictEqual(page.el('sky-dome').textContent, '<b>x</b>');
+});
+
 test('Sky with a problem: the page says why and its sky buttons do nothing', async () => {
     const problem = 'Sky: ready after the next map change.';
     const page = await signedInPage(stateWith({features: SKY_FEATURES, sky: {...SKY_OWN, problem}}));

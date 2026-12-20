@@ -39,6 +39,19 @@ BANNER = (
 
 NO_SERVER = "The Sky page needs WolfRAT on the same PC as the game server, connected to it."
 
+# The sky dome rows (TAC #121), in plain words
+DOME_UNKNOWN = ("Sky dome (the sky itself, the glow round the sun, the clouds): only shows "
+                "with the TAC DLL with sky colours (#121) on the server and players' PCs.")
+DOME_MISSING = "Sky dome: not available on this server - it " + sky.DOME_NEEDS + "."
+DOME_NOT_INSTALLED = ("Sky dome: this server's DLL has the sky colours (#121), but its lines "
+                      "are not in server.wac yet. Press Update above; they start working at "
+                      "the next map load.")
+DOME_READY = ("Sky dome: available - this server's DLL has the sky colours (#121). Players "
+              "see them with the same DLL on their PC.")
+DOME_PHONE_MISSING = "Sky, sun glow and clouds: not available - " + sky.DOME_NEEDS + "."
+DOME_PHONE_NOT_INSTALLED = ("Sky, sun glow and clouds: press Update on WolfRAT's Sky page "
+                            "(the server has #121).")
+
 HELP = (
     "<b>Scenes</b> change fog, horizon, sunlight, sky light, ground light, lightning and the "
     "light inside buildings together, with a fade. <b>Keep it for</b> 0 = until the map "
@@ -49,6 +62,10 @@ HELP = (
     "<b>Indoors: ceiling / floor</b> light the inside of buildings (stock maps keep them a "
     "dim grey). <b>Lightning colour</b> only shows when the scene is dark. WolfRAT remembers "
     "the map's own lightning and indoor colours and puts them back.<br><br>"
+    "<b>Sky dome</b> (sky away from the sun, sky on the sun side, the glow round the sun, "
+    "clouds, clouds near the sun, cloud edges) is the sky itself. It "
+    + sky.DOME_NEEDS + "; elsewhere those six stay the map's own and the rest of the "
+    "scene still shows.<br><br>"
     "<b>Good to know</b><br>"
     "• A map change puts the map's own sky back. A map rule (right) then puts its scene on.<br>"
     "• Players who join later get the sky sent again (when someone joins, and every 30 s).<br>"
@@ -136,6 +153,9 @@ class SkyPage(QWidget):
         self._installed = False
         self._current = False              # the block in server.wac is this WolfRAT's
         self._old_block = False
+        self._dome = False                 # the server's DLL has TAC #121 (sky dome)
+        self._dome_block = False           # our block in server.wac has the sky dome lines
+        self._dome_missing_ticks = 0       # polls in a row: dome lines in, no #121
         self._script = "unknown"           # unknown | asked | yes | no
         self._ping_sent_at: Optional[float] = None
         self._ping_map: Optional[str] = None
@@ -239,7 +259,13 @@ class SkyPage(QWidget):
         self._hex: dict = {}
         self._colour: dict = {}
         editor = sky.Look.from_json(settings.get("editor"))
-        for index, element in enumerate(sky.ELEMENTS, start=1):
+        self.dome_lbl = _note(DOME_UNKNOWN)
+        index = 0
+        for element in sky.ELEMENTS:
+            index += 1
+            if element.dome and element.key == sky.DOME_KEYS[0]:
+                own.addWidget(self.dome_lbl, index, 0, 1, 4)     # above the six rows
+                index += 1
             use = QCheckBox(element.label)
             use.setToolTip(element.help)
             swatch = QPushButton("pick")
@@ -258,7 +284,7 @@ class SkyPage(QWidget):
             use.setChecked(rgb is not None)
             use.toggled.connect(self._editor_changed)
             self._show_colour(element.key)
-        n = len(sky.ELEMENTS) + 1
+        n = index + 1
         fade_row = QHBoxLayout()
         fade_row.addWidget(QLabel("Fade"))
         self.fade_spin = QSpinBox()
@@ -568,14 +594,17 @@ class SkyPage(QWidget):
             self.server_lbl.setText("⚠️ WolfRAT does not know where the server's folder is yet.")
             return
         try:
-            result = sky.install_block(folder)
+            result = sky.install_block(folder, dome=self._dome)
         except sky.SkyError as exc:
             self.server_lbl.setText("⚠️ " + str(exc))
             return
         self._installed = True
         self._current = True
+        self._dome_block = self._dome
         self._script = "unknown"
-        self._log(f"Sky: server.wac {result} ({os.path.join(folder, sky.FILENAME)}). "
+        dome = (" with the sky dome lines (#121)" if self._dome
+                else " without the sky dome lines (this server has no #121)")
+        self._log(f"Sky: server.wac {result}{dome} ({os.path.join(folder, sky.FILENAME)}). "
                   "It starts working at the next map load.")
         self._show_server()
 
@@ -709,7 +738,43 @@ class SkyPage(QWidget):
             key = None                      # a "Try it" look: not one of the scenes
         problem = self.chat_problem()
         return {"summary": self.keeper.describe(), "scene": key,
-                "problem": problem[:80] if problem else None}
+                "problem": problem[:80] if problem else None,
+                "dome_problem": self.dome_problem(phone=True)}
+
+    # ------------------------------------------------ the sky dome (TAC #121)
+    def dome_ready(self) -> bool:
+        """True when the six sky dome colours of a look really go out: the
+        server's DLL has #121 and our server.wac block has their lines."""
+        return self._memory is not None and self._dome and self._dome_block
+
+    def dome_problem(self, phone: bool = False) -> Optional[str]:
+        """Why the six sky dome colours cannot show, in plain words; None when
+        they can (or when there is no server to ask)."""
+        if self._memory is None:
+            return None
+        if not self._dome:
+            return DOME_PHONE_MISSING if phone else DOME_MISSING
+        if not self._dome_block:
+            return DOME_PHONE_NOT_INSTALLED if phone else DOME_NOT_INSTALLED
+        return None
+
+    def _show_dome(self):
+        """The six rows of the editor: greyed out, with the reason above them,
+        while this server cannot show them (never silently).  With no server
+        they stay editable: a scene can still be made and saved."""
+        problem = self.dome_problem()
+        if self._memory is None:
+            text, usable = DOME_UNKNOWN, True
+        elif problem:
+            text, usable = "⚠️ " + problem, False
+        else:
+            text, usable = "🟢 " + DOME_READY, True
+        self.dome_lbl.setText(text)
+        for key in sky.DOME_KEYS:
+            for widget in (self._use[key], self._swatch[key], self._hex[key]):
+                widget.setEnabled(usable)
+                widget.setToolTip(next(e.help for e in sky.ELEMENTS if e.key == key)
+                                  if usable else problem)
 
     def phone_show(self, key: str, minutes: Optional[int], who: str) -> tuple:
         """A scene picked on the phone: what the scene button does, with the
@@ -886,8 +951,11 @@ class SkyPage(QWidget):
     def no_server(self, text: str):
         self._memory = None
         self._capable = False
+        self._dome = False
+        self._dome_missing_ticks = 0
         self.server_lbl.setText("⚪ " + text)
         self.install_btn.setVisible(False)
+        self._show_dome()
 
     def server_tick(self, memory, writable: bool, map_name: Optional[str] = None,
                     players: int = 0, settled: bool = False):
@@ -899,15 +967,47 @@ class SkyPage(QWidget):
         self._memory, self._writable = memory, writable
         self._context = (map_name, int(players or 0), bool(settled))
         self._capable = sky.server_can_do_sky(memory)
+        self._dome = self._capable and sky.server_has_sky_dome(memory)
         folder = self._server_dir()
         self._installed = bool(folder) and sky.block_installed(folder)
-        self._current = self._installed and sky.block_current(folder)
+        self._dome_block = self._installed and sky.block_has_dome(folder)
+        self._take_out_dome_lines(folder)
+        self._current = self._installed and sky.block_current(folder, dome=self._dome)
         self._old_block = bool(folder) and sky.old_test_block(folder)
         if self._ping_map != map_name:
             self._ping_map = map_name
             if self._script != "yes":
                 self._script = "unknown"        # a new map compiled server.wac again
         self._show_server()
+
+    DOME_GONE_TICKS = 2         # polls in a row before WolfRAT takes the dome lines out
+
+    def _take_out_dome_lines(self, folder) -> None:
+        """The server.wac block has the sky dome lines but the server's DLL has
+        no #121 (a TAC update without it, or the DLL taken out): an action the
+        game does not know can stop the whole script compiling, lightning and
+        private replies with it.  WolfRAT puts its block back to the one
+        without them by itself, after two polls in a row (one bad read is not
+        enough), keeps a copy of server.wac first and says so in the log.
+        Adding them is the admin's Update button, never automatic."""
+        if not (folder and self._dome_block and not self._dome):
+            self._dome_missing_ticks = 0
+            return
+        self._dome_missing_ticks += 1
+        if self._dome_missing_ticks < self.DOME_GONE_TICKS:
+            return
+        try:
+            sky.install_block(folder, dome=False)
+        except sky.SkyError as exc:
+            self._log(f"Sky: the sky dome lines in server.wac need taking out (this server's "
+                      f"DLL has no #121) but WolfRAT could not: {exc}")
+            return
+        self._dome_missing_ticks = 0
+        self._dome_block = False
+        self._script = "unknown"
+        self._log("Sky: this server's DLL has no sky colours (#121) any more, so WolfRAT took "
+                  "the sky dome lines out of server.wac (a copy was kept). The other sky "
+                  "colours carry on from the next map load.")
 
     def _show_server(self):
         pid = getattr(self._memory, "pid", "?")
@@ -920,6 +1020,15 @@ class SkyPage(QWidget):
             text = ("🟡 The server exe can do sky colours. WolfRAT's lines are not in server.wac "
                     "yet" + (" (an old sky TEST block is - Install replaces it)" if self._old_block
                              else "") + ".")
+        elif not self._current and self._dome_block and not self._dome:
+            text = ("⚠️ server.wac has the sky dome lines, but this server's DLL has no sky "
+                    "colours (#121): the script may not load at all. WolfRAT is taking them "
+                    "out (or press Update).")
+        elif not self._current and self._dome and not self._dome_block \
+                and sky.block_current(self._server_dir(), dome=False):
+            text = ("🟡 This server's DLL has the sky colours (#121). Press Update to add the "
+                    "sky dome lines (sky, sun glow, clouds) to server.wac - they start "
+                    "working at the next map load. Everything else works now.")
         elif not self._current:
             text = ("🟡 The sky lines in server.wac are from an older WolfRAT: indoor colours "
                     "(ceiling / floor) will not show. Press Update - it starts working at the "
@@ -935,6 +1044,7 @@ class SkyPage(QWidget):
         self.install_btn.setText("Update the sky lines in server.wac" if self._installed
                                  else "Install the sky lines in server.wac")
         self.install_btn.setVisible(self._capable and not (self._installed and self._current))
+        self._show_dome()
         self._show_now()
 
     def _show_now(self):

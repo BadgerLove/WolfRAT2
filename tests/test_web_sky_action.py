@@ -16,6 +16,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from wolfrat import manual_mode  # noqa: E402
 from wolfrat import sky  # noqa: E402
+from wolfrat.sky_page import DOME_PHONE_MISSING  # noqa: E402
 from wolfrat.web_server import WolfWebServer  # noqa: E402
 from tests.test_sky import FakeSkyServer, make_page, settle  # noqa: E402
 from tests.test_web_bridge import make_bridge, run  # noqa: E402
@@ -25,8 +26,12 @@ BLOOD_MOON = {
     "id": "bloodmoon", "label": "Blood Moon", "own": False,
     "colours": {"fog": "#b41414", "horizon": "#dc1e1e", "sun": "#641e1e", "sky": "#3c0a0a",
                 "ground": "#280505", "ceiling": "#6e0f0f", "floor": "#2d0505",
-                "lightning": "#ff0000"},
+                "lightning": "#ff0000", "skybase": "#190000", "skybright": "#960a0a",
+                "skyhighlight": "#ff3c1e", "cloudbase": "#320808", "cloudhighlight": "#280505",
+                "cloudedge": "#c8281e"},
 }
+# Without #121 on the server, the phone is told why the sky dome cannot show.
+NO_DOME = DOME_PHONE_MISSING
 
 
 @pytest.fixture(autouse=True)
@@ -55,9 +60,10 @@ def test_phone_scenes_are_the_pages_scenes_in_its_order_with_their_colours(qtbot
     page, *_ = ready_page(qtbot, tmp_path)
     scenes = page.phone_scenes()
     assert [item["id"] for item in scenes] == [scene.key for scene in sky.BUILTIN_SCENES]
-    assert len(scenes) == 27 and scenes[1] == BLOOD_MOON
+    assert len(scenes) == 28 and scenes[1] == BLOOD_MOON
+    assert scenes[-1]["id"] == "epstein" and scenes[-1]["colours"]["skybright"] == "#ae0000"
     arctic = next(item for item in scenes if item["id"] == "arctic")
-    assert set(arctic["colours"]) == {"fog", "horizon", "sun", "sky", "ground"}   # rooms: the map's own
+    assert set(arctic["colours"]) == {"fog", "horizon", "sun", "sky", "ground", *sky.DOME_KEYS}   # rooms: the map's own
     assert all(item["own"] is False for item in scenes)
 
 
@@ -71,18 +77,19 @@ def test_a_scene_the_admin_saved_is_listed_as_his_own(qtbot, tmp_path):
     last = page.phone_scenes()[-1]
     assert last == {"id": "swampgas", "label": "Swamp Gas", "own": True,
                     "colours": {"fog": "#00ff00"}}
-    assert len(page.phone_scenes()) == 28
+    assert len(page.phone_scenes()) == 29
 
 
 def test_phone_state_says_what_is_showing(qtbot, tmp_path):
     page, server, _said, _logged, now = ready_page(qtbot, tmp_path)
-    assert page.phone_state() == {"summary": "The map's own sky.", "scene": None, "problem": None}
+    assert page.phone_state() == {"summary": "The map's own sky.", "scene": None, "problem": None,
+                                  "dome_problem": NO_DOME}
     page.phone_show("bloodmoon", None, "Web Admin")
     assert page.phone_state() == {"summary": "Blood Moon - until the map changes",
-                                  "scene": "bloodmoon", "problem": None}
+                                  "scene": "bloodmoon", "problem": None, "dome_problem": NO_DOME}
     page.phone_show("toxic", 10, "Web Admin")
     assert page.phone_state() == {"summary": "Toxic - 10:00 left", "scene": "toxic",
-                                  "problem": None}
+                                  "problem": None, "dome_problem": NO_DOME}
     now[0] += 61
     assert page.phone_state()["summary"] == "Toxic - 8:59 left"
     page.phone_off("Web Admin")
@@ -110,7 +117,8 @@ def test_phone_state_is_nothing_where_sky_colours_cannot_work(qtbot, tmp_path):
 def test_phone_state_carries_why_a_sky_cannot_be_sent_yet(qtbot, tmp_path):
     page, *_ = make_page(qtbot, tmp_path, installed=False)
     assert page.phone_state() == {"summary": "The map's own sky.", "scene": None,
-                                  "problem": "Sky: press Install on WolfRAT's Sky page first."}
+                                  "problem": "Sky: press Install on WolfRAT's Sky page first.",
+                                  "dome_problem": NO_DOME}
     (tmp_path / "b").mkdir()
     deaf, server, _said, _logged, now = make_page(qtbot, tmp_path / "b",
                                                   server=FakeSkyServer(script=False))
@@ -282,7 +290,7 @@ def test_the_snapshot_carries_the_sky_and_its_scenes(qtbot, tmp_path):
     bridge.publish()
     top = web.desktop_state["top"]
     assert top["sky"] == {"summary": "Blood Moon - until the map changes", "scene": "bloodmoon",
-                          "problem": None}
+                          "problem": None, "dome_problem": NO_DOME}
     assert top["features"]["sky"] is True
     assert top["features"]["sky_scenes"] == page.phone_scenes()
     assert top["features"]["sky_scenes"][1] == BLOOD_MOON
@@ -307,7 +315,7 @@ def test_the_snapshot_shows_the_problem_while_the_sky_cannot_be_sent(qtbot, tmp_
     bridge.publish()
     top = web.desktop_state["top"]
     assert top["sky"]["problem"] == "Sky: press Install on WolfRAT's Sky page first."
-    assert top["features"]["sky"] is True and len(top["features"]["sky_scenes"]) == 27
+    assert top["features"]["sky"] is True and len(top["features"]["sky_scenes"]) == 28
 
 
 # ---- the web server's side -----------------------------------------------------------------

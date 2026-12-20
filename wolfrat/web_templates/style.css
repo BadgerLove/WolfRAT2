@@ -412,6 +412,11 @@ body.typing .composer{bottom:0;padding-bottom:calc(10px + var(--safe-b))}
 .skyb.on{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
 .skyb.on .nm{color:var(--accent)}
 .skyb:active{transform:scale(.98)}
+.skyb .dome{display:flex;height:7px;flex:none}   /* the six sky dome colours (TAC #121) */
+.skyb .dome i{flex:1}
+.skyb .dome i.mo{background:var(--s3)}
+.skyb .dome.na{opacity:.3}
+#sky-dome{margin-top:8px}
 .switch{width:52px;height:32px;border-radius:16px;background:var(--accent);position:relative;flex:none}
 .switch::after{content:"";position:absolute;right:4px;top:4px;width:24px;height:24px;border-radius:50%;background:var(--accent-ink);transition:all .15s}
 .switch.off{background:var(--s3)}

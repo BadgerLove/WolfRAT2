@@ -12,6 +12,15 @@ from wolfrat.sky_page import SkyPage
 
 PLAIN_ACTIONS = {"lightning": sky.LIGHTNING_COLOUR, "ceiling": sky.CEILING_COLOUR,
                  "floor": sky.FLOOR_COLOUR}
+DOME_ACTIONS = ("skybase", "skybright", "skyhighlight", "cloudbase", "cloudhighlight",
+                "cloudedge")
+
+
+@pytest.fixture
+def dome_recipe(monkeypatch):
+    """Stand-in for the #121 detection recipe (PENDING_RECIPE in sky.py): the
+    fake server says itself whether its DLL has #121."""
+    monkeypatch.setattr(sky, "SKY_DOME_RECIPE", lambda memory: getattr(memory, "dome", False))
 MAP_OWN = {"ceiling": sky.CEILING_MAP_OWN, "floor": sky.FLOOR_MAP_OWN}   # the action never writes these
 
 
@@ -35,13 +44,14 @@ class FakeSkyServer:
     """Sparse memory + the server.wac block (the real text, parsed) run once a second."""
 
     def __init__(self, capable=True, script=True, lightning=(85, 85, 90),
-                 ceiling=(55, 55, 55), floor=(25, 25, 25), block=None):
+                 ceiling=(55, 55, 55), floor=(25, 25, 25), block=None, dome=False):
         self.cells = {}
         self.script = script            # is our block compiled into the running map?
+        self.dome = dome                # the DLL has TAC #121 (read by the dome_recipe fixture)
         self.players = 1                # the script only runs with someone on
         self.applied = []               # (code, {action: (r, g, b)}, fade)
         self.held = {}                  # action -> colour sent (None = map's own)
-        self.program = parse_block(block if block is not None else sky.block_lines())
+        self.load_block(block if block is not None else sky.block_lines())
         for _, index in sky.SKY_ACTIONS:
             self.cells[sky.ACTION_TABLE + sky.ACTION_SIZE * index] = bytes(
                 [sky.BROADCAST_KIND if capable else 0x04])
@@ -50,8 +60,21 @@ class FakeSkyServer:
             self.poke(PLAIN_ACTIONS[action], (r << 16) | (g << 8) | b)
             if action in MAP_OWN:
                 self.poke(MAP_OWN[action], (r << 16) | (g << 8) | b)
-        for n in range(200, 256):
+        for n in range(190, 256):
             self.poke(sky.g_address(n), 0)
+
+    def load_block(self, lines):
+        """A map load compiles the block.  A sky dome action on a DLL without
+        #121 is a name the game does not know: nothing in the script runs."""
+        self.program = parse_block(lines)
+        actions = {name for steps in self.program.values() for name, _ in steps}
+        self.compiled = self.dome or not actions & set(DOME_ACTIONS)
+
+    def load_wac(self, folder):
+        """A map load: compile our block as it is in server.wac now."""
+        text = (folder / "server.wac").read_bytes().decode("latin-1")
+        inside = text.split(sky.BEGIN, 1)[1].split(sky.END, 1)[0]
+        self.load_block([l for l in inside.split("\r\n") if l and not l.startswith("//")])
 
     def poke(self, address, value):
         self.cells[address] = struct.pack("<i", value)
@@ -75,7 +98,7 @@ class FakeSkyServer:
         return self.g(int(arg[1:])) if arg.startswith("G") else int(arg)
 
     def run_script(self):
-        if not self.script or not self.players:
+        if not self.script or not self.players or not self.compiled:
             return
         code = self.g(sky.COMMAND_SLOT)
         if code not in self.program:
@@ -141,8 +164,13 @@ def test_the_script_block_is_crlf_and_small():
     # every G a whole look uses is its own: no colour shares a slot with another,
     # the single colour (G240-242), the fade (G243) or the command (G248)
     used = [n for key in sky.ELEMENT_KEYS for n in range(sky.LOOK_SLOTS[key], sky.LOOK_SLOTS[key] + 3)]
-    assert len(used) == len(set(used)) == 24
+    assert len(used) == len(set(used)) == 42
     assert not set(used) & {*sky.SINGLE_SLOTS, sky.FADE_SLOT, sky.COMMAND_SLOT, 249, 250}
+    # the sky dome: G196-G213, free in every map WAC and server.wac (checked 2026-12-20)
+    dome = [n for key in sky.DOME_KEYS for n in range(sky.LOOK_SLOTS[key], sky.LOOK_SLOTS[key] + 3)]
+    assert sorted(dome) == list(range(196, 214))
+    code = [l for l in sky.block_text(dome=True).split("\r\n") if l.strip() and not l.startswith("//")]
+    assert len(code) < 100
 
 
 def test_zombie_is_daless_purple_rooms_and_the_natural_skies_keep_the_maps_rooms():

@@ -17,6 +17,12 @@ server they never reach the players and the day/night tables overwrite them
   lightning: script variables are plain memory, so it writes the colours into
   G214-G237 (LOOK_SLOTS), the fade into G243 and a command number into G248.  The script
   runs once a second, does the command and puts G248 back to 0.
+* The **sky dome** (the open sky, the glow round the sun, the clouds: TAC
+  #121, 2026-12-20) has six more actions (``skybase`` ... ``cloudedge``,
+  full scale) in G196-G213.  They exist only in the TAC DLL with #121, so the
+  block only gets those lines on a server whose DLL has it
+  (server_has_sky_dome), and loses them again if it goes; elsewhere the six
+  show as not available.
 
 So everything here is one command per second at most.  A whole scene is ONE
 command (110), which is why a scene fades in all at once.
@@ -107,6 +113,7 @@ class Element:
     help: str
     half_scale: bool
     action: str
+    dome: bool = False              # the sky dome itself: needs TAC #121 (see DOME_KEYS)
 
 
 ELEMENTS = (
@@ -124,9 +131,28 @@ ELEMENTS = (
             "bottom of walls.", False, "floor"),
     Element("lightning", "Lightning", "The colour of a lightning flash. Shows best when the "
             "scene is dark.", False, "lightning"),
+    # The sky dome itself (TAC #121, 2026-12-20): the open sky, the glow round
+    # the sun and the clouds.  Full scale, 999 = back to the map's own.  Only
+    # on a server (and players' PCs) with the TAC DLL that has #121.
+    Element("skybase", "Sky (away from sun)", "The open sky overhead and on the side away "
+            "from the sun.", False, "skybase", True),
+    Element("skybright", "Sky (sun side)", "The sky on the sun's side - the big glow at "
+            "sunset.", False, "skybright", True),
+    Element("skyhighlight", "Glow round the sun", "The bright patch of sky right round the "
+            "sun.", False, "skyhighlight", True),
+    Element("cloudbase", "Clouds", "The clouds themselves.", False, "cloudbase", True),
+    Element("cloudhighlight", "Clouds near the sun", "Light on the clouds close to the sun. "
+            "Maps keep it dark; a little goes a long way.", False, "cloudhighlight", True),
+    Element("cloudedge", "Cloud edges", "The thin rims of the clouds further from the sun.",
+            False, "cloudedge", True),
 )
 ELEMENT_KEYS = tuple(e.key for e in ELEMENTS)
-HELD_KEYS = ("fog", "horizon", "sun", "sky", "ground")   # a value over 255 = back to the map
+DOME_KEYS = tuple(e.key for e in ELEMENTS if e.dome)
+# The six only reach the players with the TAC DLL that has #121, on the server
+# AND on their PCs.  Said in these words wherever they cannot be used.
+DOME_NEEDS = "needs the TAC DLL with sky colours (#121) on the server and players' PCs"
+BASE_HELD_KEYS = ("fog", "horizon", "sun", "sky", "ground")
+HELD_KEYS = BASE_HELD_KEYS + DOME_KEYS      # a value over 255 = back to the map
 # No "back to the map" for these: WolfRAT reads the map's own and sends it back.
 # Lightning has no untouched copy (the action writes the map's value itself),
 # so it is read before WolfRAT first changes it; ceiling/floor have one.
@@ -135,7 +161,11 @@ PLAIN_KEYS = tuple(HOME_ADDRESS)
 # First G of each colour in a whole look (command 110).  The first six keep the
 # 2026-10-09 slots; ceiling and floor came later and sit just below them.
 LOOK_SLOTS = {"fog": 220, "horizon": 223, "sun": 226, "sky": 229, "ground": 232,
-              "lightning": 235, "ceiling": 214, "floor": 217}
+              "lightning": 235, "ceiling": 214, "floor": 217,
+              # the sky dome (#121): G196-G213, free in every map WAC and in the
+              # live server.wac (checked 2026-12-20)
+              "skybase": 196, "skybright": 199, "skyhighlight": 202, "cloudbase": 205,
+              "cloudhighlight": 208, "cloudedge": 211}
 
 RGB = tuple  # (r, g, b), 0..255 each, as players see it
 
@@ -264,6 +294,82 @@ BUILTIN_SCENES = (
            floor=(40, 40, 32)),
 )
 
+# The sky dome for every scene (TAC #121, 2026-12-20, tmp/sky-dome/scenes.md):
+# skybase, skybright, skyhighlight, cloudbase, cloudhighlight, cloudedge,
+# full scale.  Unseen in game: tune them on the page once Dale has looked.
+_DOME_COLOURS = {
+    "zombie": ((5, 15, 5), (30, 110, 30), (120, 255, 80), (15, 35, 15), (20, 60, 20),
+               (90, 200, 70)),
+    "bloodmoon": ((25, 0, 0), (150, 10, 10), (255, 60, 30), (50, 8, 8), (40, 5, 5),
+                  (200, 40, 30)),
+    "toxic": ((20, 50, 10), (90, 190, 40), (200, 255, 80), (60, 110, 30), (30, 60, 10),
+              (150, 230, 70)),
+    "arctic": ((120, 160, 210), (200, 225, 250), (255, 255, 255), (210, 225, 240), (40, 45, 55),
+               (240, 248, 255)),
+    "sandstorm": ((150, 100, 50), (230, 170, 90), (255, 220, 150), (190, 140, 80), (60, 40, 15),
+                  (240, 190, 110)),
+    "night": ((2, 4, 14), (20, 30, 70), (60, 70, 110), (12, 14, 28), (30, 34, 50), (50, 60, 90)),
+    "inferno": ((60, 10, 0), (230, 80, 0), (255, 200, 40), (80, 25, 5), (90, 30, 0),
+                (255, 120, 20)),
+    "golden": ((60, 90, 150), (240, 150, 60), (255, 210, 120), (200, 150, 110), (80, 50, 20),
+               (255, 190, 110)),
+    "dawn": ((60, 60, 120), (240, 150, 150), (255, 210, 170), (170, 130, 160), (70, 40, 40),
+             (255, 190, 170)),
+    "dusk": ((25, 20, 60), (170, 70, 110), (240, 130, 90), (70, 50, 90), (60, 30, 40),
+             (200, 110, 130)),
+    "eclipse": ((5, 4, 8), (40, 20, 15), (255, 150, 50), (15, 12, 15), (60, 30, 10),
+                (220, 120, 40)),
+    "mars": ((120, 70, 45), (210, 140, 100), (160, 190, 230), (170, 110, 80), (40, 30, 40),
+             (200, 170, 170)),
+    "alien": ((30, 10, 60), (60, 220, 190), (220, 120, 255), (90, 30, 120), (40, 120, 110),
+              (170, 80, 240)),
+    "underwater": ((5, 40, 60), (40, 150, 170), (150, 230, 240), (20, 80, 100), (20, 60, 70),
+                   (90, 190, 210)),
+    "haunted": ((20, 10, 35), (80, 60, 120), (180, 220, 190), (45, 35, 60), (30, 60, 40),
+                (120, 170, 130)),
+    "aurora": ((2, 8, 20), (30, 200, 140), (140, 255, 210), (10, 30, 40), (40, 120, 140),
+               (120, 80, 220)),
+    "storm": ((45, 50, 60), (85, 90, 105), (150, 155, 170), (55, 60, 70), (20, 22, 28),
+              (110, 115, 130)),
+    "winter": ((110, 110, 105), (160, 155, 140), (210, 200, 170), (130, 128, 120), (30, 30, 28),
+               (170, 165, 150)),
+    "smog": ((110, 95, 60), (180, 150, 90), (240, 200, 120), (130, 115, 80), (50, 40, 20),
+             (190, 165, 110)),
+    "jungle": ((90, 130, 110), (170, 200, 150), (240, 250, 200), (150, 175, 150), (40, 50, 30),
+               (210, 230, 190)),
+    "ghost": ((190, 190, 205), (230, 230, 245), (255, 255, 255), (220, 220, 235), (30, 30, 40),
+              (250, 250, 255)),
+    "matrix": ((0, 10, 0), (0, 120, 30), (120, 255, 140), (0, 40, 8), (0, 80, 20), (40, 220, 80)),
+    "synthwave": ((20, 5, 60), (255, 50, 170), (255, 200, 60), (90, 20, 120), (80, 20, 100),
+                  (60, 220, 255)),
+    "sundownshowdown": ((40, 40, 90), (230, 90, 40), (255, 190, 80), (110, 60, 60), (80, 40, 20),
+                        (255, 150, 80)),
+    "sepiatintype": ((120, 100, 75), (180, 150, 110), (230, 205, 160), (165, 140, 105),
+                     (40, 32, 22), (210, 185, 145)),
+    "highnoon": ((70, 120, 200), (150, 190, 235), (255, 250, 230), (240, 235, 225), (30, 30, 25),
+                 (255, 250, 240)),
+    "ghosttown": ((110, 115, 105), (170, 165, 145), (220, 210, 180), (150, 150, 135),
+                  (35, 35, 30), (190, 185, 165)),
+}
+
+
+def _with_dome(scene: Scene) -> Scene:
+    colours = dict(scene.look.colours)
+    colours.update(zip(DOME_KEYS, _DOME_COLOURS.get(scene.key, ())))
+    return replace(scene, look=replace(scene.look, colours=colours))
+
+
+BUILTIN_SCENES = tuple(_with_dome(scene) for scene in BUILTIN_SCENES) + (
+    # DM-EPSTEIN's sunset ("Epstein Island", 2026-12-20): the stock full_00 06:00
+    # keyframe exactly, as players see it (fog/horizon = the .env's 128,99,69
+    # drawn doubled; tmp/sky-dome/scenes.md).
+    _scene("epstein", "Epstein", fog=(255, 198, 138), horizon=(255, 198, 138),
+           sun=(86, 73, 37), sky=(65, 75, 107), ground=(37, 35, 33), ceiling=(55, 55, 55),
+           floor=(25, 25, 25), lightning=(85, 85, 90), skybase=(8, 11, 27),
+           skybright=(174, 0, 0), skyhighlight=(205, 110, 0), cloudbase=(43, 29, 30),
+           cloudhighlight=(6, 7, 3), cloudedge=(151, 174, 83)),
+)
+
 # words a mod types that are not scene names
 RESERVED_WORDS = ("off", "demo", "stop", "list", "help", "normal", "map", "clear")
 
@@ -317,11 +423,17 @@ OLD_BLOCKS = (
 _SINGLE = ((101, ("fogcolor", "skyfogcolor")), (102, ("fogcolor",)), (103, ("skyfogcolor",)),
            (104, ("sun",)), (105, ("sky",)), (106, ("ground",)), (107, ("lightning",)),
            (108, ("ceiling",)), (109, ("floor",)))
-# the order the whole look runs its actions in: the 2026-10-09 six, then indoors
+# the order the whole look runs its actions in: the 2026-10-09 six, then indoors,
+# then (only in the #121 block) the sky dome
 _LOOK_ORDER = ("fog", "horizon", "sun", "sky", "ground", "lightning", "ceiling", "floor")
 
 
-def block_lines() -> list:
+def block_lines(dome: bool = False) -> list:
+    """Our server.wac block.  ``dome=False`` is the block exactly as before the
+    sky dome (2.10.49).  ``dome=True`` adds the six sky dome actions to the
+    whole look (110) and to "all back to the map" (99): ONLY for a server whose
+    DLL has TAC #121, because an action name the game does not know can stop
+    the whole script from compiling, the lines above it included."""
     by_key = {e.key: e for e in ELEMENTS}
     lines = [
         BEGIN,
@@ -331,10 +443,17 @@ def block_lines() -> list:
         "//   indoor ceiling + floor), 101-109 one colour from G240-G242,",
         "//   99 all back to the map, 96 ping -> 95",
         "//   G243 = fade seconds. 999 = the map's own colour.",
+    ]
+    if dome:
+        lines += [
+            "//   Sky dome (TAC DLL #121 only): sky, sun glow and clouds from G196-G213.",
+            "//   WolfRAT takes these lines out again if the server's DLL loses #121.",
+        ]
+    lines += [
         f"if eq(G{COMMAND_SLOT}, {CMD_LOOK}) then",
         f"colorfade(G{FADE_SLOT})",
     ]
-    for key in _LOOK_ORDER:
+    for key in _LOOK_ORDER + (DOME_KEYS if dome else ()):
         first = LOOK_SLOTS[key]
         lines.append(f"{by_key[key].action}(G{first}, G{first + 1}, G{first + 2})")
     lines += [f"set(G{COMMAND_SLOT}, 0)", "endif"]
@@ -344,15 +463,16 @@ def block_lines() -> list:
         lines += [f"{action}({single})" for action in actions]
         lines += [f"set(G{COMMAND_SLOT}, 0)", "endif"]
     lines += [f"if eq(G{COMMAND_SLOT}, {CMD_ALL_OFF}) then"]
-    lines += [f"{e.action}({OFF},{OFF},{OFF})" for e in ELEMENTS if e.key in HELD_KEYS]
+    lines += [f"{e.action}({OFF},{OFF},{OFF})" for e in ELEMENTS
+              if e.key in BASE_HELD_KEYS or (dome and e.dome)]
     lines += [f"set(G{COMMAND_SLOT}, 0)", "endif",
               f"if eq(G{COMMAND_SLOT}, {CMD_PING}) then", f"set(G{COMMAND_SLOT}, {CMD_PONG})", "endif",
               END]
     return lines
 
 
-def block_text() -> str:
-    return "\r\n".join(block_lines()) + "\r\n"
+def block_text(dome: bool = False) -> str:
+    return "\r\n".join(block_lines(dome)) + "\r\n"
 
 
 class SkyError(Exception):
@@ -436,16 +556,41 @@ def block_installed(server_dir) -> bool:
         return False
 
 
-def block_current(server_dir) -> bool:
-    """True when server.wac holds THIS WolfRAT's block, line for line.  An
-    older WolfRAT's block still works for what it knew, so out of date is a
-    warning (Update), not a stop."""
+def _wac_text(server_dir) -> Optional[str]:
     try:
         with open(os.path.join(str(server_dir), FILENAME), "rb") as handle:
-            data = handle.read().decode("latin-1").replace("\r\n", "\n")
+            return handle.read().decode("latin-1").replace("\r\n", "\n")
     except OSError:
+        return None
+
+
+def block_current(server_dir, dome: bool = False) -> bool:
+    """True when server.wac holds THIS WolfRAT's block for this server, line for
+    line: with the sky dome lines when the server's DLL has #121 (``dome``),
+    without them when it has not.  An older WolfRAT's block still works for
+    what it knew, so out of date is a warning (Update), not a stop - except
+    dome lines on a server without #121 (see dome_lines_unsafe)."""
+    data = _wac_text(server_dir)
+    if data is None:
         return False
-    return block_text().replace("\r\n", "\n") in data
+    return block_text(dome).replace("\r\n", "\n") in data
+
+
+def block_has_dome(server_dir) -> bool:
+    """True when our block in server.wac runs any sky dome action (#121 only)."""
+    data = _wac_text(server_dir)
+    if data is None or BEGIN not in data:
+        return False
+    inside = data.split(BEGIN, 1)[1].split(END, 1)[0]
+    return any(re.search(rf"^\s*{re.escape(e.action)}\s*\(", inside, re.MULTILINE)
+               for e in ELEMENTS if e.dome)
+
+
+def dome_lines_unsafe(server_dir, dome: bool) -> bool:
+    """True when server.wac has the sky dome lines but the server's DLL has no
+    #121: the game may not compile the script at all (lightning, private
+    replies and the rest of server.wac with it).  WolfRAT takes them out."""
+    return not dome and block_has_dome(server_dir)
 
 
 def old_test_block(server_dir) -> bool:
@@ -457,11 +602,14 @@ def old_test_block(server_dir) -> bool:
         return False
 
 
-def install_block(server_dir, remove: bool = False) -> str:
+def install_block(server_dir, remove: bool = False, dome: bool = False) -> str:
     """Write (or take out) our block in server.wac.  Everything else in the
     file is kept; the old fog/sky TEST blocks are replaced.  Windows line
     endings throughout - with bare LF the 2004 compiler reads the whole file as
-    one comment.  Returns "installed", "updated", "removed" or "already"."""
+    one comment.  ``dome`` = the server's DLL has TAC #121 (server_has_sky_dome):
+    the block gets the six sky dome lines; without it they are left out (and
+    taken out if they were in).  Returns "installed", "updated", "removed" or
+    "already"."""
     path = os.path.join(str(server_dir), FILENAME)
     original = b""
     if os.path.exists(path):
@@ -479,7 +627,7 @@ def install_block(server_dir, remove: bool = False) -> str:
     if remove:
         new_text = base + ("\n" if base else "")
     else:
-        new_text = (base + "\n\n" if base else "") + block_text().replace("\r\n", "\n")
+        new_text = (base + "\n\n" if base else "") + block_text(dome).replace("\r\n", "\n")
     raw = new_text.replace("\n", "\r\n").encode("latin-1")
     if raw == original:
         return "already" if not remove else "removed"
@@ -516,6 +664,29 @@ def server_can_do_sky(memory) -> bool:
     try:
         return all(memory.read(ACTION_TABLE + ACTION_SIZE * index, 1)[0] == BROADCAST_KIND
                    for _, index in SKY_ACTIONS)
+    except Exception:
+        return False
+
+
+# ---- TAC #121 (sky dome colours) on the server -----------------------------
+# PENDING_RECIPE: the DLL helper (tac121-skydome) writes the exact way to tell
+# from SERVER memory that #121 is active into 'Design notes' of
+# Jointops_64Hz/vault/Systems/Sky Dome Colours (TAC 121).md.  Until it is here,
+# SKY_DOME_RECIPE is None and server_has_sky_dome() says False: the sky dome
+# lines never go into server.wac (an action name the game does not know may
+# stop the whole script), and the Sky page / phone show the six as not
+# available.  Never guess this: a wrong True breaks every server.wac line.
+PENDING_RECIPE = True
+SKY_DOME_RECIPE = None
+
+
+def server_has_sky_dome(memory) -> bool:
+    """True when the running server's DLL has TAC #121 (the six sky dome
+    actions compile and reach #121 players).  Any read error = False."""
+    if SKY_DOME_RECIPE is None:
+        return False
+    try:
+        return bool(SKY_DOME_RECIPE(memory))
     except Exception:
         return False
 
@@ -1038,4 +1209,5 @@ __all__ = [
     "block_text",
     "chat_lines", "install_block", "look_command", "old_test_block", "parse_chat",
     "parse_colour", "scene_key", "sent_value", "server_can_do_sky", "to_hex",
+    "DOME_KEYS", "DOME_NEEDS", "block_has_dome", "dome_lines_unsafe", "server_has_sky_dome",
 ]

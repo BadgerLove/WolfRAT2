@@ -1,0 +1,77 @@
+// >>> WolfRAT sky colours (written by WolfRAT - change it in WolfRAT, not here)
+// Sky colours for WolfRAT. Needs a sky-colour server exe AND patched clients.
+// Does nothing unless WolfRAT asks. G248 = what to do (back to 0 when done):
+//   110 whole look from G214-G237 (fog, horizon, sun, sky, ground, lightning,
+//   indoor ceiling + floor), 101-109 one colour from G240-G242,
+//   99 all back to the map, 96 ping -> 95
+//   G243 = fade seconds. 999 = the map's own colour.
+if eq(G248, 110) then
+colorfade(G243)
+fogcolor(G220, G221, G222)
+skyfogcolor(G223, G224, G225)
+sun(G226, G227, G228)
+sky(G229, G230, G231)
+ground(G232, G233, G234)
+lightning(G235, G236, G237)
+ceiling(G214, G215, G216)
+floor(G217, G218, G219)
+set(G248, 0)
+endif
+if eq(G248, 101) then
+colorfade(G243)
+fogcolor(G240, G241, G242)
+skyfogcolor(G240, G241, G242)
+set(G248, 0)
+endif
+if eq(G248, 102) then
+colorfade(G243)
+fogcolor(G240, G241, G242)
+set(G248, 0)
+endif
+if eq(G248, 103) then
+colorfade(G243)
+skyfogcolor(G240, G241, G242)
+set(G248, 0)
+endif
+if eq(G248, 104) then
+colorfade(G243)
+sun(G240, G241, G242)
+set(G248, 0)
+endif
+if eq(G248, 105) then
+colorfade(G243)
+sky(G240, G241, G242)
+set(G248, 0)
+endif
+if eq(G248, 106) then
+colorfade(G243)
+ground(G240, G241, G242)
+set(G248, 0)
+endif
+if eq(G248, 107) then
+colorfade(G243)
+lightning(G240, G241, G242)
+set(G248, 0)
+endif
+if eq(G248, 108) then
+colorfade(G243)
+ceiling(G240, G241, G242)
+set(G248, 0)
+endif
+if eq(G248, 109) then
+colorfade(G243)
+floor(G240, G241, G242)
+set(G248, 0)
+endif
+if eq(G248, 99) then
+fogcolor(999,999,999)
+skyfogcolor(999,999,999)
+sun(999,999,999)
+sky(999,999,999)
+ground(999,999,999)
+set(G248, 0)
+endif
+if eq(G248, 96) then
+set(G248, 95)
+endif
+// <<< WolfRAT sky colours

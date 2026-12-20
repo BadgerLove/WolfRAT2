@@ -3906,6 +3906,15 @@ function skyProblem() {
     return sky && typeof sky.problem === 'string' ? sky.problem.trim() : '';
 }
 
+/** Why the sky dome colours (TAC #121: sky, sun glow, clouds) cannot show; '' when they can. */
+function skyDomeProblem() {
+    const sky = skyState();
+    return sky && typeof sky.dome_problem === 'string' ? sky.dome_problem.trim() : '';
+}
+
+// The six sky dome colours (TAC #121), in the Sky page's order.
+const SKY_DOME_KEYS = ['skybase', 'skybright', 'skyhighlight', 'cloudbase', 'cloudhighlight', 'cloudedge'];
+
 function skyScenes() {
     return (Array.isArray(features.sky_scenes) ? features.sky_scenes : [])
         .filter(s => s && typeof s === 'object' && s.id !== undefined && s.id !== null && s.id !== ''
@@ -3944,16 +3953,30 @@ function skySwatch(colours) {
     const sun = hexColour(c.sun) || GROUND_NEUTRAL;
     const ground = hexColour(c.ground) || sun;
     const land = sun.map((part, i) => (part * 2 + ground[i]) / 3);
-    return `linear-gradient(180deg,${rgbText(horizon, 1)} 0%,${rgbText(fog, 1)} 60%,`
+    // With sky dome colours: the open sky at the top, the sun side under it, then the horizon.
+    const top = hexColour(c.skybase) || hexColour(c.skybright);
+    const sky = top
+        ? `${rgbText(top, 1)} 0%,${rgbText(hexColour(c.skybright) || top, 1)} 30%,${rgbText(horizon, 1)} 45%,`
+        : `${rgbText(horizon, 1)} 0%,`;
+    return `linear-gradient(180deg,${sky}${rgbText(fog, 1)} 60%,`
         + `${rgbText(land, 0.75)} 60%,${rgbText(land, 0.45)} 100%)`;
 }
 
-function skyTileHtml(scene, showing, blocked) {
+/** A strip of the scene's six sky dome colours; '' for a scene without any. Dimmed where they cannot show. */
+function skyDomeStrip(colours, domeProblem) {
+    const c = obj(colours);
+    const rgbs = SKY_DOME_KEYS.map(key => hexColour(c[key]));
+    if (!rgbs.some(Boolean)) return '';
+    const dots = rgbs.map(rgb => rgb ? `<i style="background:${rgbText(rgb, 1)}"></i>` : '<i class="mo"></i>').join('');
+    return `<span class="dome${domeProblem ? ' na' : ''}">${dots}</span>`;
+}
+
+function skyTileHtml(scene, showing, blocked, domeProblem) {
     const id = String(scene.id);
     const label = String(scene.label || scene.id);
     const isOn = id === showing;
     return `<button class="skyb${isOn ? ' on' : ''}" type="button" aria-pressed="${isOn ? 'true' : 'false'}" data-sky="${esc(id)}"${blocked ? ' disabled' : ''}>`
-        + `<span class="sw" style="background:${skySwatch(scene.colours)}"></span><span class="nm">${esc(label)}</span></button>`;
+        + `<span class="sw" style="background:${skySwatch(scene.colours)}"></span>${skyDomeStrip(scene.colours, domeProblem)}<span class="nm">${esc(label)}</span></button>`;
 }
 
 function renderSky() {
@@ -3970,6 +3993,10 @@ function renderSky() {
     const problem = skyProblem();
     setText('sky-problem', problem);
     show('sky-problem', !!problem);
+    // The sky dome (#121) is said apart: the rest of a scene still shows without it.
+    const domeProblem = skyDomeProblem();
+    setText('sky-dome', domeProblem);
+    show('sky-dome', !!domeProblem);
     const blocked = !!problem;
     const own = $('sky-own');
     if (own) own.disabled = blocked || skyBusy;
@@ -3977,12 +4004,12 @@ function renderSky() {
     const scenes = skyScenes();
     setText('sky-count', scenes.length ? `${scenes.length} ${scenes.length === 1 ? 'sky' : 'skies'}` : 'Skies');
     // The tiles are built again only when the scenes, the one showing or the problem change.
-    const key = JSON.stringify([scenes, showing, blocked]);
+    const key = JSON.stringify([scenes, showing, blocked, domeProblem]);
     const box = $('sky-tiles');
     if (box && key !== skyRenderKey) {
         skyRenderKey = key;
         box.innerHTML = scenes.length
-            ? scenes.map(s => skyTileHtml(s, showing, blocked)).join('')
+            ? scenes.map(s => skyTileHtml(s, showing, blocked, domeProblem)).join('')
             : '<p class="empty">No sky scenes on this WolfRAT</p>';
     }
 }
