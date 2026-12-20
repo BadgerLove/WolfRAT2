@@ -249,24 +249,51 @@ def _pe_image(size):
     return bytes(head)
 
 
-def test_the_holder_of_the_call_is_named(helper_dll):
+def onhook_server(holder="binkw32.dll"):
     mem = server(call_target=0x7FFF0010)
     mem.map(0x7FFF0000, 0x400)
     mem.write(0x7FFF0000, _pe_image(0x1000))
     proc = FakeProc(mem, {})
     plain = proc.modules
-    proc.modules = lambda: dict(plain(), **{"binkw32.dll": 0x7FFF0000})
+    proc.modules = lambda: dict(plain(), **{holder: 0x7FFF0000})
+    return mem, proc
+
+
+def test_the_tac_onhook_hook_is_shared_not_left_alone(helper_dll):
+    """2026-12-20 (Dale): onHook 0.6.0 holds the call whenever its reload sync
+    is on, so LightSwitchSyncEnabled 0 no longer frees it: go in front of the
+    TAC DLL's hook and jump on to it."""
+    mem, proc = onhook_server()
+    logs = []
+    t = tone(mem, proc, helper_dll, log=logs.append)
+    assert t.ready()
+    assert mem.code_writes == [(CALL, rt.call_bytes(CALL, WRAP))]
+    assert next_of(mem) == 0x7FFF0010                 # onHook's own hook still runs
+    assert any("in front of the TAC mod's onHook" in line for line in logs)
+    # the file name in any case
+    mem, proc = onhook_server("BINKW32.DLL")
+    assert tone(mem, proc, helper_dll).ready() and next_of(mem) == 0x7FFF0010
+
+
+def test_a_call_into_the_tac_dll_but_outside_its_image_is_left_alone(helper_dll):
+    mem, proc = onhook_server()
+    mem.write(CALL, rt.call_bytes(CALL, 0x7FFF2000))           # past the 0x1000 image
+    t = tone(mem, proc, helper_dll)
+    assert not t.ready() and mem.code_writes == []
+
+
+def test_the_holder_of_the_call_is_named(helper_dll):
+    """Any program other than the TAC DLL: left alone and named."""
+    mem, proc = onhook_server("other.dll")
     logs = []
     t = tone(mem, proc, helper_dll, log=logs.append)
     assert not t.ready() and mem.code_writes == []
-    # NY 2026-12-16: 0x5266B6 -> binkw32.dll (onHook's light switch sync)
-    assert "binkw32.dll, at 0x7FFF0010" in t.problem
-    assert "LightSwitchSyncEnabled 0" in t.problem
+    assert "other.dll, at 0x7FFF0010" in t.problem and "left alone" in t.problem
+    assert "LightSwitch" not in t.problem
     assert logs == [f"rank sound unavailable in server process 4321: {t.problem}"]
-    # any other file is just named
-    proc.modules = lambda: dict(plain(), **{"other.dll": 0x7FFF0000})
-    t = tone(mem, proc, helper_dll)
-    assert "other.dll, at 0x7FFF0010" in t.problem and "LightSwitch" not in t.problem
+    # the TAC DLL's wording, for when sharing fails for another reason
+    _mem, proc = onhook_server()
+    assert "the TAC mod's onHook" in rt.holder_of(proc, _mem, CALL, 0x7FFF0010)
 
 
 def test_a_call_changed_into_other_code_says_so(helper_dll):

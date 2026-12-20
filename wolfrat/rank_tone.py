@@ -59,8 +59,17 @@ THUNK_SIZE = 15
 # its own ServerTick (onHook TAC source: hooks/lightswitch_sync_hook.c 563/575,
 # kLsTicks + 54 = the E8 at 0x5266B6); on by default in the JOTAC build
 # (config.c 127, not turned off in the JOTAC profile at 238).  Read on the NY
-# server 2026-12-16: 0x5266B6 -> binkw32.dll rva 0x73A94.  WolfRAT never goes
-# in front of it.
+# server 2026-12-16: 0x5266B6 -> binkw32.dll rva 0x73A94.
+# 2026-12-20 (Dale): onHook 0.6.0 (TAC 18.12) installs that hook whenever its
+# reload sync is on (hooks.c 438: LightSwitchSyncEnabled OR ReloadEmptyEnabled),
+# so LightSwitchSyncEnabled 0 no longer frees the call and every private line
+# stopped.  WolfRAT now goes in front of the TAC DLL's hook and jumps on to it:
+# the thunk keeps every register, the flags and the stack, so onHook's ServerTick
+# runs exactly as before (it calls the game's own tick itself); onHook writes
+# its calls once at start and never checks them while the game runs, and at
+# shutdown it leaves a call another writer changed alone (lightswitch_sync_hook.c
+# InitHooksLightSwitchSync / DestroyHookLightSwitchSync).  Only the TAC DLL:
+# any other program's hook is still left alone.
 TAC_DLL = "binkw32.dll"
 
 
@@ -210,13 +219,28 @@ def holder_of(proc, mem, site: int, target: Optional[int]) -> str:
                 continue
             if size and base <= target < base + size:
                 if name.lower() == TAC_DLL:
-                    return (f"{name}, at 0x{target:08X}: the TAC mod's onHook. Its light "
-                            "switch sync takes this call when LightSwitchSyncEnabled is on, "
-                            "which it is unless onhook.cfg says LightSwitchSyncEnabled 0")
+                    return (f"{name}, at 0x{target:08X}: the TAC mod's onHook (its light "
+                            "switch / reload sync takes this call)")
                 return f"{name}, at 0x{target:08X}"
     except Exception:
         pass
     return f"code at 0x{target:08X} that is not in any loaded file"
+
+
+def tac_onhook_holds(proc, target: Optional[int]) -> Optional[str]:
+    """The TAC DLL's file name when the frame call jumps into it, else None."""
+    if not target:
+        return None
+    try:
+        for name, base in proc.modules().items():
+            if name.lower() != TAC_DLL:
+                continue
+            size = _image_size(proc, base)
+            if size and base <= target < base + size:
+                return name
+    except Exception:
+        return None
+    return None
 
 
 def tone_line(text: str) -> bytes:
@@ -373,6 +397,10 @@ class RankTone:
                     # a copy of ours the module list did not show (another file
                     # name or folder): known by its own code, chain kept
                     after, how = own[1].next, f"{name}, after an earlier WolfRAT's copy"
+                elif tac_onhook_holds(proc, target):
+                    # the TAC mod's onHook (TAC_DLL note above): in front of it,
+                    # then on to it
+                    after, how = target, f"{name}, in front of the TAC mod's onHook"
                 elif self._chain_foreign and target:
                     after = target
                 else:
