@@ -158,6 +158,66 @@ HELD_KEYS = BASE_HELD_KEYS + DOME_KEYS      # a value over 255 = back to the map
 # so it is read before WolfRAT first changes it; ceiling/floor have one.
 HOME_ADDRESS = {"lightning": LIGHTNING_COLOUR, "ceiling": CEILING_MAP_OWN, "floor": FLOOR_MAP_OWN}
 PLAIN_KEYS = tuple(HOME_ADDRESS)
+
+# ---- the map's OWN colours (2026-12-20, DM-EPSTEIN white-out) -------------
+# A map's own script can set colours (DM-EPSTEIN.WAC: fogcolor/skyfogcolor
+# 90,30,10, sun 20,10,15, ceiling 20,5,5, cloud 100,0,100).  999 means "time of
+# day again" (the .env), NOT "the map": WolfRAT's "back to normal" wiped those
+# script colours and Epstein went near-white with a 4x sun.  So WolfRAT notes
+# the map's own colours on the server while nothing of its own is showing and
+# sends THOSE back instead of 999 / the .env copy.
+# Each colour block is 13 dwords: +0x28 parsed (the .env value), +0x2C fade
+# target, both packed 0x00RRGGBB.
+# * The WAC handlers write ONLY the fade target: WacCmd_Sun 0x4EDCD0 ->
+#   0x26C65A0, WacCmd_Sky 0x4EDD00 -> 0x26C6608, WacCmd_Ground 0x4EDD60 ->
+#   0x26C663C, WacCmd_Ceiling 0x4EDDC0 -> 0x26C649C, WacCmd_Floor 0x4EDDF0 ->
+#   0x26C6504, WacCmd_FogColor 0x4EDE40 -> 0x26C6538, WacCmd_SkyFogColor
+#   0x4EDE70 -> 0x26C656C (kong.c 231374-231475; value = r<<16 | g<<8 | b).
+# * Environment_ComputeTimeOfDayColors 0x57DE40 writes current, fade target
+#   AND parsed with the same value for fog, horizon, sun, sky, ground and the
+#   six dome blocks every tick (kong.c 350473-350533); the TAC DLL's hold skips
+#   that for a block a script set (fog-color.md).  So for a held block,
+#   target != parsed = a script set it and it is being held.
+# * Environment_SnapStateToTargets 0x57D1E0 (map load) sets every target =
+#   parsed (kong.c 349635-349652): a fresh map has nothing recorded.
+# * Ceiling / floor are not rewritten per tick: target = the script's colour
+#   if it set one, else the .env's (parsed).
+# Fog and horizon targets are the HALF-scale values the script gave
+# (fogcolor(90,30,10) draws 180,60,20), the same units sent_value() sends, so
+# they go back exactly as read.  The six dome blocks: spec page
+# 'Sky Dome Colours (TAC 121)' (skybase 0x26C66B0 ... cloudedge 0x26C67B4).
+# Lightning keeps its own way (read before WolfRAT first changes it).
+MAP_OWN_BLOCKS = {
+    "ceiling": 0x026C6470, "floor": 0x026C64D8, "fog": 0x026C650C, "horizon": 0x026C6540,
+    "sun": 0x026C6574, "sky": 0x026C65DC, "ground": 0x026C6610,
+    "skybase": 0x026C66B0, "skybright": 0x026C66E4, "skyhighlight": 0x026C6718,
+    "cloudbase": 0x026C674C, "cloudhighlight": 0x026C6780, "cloudedge": 0x026C67B4,
+}
+BLOCK_PARSED = 0x28
+BLOCK_TARGET = 0x2C
+MAP_OWN_FIRST = min(MAP_OWN_BLOCKS.values())                  # one read covers all 13
+MAP_OWN_SIZE = max(MAP_OWN_BLOCKS.values()) + 0x34 - MAP_OWN_FIRST
+# after our own look is taken off, wait this long before reading again (the
+# script answers once a second; the next time-of-day tick rewrites the block)
+RECORD_SETTLE = 2.0
+
+
+def read_map_own(memory) -> dict:
+    """The colours the map's own script has set, read only: {key: (r, g, b)}
+    in the units the script uses (fog/horizon half scale).  A held block whose
+    fade target equals its parsed value is the time of day's (not listed);
+    ceiling/floor are listed only when they differ from the .env's.  Raises on
+    a read error."""
+    data = bytes(memory.read(MAP_OWN_FIRST, MAP_OWN_SIZE))
+    if len(data) != MAP_OWN_SIZE:
+        raise ValueError("short read")
+    found = {}
+    for key, block in MAP_OWN_BLOCKS.items():
+        at = block - MAP_OWN_FIRST
+        parsed, target = struct.unpack_from("<II", data, at + BLOCK_PARSED)
+        if (target & 0xFFFFFF) != (parsed & 0xFFFFFF):
+            found[key] = unpack_rgb(target)
+    return found
 # First G of each colour in a whole look (command 110).  The first six keep the
 # 2026-10-09 slots; ceiling and floor came later and sit just below them.
 LOOK_SLOTS = {"fog": 220, "horizon": 223, "sun": 226, "sky": 229, "ground": 232,
@@ -360,11 +420,14 @@ def _with_dome(scene: Scene) -> Scene:
 
 
 BUILTIN_SCENES = tuple(_with_dome(scene) for scene in BUILTIN_SCENES) + (
-    # DM-EPSTEIN's sunset ("Epstein Island", 2026-12-20): the stock full_00 06:00
-    # keyframe exactly, as players see it (fog/horizon = the .env's 128,99,69
-    # drawn doubled; tmp/sky-dome/scenes.md).
-    _scene("epstein", "Epstein", fog=(255, 198, 138), horizon=(255, 198, 138),
-           sun=(86, 73, 37), sky=(65, 75, 107), ground=(37, 35, 33), ceiling=(55, 55, 55),
+    # DM-EPSTEIN's sunset ("Epstein Island", 2026-12-20): the sky dome, sky,
+    # ground, floor and lightning of the stock full_00 06:00 keyframe, with the
+    # colours DM-EPSTEIN.WAC's own script sets on top (fogcolor + skyfogcolor
+    # 90,30,10 = drawn 180,60,20; sun 20,10,15; ceiling 20,5,5; read from the
+    # London server's memory 2026-12-20).  The first version used the raw .env
+    # fog / sun / ceiling: a near-white haze and a sun 4x too bright.
+    _scene("epstein", "Epstein", fog=(180, 60, 20), horizon=(180, 60, 20),
+           sun=(20, 10, 15), sky=(65, 75, 107), ground=(37, 35, 33), ceiling=(20, 5, 5),
            floor=(25, 25, 25), lightning=(85, 85, 90), skybase=(8, 11, 27),
            skybright=(174, 0, 0), skyhighlight=(205, 110, 0), cloudbase=(43, 29, 30),
            cloudhighlight=(6, 7, 3), cloudedge=(151, 174, 83)),
@@ -735,10 +798,20 @@ class Command:
     # floor.  None = the map's own, read from the server before WolfRAT first
     # changes it on this map.
     plain: tuple = ()
+    # CMD_LOOK only: the held colours the look leaves to the map (999 in
+    # ``writes``).  Sender.pump puts the map's OWN colour there instead when
+    # the map's script set one (MAP_OWN_BLOCKS).
+    own_keys: tuple = ()
 
     @property
     def lightning(self) -> Optional[RGB]:
         return dict(self.plain).get("lightning")
+
+    @property
+    def is_off(self) -> bool:
+        """A look that is all the map's own ("back to normal")."""
+        return (self.code == CMD_LOOK and set(self.own_keys) == set(HELD_KEYS)
+                and all(rgb is None for _, rgb in self.plain))
 
 
 def look_command(look: Look, fade: Optional[int] = None, label: str = "") -> Command:
@@ -749,7 +822,8 @@ def look_command(look: Look, fade: Optional[int] = None, label: str = "") -> Com
     writes.append((FADE_SLOT, clamp(look.fade if fade is None else fade, 0, 60)))
     plain = tuple((key, tuple(look.colours[key]) if look.colours.get(key) is not None else None)
                   for key in PLAIN_KEYS)
-    return Command(CMD_LOOK, tuple(writes), label, plain)
+    own = tuple(key for key in HELD_KEYS if look.colours.get(key) is None)
+    return Command(CMD_LOOK, tuple(writes), label, plain, own)
 
 
 LIGHTNING_SLOTS = tuple(range(LOOK_SLOTS["lightning"], LOOK_SLOTS["lightning"] + 3))
@@ -796,10 +870,14 @@ class Sender:
         return False
 
     def pump(self, memory, home: Callable[[str], RGB],
-             only_ping: bool = False) -> Optional[Command]:
+             only_ping: bool = False,
+             map_own: Optional[Callable[[str], Optional[RGB]]] = None) -> Optional[Command]:
         """Send the next command if G248 is free.  Returns what was sent.
         ``home(key)`` = the map's own lightning / ceiling / floor colour (it may
-        read the server, so it is only called when a look is actually going out)."""
+        read the server, so it is only called when a look is actually going out).
+        ``map_own(key)`` = the colour the map's own script set for a held
+        colour (script units), or None: sent instead of 999 for every colour
+        the look leaves to the map.  None at all = 999 (time of day)."""
         slot = g_address(COMMAND_SLOT)
         current = _get(memory, slot)
         if current not in CMD_FREE:
@@ -819,6 +897,12 @@ class Sender:
                 rgb = wanted if wanted is not None else found
                 first = LOOK_SLOTS[key]
                 writes += list(zip(range(first, first + 3), (clamp(c, 0, 255) for c in rgb)))
+            for key in command.own_keys if map_own is not None else ():
+                own = map_own(key)
+                if own is not None:      # the map's script colour, as it gave it
+                    first = LOOK_SLOTS[key]
+                    writes += list(zip(range(first, first + 3),
+                                       (clamp(c, 0, 255) for c in own)))
         for n, value in writes:
             _put(memory, g_address(n), value)
         _put(memory, slot, command.code)       # the command last: the script acts on it
@@ -996,6 +1080,72 @@ class SkyKeeper:
         # WolfRAT was restarted on this map with a sky of its own showing (or
         # it cannot tell): don't call it "the map's own" (14-weather 8)
         self.unknown = False
+        # The colours this map's own script set (read_map_own), noted while
+        # nothing of WolfRAT's is on the server; "back to normal" sends these.
+        self.map_own: dict = {}
+        self._ours_on_server = False                  # a look of ours (not an off) went out
+        self._idle_since: Optional[float] = float("-inf")   # nothing of ours since (-inf: map load)
+        self._map_own_failed = False                  # the read failed on this map (logged once)
+
+    def _reset_map_own(self) -> None:
+        """A map load put every colour back to the map's: nothing of ours, nothing noted."""
+        self.map_own = {}
+        self._ours_on_server = False
+        self._idle_since = float("-inf")
+        self._map_own_failed = False
+
+    def note_sent(self, command: Optional[Command]) -> None:
+        """Sender.pump sent ``command`` to the server.  A look of ours (or one
+        colour) means the blocks now hold OUR colours: no reading until an off
+        has gone out and settled."""
+        if command is None:
+            return
+        if command.code == CMD_LOOK:
+            self._ours_on_server = not command.is_off
+        elif command.code == CMD_ALL_OFF:
+            self._ours_on_server = False
+        elif command.code in (101, 102, 103, 104, 105, 106, 108, 109):
+            self._ours_on_server = True
+        else:
+            return                                    # ping / lightning: no held colour
+        self._idle_since = None
+
+    def record_map_own(self, memory, waiting: bool) -> str:
+        """Note the map's own colours if nothing of WolfRAT's is on the server
+        (``waiting`` = a command of ours still sits unread in G248).  Read
+        only.  Returns a line for the log when what the map sets changes, or
+        the first read on this map fails (then "off" stays 999 / the .env:
+        today's behaviour)."""
+        now = self._clock()
+        if waiting or self._ours_on_server or self.unknown or self._demo:
+            self._idle_since = None
+            return ""
+        if self._idle_since is None:
+            self._idle_since = now
+        if now - self._idle_since < RECORD_SETTLE:
+            return ""
+        try:
+            found = read_map_own(memory)
+        except Exception as exc:
+            if self._map_own_failed:
+                return ""
+            self._map_own_failed = True
+            return (f"Sky: could not read the map's own colours ({exc}); 'back to normal' "
+                    "puts the time-of-day colours back on this map.")
+        self._map_own_failed = False
+        before, self.map_own = set(self.map_own), found
+        if set(found) == before:
+            return ""
+        where = self.map_name or "this map"
+        if not found:
+            return f"Sky: {where}'s script sets no colours of its own now."
+        names = ", ".join(sorted(found))
+        return (f"Sky: {where}'s own script sets {names}; 'back to normal' puts those "
+                "back, not the time-of-day colours.")
+
+    def map_own_colour(self, key: str) -> Optional[RGB]:
+        """The colour this map's script set for a held colour, or None."""
+        return self.map_own.get(key)
 
     def resume(self, map_name: Optional[str], scene: Scene, source: str,
                seconds_left: Optional[float] = None, who: str = "") -> None:
@@ -1008,6 +1158,8 @@ class SkyKeeper:
         self._showing = True
         self._last_sent_at = self._clock()
         self.unknown = False
+        self._ours_on_server = True                   # our look is on the server already
+        self._idle_since = None
 
     # -- requests ----------------------------------------------------------
     def show(self, scene: Scene, source: str, minutes: Optional[int] = None, who: str = "") -> Step:
@@ -1073,6 +1225,7 @@ class SkyKeeper:
             self.active = None
             self._showing = False
             self._last_sent_at = None
+        self._reset_map_own()
         self.off_for_this_map = False
         self.timed_on = False
         self.timed_blocked = False
@@ -1093,6 +1246,7 @@ class SkyKeeper:
             first = self.map_name is None
             self.map_name = map_name
             self.homes = {}
+            self._reset_map_own()
             self.unknown = False                      # the load put the map's own back
             self.off_for_this_map = False
             self.timed_on = False
@@ -1193,7 +1347,10 @@ class SkyKeeper:
     def home_colour(self, memory, key: str) -> RGB:
         """The map's own lightning / ceiling / floor colour: read once per map,
         before WolfRAT's first look goes out (the game keeps whatever it is
-        given)."""
+        given).  Ceiling / floor: the colour the map's script set, if it set
+        one (map_own), else the .env's."""
+        if key in self.map_own and key in ("ceiling", "floor"):
+            return self.map_own[key]
         if key not in self.homes:
             self.homes[key] = unpack_rgb(_get(memory, HOME_ADDRESS[key]))
         return self.homes[key]

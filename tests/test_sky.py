@@ -23,6 +23,17 @@ def dome_recipe(monkeypatch):
     has #121."""
     monkeypatch.setattr(sky, "SKY_DOME_RECIPE", lambda memory: getattr(memory, "dome", False))
 MAP_OWN = {"ceiling": sky.CEILING_MAP_OWN, "floor": sky.FLOOR_MAP_OWN}   # the action never writes these
+# script action -> the colour block it sets (sky.MAP_OWN_BLOCKS keys)
+ACTION_BLOCK = {"fogcolor": "fog", "skyfogcolor": "horizon", "sun": "sun", "sky": "sky",
+                "ground": "ground", "ceiling": "ceiling", "floor": "floor",
+                **{name: name for name in ("skybase", "skybright", "skyhighlight", "cloudbase",
+                                           "cloudhighlight", "cloudedge")}}
+# what the time of day puts in each held block (parsed = target) in the fake
+TOD_COLOURS = {"fog": (64, 49, 35), "horizon": (64, 49, 35), "sun": (86, 73, 37),
+               "sky": (65, 75, 107), "ground": (37, 35, 33), "skybase": (8, 11, 27),
+               "skybright": (174, 0, 0), "skyhighlight": (205, 110, 0),
+               "cloudbase": (43, 29, 30), "cloudhighlight": (6, 7, 3),
+               "cloudedge": (151, 174, 83)}
 
 
 def parse_block(lines):
@@ -56,6 +67,14 @@ class FakeSkyServer:
         for _, index in sky.SKY_ACTIONS:
             self.cells[sky.ACTION_TABLE + sky.ACTION_SIZE * index] = bytes(
                 [sky.BROADCAST_KIND if capable else 0x04])
+        # the colour blocks sky.read_map_own reads in one go: parsed (+0x28) and
+        # fade target (+0x2C); a map load / the time of day keeps them equal
+        self.blocks = bytearray(sky.MAP_OWN_SIZE)
+        self.block_reads = 0
+        self.tod = dict(TOD_COLOURS, ceiling=tuple(ceiling), floor=tuple(floor))
+        for key, rgb in self.tod.items():
+            self._block(key, sky.BLOCK_PARSED, rgb)
+            self._block(key, sky.BLOCK_TARGET, rgb)
         for action, rgb in (("lightning", lightning), ("ceiling", ceiling), ("floor", floor)):
             r, g, b = rgb
             self.poke(PLAIN_ACTIONS[action], (r << 16) | (g << 8) | b)
@@ -63,6 +82,41 @@ class FakeSkyServer:
                 self.poke(MAP_OWN[action], (r << 16) | (g << 8) | b)
         for n in range(190, 256):
             self.poke(sky.g_address(n), 0)
+
+    def _block(self, key, offset, rgb):
+        r, g, b = rgb
+        at = sky.MAP_OWN_BLOCKS[key] - sky.MAP_OWN_FIRST + offset
+        self.blocks[at:at + 4] = struct.pack("<I", (r << 16) | (g << 8) | b)
+
+    def target(self, key):
+        at = sky.MAP_OWN_BLOCKS[key] - sky.MAP_OWN_FIRST + sky.BLOCK_TARGET
+        return sky.unpack_rgb(struct.unpack_from("<I", self.blocks, at)[0])
+
+    def set_target(self, action, values):
+        """What the game's handler does: only the fade target.  Off (> 255) on a
+        held colour = the hold ends and the time of day writes target = parsed."""
+        key = ACTION_BLOCK[action]
+        if values[0] > 255:
+            if key not in ("ceiling", "floor"):
+                self._block(key, sky.BLOCK_TARGET, self.tod[key])
+            return
+        self._block(key, sky.BLOCK_TARGET, values)
+
+    def map_script(self, **colours):
+        """The MAP's own script (e.g. DM-EPSTEIN.WAC) runs colour actions."""
+        for action, rgb in colours.items():
+            self.set_target(action, tuple(rgb))
+            if action in PLAIN_ACTIONS:
+                r, g, b = rgb
+                self.poke(PLAIN_ACTIONS[action], (r << 16) | (g << 8) | b)
+            else:
+                self.held[action] = tuple(rgb)
+
+    def map_load(self):
+        """Environment_SnapStateToTargets: every target = parsed."""
+        for key in self.tod:
+            self._block(key, sky.BLOCK_TARGET, self.tod[key])
+        self.held = {}
 
     def load_block(self, lines):
         """A map load compiles the block.  A sky dome action on a DLL without
@@ -87,6 +141,9 @@ class FakeSkyServer:
         return self.peek(sky.g_address(n))
 
     def read(self, address, size):
+        if address == sky.MAP_OWN_FIRST and size == sky.MAP_OWN_SIZE:
+            self.block_reads += 1
+            return bytes(self.blocks)
         data = self.cells.get(address)
         if data is None or len(data) < size:
             raise OSError("unmapped")
@@ -114,9 +171,13 @@ class FakeSkyServer:
             elif name in PLAIN_ACTIONS:
                 r, g, b = values
                 self.poke(PLAIN_ACTIONS[name], (r << 16) | (g << 8) | b)   # no "off": kept as given
+                if name in ACTION_BLOCK:
+                    self.set_target(name, values)
                 colours[name] = tuple(values)
             else:
                 self.held[name] = None if values[0] > 255 else tuple(values)
+                if name in ACTION_BLOCK:
+                    self.set_target(name, values)
                 colours[name] = tuple(values)
         if colours:
             self.applied.append((code, colours, fade))

@@ -896,6 +896,8 @@ class SkyPage(QWidget):
         home = self.keeper.homes.get("lightning")
         if home is not None and self.keeper.map_name:
             state["lightning_home"] = list(home)
+        if self.keeper.map_own and self.keeper.map_name:
+            state["map_own"] = {k: list(v) for k, v in self.keeper.map_own.items()}
         return state
 
     def take_up(self, saved: dict, same: Optional[bool], map_name: Optional[str]) -> str:
@@ -918,6 +920,18 @@ class SkyPage(QWidget):
                 self.keeper.homes["lightning"] = tuple(sky.clamp(int(c), 0, 255) for c in home)
             except (TypeError, ValueError):
                 pass
+        own = saved.get("map_own")
+        if isinstance(own, dict) and not self.keeper.map_own:
+            # the map's own script colours as noted before the restart: if our
+            # look is still on, they can't be read again until it comes off
+            kept = {}
+            for key, rgb in own.items():
+                try:
+                    if key in sky.MAP_OWN_BLOCKS and isinstance(rgb, list) and len(rgb) == 3:
+                        kept[key] = tuple(sky.clamp(int(c), 0, 255) for c in rgb)
+                except (TypeError, ValueError):
+                    pass
+            self.keeper.map_own = kept
         shown = saved.get("sky")
         if not isinstance(shown, dict) or self.keeper.active is not None:
             return ""
@@ -1084,13 +1098,22 @@ class SkyPage(QWidget):
             return
         if not settled:
             return
+        if not self.waiting_for_restart and map_name == self.keeper.map_name:
+            # the map's own script colours, while nothing of ours is showing
+            # (read only; a failed read is logged once and 'off' stays as before)
+            line = self.keeper.record_map_own(memory,
+                                              waiting=self.sender.waiting_since is not None)
+            if line:
+                self._log(line)
         try:
             self._script_check(memory, players)
             sent = self.sender.pump(memory, lambda key: self.keeper.home_colour(memory, key),
-                                    only_ping=self._script != "yes")
+                                    only_ping=self._script != "yes",
+                                    map_own=self.keeper.map_own_colour)
         except Exception as exc:
             self.server_lbl.setText(f"⚠️ Sky: {exc}")
             return
+        self.keeper.note_sent(sent)
         if sent is not None and sent.code == sky.CMD_PING:
             self._script, self._ping_sent_at = "asked", self._clock()
         try:

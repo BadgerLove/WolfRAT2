@@ -44,7 +44,7 @@ def test_six_full_scale_held_elements_with_their_own_slots():
     assert sky.sent_value("cloudedge", None) == (999, 999, 999)
 
 
-def test_every_builtin_scene_has_the_six_and_epstein_is_the_full_00_sunrise():
+def test_every_builtin_scene_has_the_six_and_epstein_is_the_maps_own_sunset():
     for scene in sky.BUILTIN_SCENES:
         for key in sky.DOME_KEYS:
             rgb = scene.look.colours.get(key)
@@ -53,9 +53,11 @@ def test_every_builtin_scene_has_the_six_and_epstein_is_the_full_00_sunrise():
     assert keys[:2] == ["zombie", "bloodmoon"] and keys[-1] == "epstein" and len(keys) == 28
     epstein = sky.BUILTIN_SCENES[-1]
     assert epstein.label == "Epstein" and sky.parse_chat(["epstein"], sky.BUILTIN_SCENES).scene is epstein
+    # full_00 06:00 dome / sky / ground / floor / lightning + DM-EPSTEIN.WAC's own
+    # fogcolor/skyfogcolor 90,30,10 (drawn 180,60,20), sun 20,10,15, ceiling 20,5,5
     assert epstein.look.colours == {
-        "fog": (255, 198, 138), "horizon": (255, 198, 138), "sun": (86, 73, 37),
-        "sky": (65, 75, 107), "ground": (37, 35, 33), "ceiling": (55, 55, 55),
+        "fog": (180, 60, 20), "horizon": (180, 60, 20), "sun": (20, 10, 15),
+        "sky": (65, 75, 107), "ground": (37, 35, 33), "ceiling": (20, 5, 5),
         "floor": (25, 25, 25), "lightning": (85, 85, 90), "skybase": (8, 11, 27),
         "skybright": (174, 0, 0), "skyhighlight": (205, 110, 0), "cloudbase": (43, 29, 30),
         "cloudhighlight": (6, 7, 3), "cloudedge": (151, 174, 83)}
@@ -88,7 +90,9 @@ def test_a_look_writes_the_dome_at_full_scale():
     writes = dict(sky.look_command(epstein).writes)
     assert [writes[n] for n in (199, 200, 201)] == [174, 0, 0]
     assert [writes[n] for n in (202, 203, 204)] == [205, 110, 0]
-    assert [writes[n] for n in (220, 221, 222)] == [127, 99, 69]          # fog: half scale
+    assert [writes[n] for n in (220, 221, 222)] == [90, 30, 10]           # fog: half scale
+    assert [writes[n] for n in (223, 224, 225)] == [90, 30, 10]           # horizon too
+    assert [writes[n] for n in (226, 227, 228)] == [20, 10, 15]           # sun: full scale
 
 
 # ---- server.wac ------------------------------------------------------------------
@@ -328,7 +332,7 @@ def test_a_scene_paints_the_dome_on_a_121_server_and_off_gives_it_back():
     sender.push(keeper.show(epstein, "page").command)
     run(server, sender, keeper)
     assert server.held["skybright"] == (174, 0, 0) and server.held["cloudedge"] == (151, 174, 83)
-    assert server.held["sun"] == (86, 73, 37)
+    assert server.held["sun"] == (20, 10, 15)
     sender.push(keeper.off().command)
     run(server, sender, keeper)
     assert all(server.held[a] is None for a in DOME_ACTIONS)
@@ -340,7 +344,7 @@ def test_a_scene_on_a_server_without_121_still_does_the_rest():
     keeper.tick(map_name="M", players=1, settled=True, map_scene=None)
     sender.push(keeper.show(sky.BUILTIN_SCENES[-1], "page").command)
     run(server, sender, keeper)
-    assert server.held["sun"] == (86, 73, 37) and "skybright" not in server.held
+    assert server.held["sun"] == (20, 10, 15) and "skybright" not in server.held
 
 
 # ---- the Sky page -------------------------------------------------------------------
@@ -364,7 +368,7 @@ def test_page_without_121_greys_the_six_out_and_says_why(qtbot, tmp_path):
     # a scene still goes out (the rest of it)
     page._scene_clicked("epstein")
     settle(page, server, now)
-    assert server.held["sun"] == (86, 73, 37)
+    assert server.held["sun"] == (20, 10, 15)
 
 
 def test_page_with_no_server_keeps_the_six_editable(qtbot, tmp_path):
