@@ -1,12 +1,14 @@
 """Tests for the round tracker behind the match records (mmr_core.py; no server needed).
 
-The same file as Jointops_64Hz/mmr/test_mmr_core.py, the collector that ran beside our own
-server from 2026-11-29: only the imports differ."""
+Started as Jointops_64Hz/mmr/test_mmr_core.py, the collector that ran beside our own server from
+2026-11-29.  Since 2026-12-22 Keep stats says what it wrote back (put_back.py), so the rejoin test
+hands those notes over; its numbers are the same."""
 import json
 import unittest
 
 from wolfrat import mmr_core
 from wolfrat.mmr_core import Frame, Player, Tracker
+from wolfrat.put_back import PutBack
 
 K, D, XP, SHOTS, ZONES = (mmr_core.NAMED[c] - 1 for c in ('kills', 'deaths', 'xp', 'shots', 'zones'))
 
@@ -30,9 +32,10 @@ class Sim:
         self.tracker = Tracker(self.db, log=lambda text: None)
         self.t = 1_000_000.0
 
-    def look(self, players, over=0, mission='AS-Test.npj', game=0x10010, server='4010:1', winner=0, draw=0, extra=None):
+    def look(self, players, over=0, mission='AS-Test.npj', game=0x10010, server='4010:1', winner=0, draw=0, extra=None,
+             notes=()):
         self.t += 1.0
-        self.tracker.step(Frame(self.t, server, mission, game, over, players, winner=winner, draw=draw, extra=extra), self.t)
+        self.tracker.step(Frame(self.t, server, mission, game, over, players, winner=winner, draw=draw, extra=extra), self.t, notes)
 
     def spans(self):
         rows = self.db.execute('SELECT round_id, name_lower, team, seconds, xp, xp_end, kills, deaths, zones, at_end,'
@@ -81,15 +84,18 @@ class RoundTests(unittest.TestCase):
 
     def test_stats_written_back_after_a_rejoin_are_not_counted_twice(self):
         s = Sim()
+        hers = counters(kills=7, deaths=3, xp=40, shots=90)
         s.look([], over=1)
         s.look([player(1, 'Ann', 1), player(2, 'Bob', 2)])
         s.t += 9.0                                          # three deaths take a real player a few seconds
         s.look([player(1, 'Ann', 1, kills=7, deaths=3, xp=40, shots=90), player(2, 'Bob', 2)])
         s.look([player(2, 'Bob', 2)])                       # Ann drops
         s.look([player(3, 'Ann', 1, joined=2000), player(2, 'Bob', 2)])                                   # back, empty
-        s.look([player(3, 'Ann', 1, joined=2000, kills=7, deaths=3, xp=40, shots=90), player(2, 'Bob', 2)])   # restored
+        s.look([player(3, 'Ann', 1, joined=2000, kills=7, deaths=3, xp=40, shots=90), player(2, 'Bob', 2)],
+               notes=[PutBack('3:2000', '1:1000', counters(), hers)])                                      # restored
         s.look([player(3, 'Ann', 2, joined=2000), player(2, 'Bob', 2)])                                   # picks a team: wiped
-        s.look([player(3, 'Ann', 2, joined=2000, kills=8, deaths=3, xp=45, shots=95), player(2, 'Bob', 2)])   # restored + 1 kill
+        s.look([player(3, 'Ann', 2, joined=2000, kills=8, deaths=3, xp=45, shots=95), player(2, 'Bob', 2)],
+               notes=[PutBack('3:2000', '3:2000', counters(), hers)])                                      # restored + 1 kill
         s.look([player(3, 'Ann', 2, joined=2000, state=7, kills=8, deaths=3, xp=45, shots=95), player(2, 'Bob', 2, state=7)],
                over=1, winner=2)
         ann = [x for x in s.spans() if x['name'] == 'ann']

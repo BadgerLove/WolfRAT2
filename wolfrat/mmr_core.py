@@ -12,8 +12,9 @@ Where the numbers come from (Jointops.exe.kong.c unless said otherwise):
   @0x52C390; WolfRAT keep_stats.py). Which dword is what: WolfRAT vault 'Stats XP and Ranks'.
 - Server_ChangeEntityTeam @0x518D70 zeroes the record, so a counter that goes down means a team
   change, an admin's Zero Score or a new round: count again from zero.
-- WolfRAT's 'Restore disconnected stats' writes a leaver's stats back when they rejoin
-  (keep_stats.py). That jump is not earned again, so it is taken off (see _restored).
+- WolfRAT's Keep stats writes a player's old numbers back after a side change, a rejoin or a hung
+  copy (keep_stats.py). They are not earned again: it leaves a note of every write (put_back.py)
+  and what had already been counted is taken off (see _put_back).
 - Round end: Server_ProcessRoundEnd (line 265976) stores the winner, pays the winners scoring
   event 21 and then raises the round-over latch 0x24C1928, all in one call. So the first look
   with the latch up already holds the win bonus.
@@ -32,8 +33,7 @@ ONLY_UP = tuple(d for c, d in NAMED.items() if c != 'xp')      # XP can be taken
 NOT_A_COUNT = 35                                               # set to 1 at join (keep_stats.py)
 IN_MATCH, ON_BOARD = 6, 7                                      # slot state: playing / end board
 LONGEST_GAP = 5.0             # seconds; a longer hole between looks is not counted as play
-RESTORE_WINDOW = 320.0        # keep_stats.TEAM_PICK_SECONDS is 300
-RESTORE_SLACK = 3             # kills a player may add in the same second as a restore
+KEEPER_LAG = 3.0              # Keep stats looks once a second: it may still hold a board from this long ago
 GONE_SECONDS = 30.0           # no server for this long closes the round
 RESUME_SECONDS = 120.0
 TICK_EVERY, SNAP_EVERY, SAVE_EVERY = 30.0, 60.0, 15.0
@@ -196,7 +196,8 @@ class Tracker:
              frame.game, MODES.get(frame.game, hex(frame.game)), 1 if partial else 0, frame.score_limit,
              frame.kill_limit, VERSION))
         self.round = {'id': cur.lastrowid, 'server': frame.server, 'mission': frame.mission, 'game': frame.game,
-                      'started': frame.t, 'seconds': 0.0, 'last': {}, 'spans': {}, 'saved': {}, 'names': {},
+                      'started': frame.t, 'seconds': 0.0, 'last': {}, 'spans': {}, 'saved': {}, 'wiped': {},
+                      'names': {},                                 # not used; 2.10.49 and before need it to resume
                       'next_tick': frame.t, 'next_snap': frame.t + SNAP_EVERY, 'saved_at': frame.t, 'seen': {}}
         carry, self.carry = self.carry, None
         if carry is not None and not frame.over and carry[:3] == (frame.server, frame.mission, frame.game):
@@ -214,7 +215,7 @@ class Tracker:
         if r is None:
             return
         row = {'ended': t, 'seconds': r['seconds'], 'end_reason': reason, 'end_seen': 0,
-               'players_seen': len({k.split('|')[0] for k in r['spans']})}
+               'players_seen': len({k.rsplit('|', 1)[0] for k in r['spans']})}
         at_end = {}
         if frame is not None and reason == 'round_end':
             for p in frame.players:
@@ -239,7 +240,7 @@ class Tracker:
             self.round = None
             return
         for key, span in r['spans'].items():
-            name_lower, team = key.split('|')
+            name_lower, team = key.rsplit('|', 1)                  # a name may have a | in it
             span['at_end'] = 1 if at_end.get(name_lower) == int(team) else 0
         self._write_spans()
         self.db.execute('UPDATE rounds SET %s WHERE id = ?' % ', '.join(k + ' = ?' for k in row),
@@ -271,7 +272,7 @@ class Tracker:
     def _write_spans(self):
         r = self.round
         for key, span in r['spans'].items():
-            name_lower, team = key.split('|')
+            name_lower, team = key.rsplit('|', 1)
             self.db.execute(
                 'INSERT OR REPLACE INTO round_spans (round_id, name_lower, name, team, %s, counters_json) VALUES (%s)'
                 % (', '.join(SPAN_COLUMNS), ','.join('?' * (len(SPAN_COLUMNS) + 5))),
@@ -307,6 +308,7 @@ class Tracker:
                 and not frame.over and 0 <= frame.t - saved['saved_at'] <= RESUME_SECONDS)
         if same:
             saved.setdefault('seen', {})
+            saved.setdefault('wiped', {})
             self.round = saved
             self.log('round %d carried on after a restart' % saved['id'])
         else:
@@ -321,7 +323,9 @@ class Tracker:
 
     # ---- one look --------------------------------------------------------------------------------
 
-    def step(self, frame, now=None):
+    def step(self, frame, now=None, notes=()):
+        """``notes``: what Keep stats has written back since the last look (put_back.PutBack);
+        this look has seen all of it."""
         if frame is None:
             now = time.time() if now is None else now
             if self.no_server_since is None:
@@ -344,6 +348,7 @@ class Tracker:
         if r is not None and (r['server'] != frame.server or r['mission'] != frame.mission or r['game'] != frame.game):
             self._close(r['saved_at'], 'map_changed_unseen')       # the end of the round was missed
             r = None
+        restored = self.put_back(notes)                            # with no round open they are of an old one: dropped
         if r is None:
             if frame.over:
                 self.seen_between = True
@@ -357,7 +362,7 @@ class Tracker:
         ending = bool(frame.over)
         if not ending:
             r['seconds'] += gap
-        self._players(frame, gap, ending)
+        self._players(frame, gap, ending, restored)
         if ending:
             self._close(frame.t, 'round_end', frame)
             return
@@ -370,7 +375,7 @@ class Tracker:
         if frame.t - r['saved_at'] >= SAVE_EVERY:
             self._save(frame.t)
 
-    def _players(self, frame, gap, ending):
+    def _players(self, frame, gap, ending, restored):
         r = self.round
         t = frame.t - r['started']
         live = set()
@@ -380,7 +385,6 @@ class Tracker:
                 continue
             live.add(p.key)
             name_lower = p.name.lower()
-            r['names'][p.key] = name_lower
             now = list(p.counters) + [p.hill]
             last = r['last'].get(p.key)
             r['last'][p.key] = now
@@ -389,9 +393,14 @@ class Tracker:
             if last is None and self.prev_final.get(p.key) == now:
                 last = now                                         # last round's board, not wiped yet: nothing gained
             elif last is None or any(now[d - 1] < last[d - 1] for d in ONLY_UP):
-                last = [0] * (COUNTERS + 1)                        # a join, a team change or a Zero Score
+                # a join, a team change or a Zero Score.  A team change leaves the hill score alone
+                # (Server_ChangeEntityTeam, kong.c 268277-268333): it only starts again when it fell.
+                hill = 0
+                if last is not None:
+                    r['wiped'][p.key] = {'raw': last, 't': frame.t}
+                    hill = last[COUNTERS] if now[COUNTERS] >= last[COUNTERS] else 0
+                last = [0] * COUNTERS + [hill]
             gained = [a - b for a, b in zip(now, last)]
-            restored = self._restored(name_lower, gained, frame.t)
             if looked is not None:
                 self._cap_deaths(p.name, gained, frame.t - looked, frame.t)
             if not p.team or p.spectator:
@@ -405,7 +414,7 @@ class Tracker:
                 span = r['spans'][key] = _new_span(p.name, t)
             span['name'] = p.name
             span['last_s'] = t
-            span['restored'] += restored
+            span['restored'] += restored.get(p.key, 0)
             for column, dword in NAMED.items():
                 amount = gained[dword - 1]
                 if column != 'xp' and amount < 0:
@@ -425,12 +434,13 @@ class Tracker:
                     span['ping_sum'] += p.ping
                     span['ping_n'] += 1
                     span['ping_max'] = max(span['ping_max'], p.ping)
-        for key in [k for k in r['last'] if k not in live]:        # gone: remember what they had, for a restore
-            name_lower = r['names'].pop(key, None)
+        for key in [k for k in r['last'] if k not in live]:        # gone: remember what was counted, for a rejoin
             seen.pop(key, None)
-            raw = r['last'].pop(key)
-            if name_lower and any(raw[d - 1] for d in ONLY_UP):
-                r['saved'][name_lower] = {'raw': raw, 'until': frame.t + 3600.0, 'back': None}
+            raw, wiped = r['last'].pop(key), r['wiped'].pop(key, None)
+            if wiped is not None and frame.t - wiped['t'] <= KEEPER_LAG:
+                raw = wiped['raw']                                 # changed side and left at once: Keep stats has that board
+            if any(raw):
+                r['saved'][key] = raw
 
     def _cap_deaths(self, name, gained, gap, t):
         """Never credit a jump of the death counter that no real player can make in ``gap``
@@ -449,26 +459,43 @@ class Tracker:
                 self.log('deaths of %s jumped by %d in %.1f s: not counted (no player can die that often; '
                          'a spawn death loop?) - %d left out so far' % (name, jump, gap, dropped[0]))
 
-    def _restored(self, name_lower, gained, t):
-        """WolfRAT has just written a leaver's old stats back: take them off what was 'gained' this second.
-        True when it did. The stats can come back twice (once more after the team pick, keep_stats.py)."""
-        saved = self.round['saved'].get(name_lower)
-        if not saved:
-            return 0
-        if saved['back'] is None:
-            saved['back'] = t
-        if t - saved['back'] > RESTORE_WINDOW or t > saved['until']:
-            del self.round['saved'][name_lower]
-            return 0
-        raw = saved['raw']
-        whole = all(gained[d - 1] >= raw[d - 1] for d in ONLY_UP)
-        close = gained[NAMED['kills'] - 1] - raw[NAMED['kills'] - 1] <= RESTORE_SLACK
-        if not (whole and close):
-            return 0
-        for i in range(len(gained)):
-            if i + 1 != NOT_A_COUNT:
-                gained[i] -= raw[i]
-        return 1
+    def put_back(self, notes):
+        """Keep stats has written old numbers back: move each slot's baseline up by what had been
+        counted of them, so only what is new counts.  Good at any time between the last look and
+        the first one that sees the numbers.  -> {slot key: how many times} for the 'restored' column."""
+        restored = {}
+        if self.round is not None:
+            for note in notes:
+                self._put_back(note)
+                restored[note.target] = restored.get(note.target, 0) + 1
+        return restored
+
+    def _put_back(self, note):
+        r = self.round
+        nothing = [0] * (COUNTERS + 1)
+        base = r['last'].get(note.target)
+        # Is the last look at this slot from after the wipe?  Then nothing has gone down since.
+        after_wipe = base is not None and all(base[d - 1] <= note.before[d - 1] for d in ONLY_UP)
+        same_slot = note.source == note.target
+        if not same_slot:                                          # a rejoin, or a hung copy
+            counted = r['last'].get(note.source) or r['saved'].pop(note.source, None)
+            if note.source in r['last']:
+                r['last'][note.source] = nothing                   # moved off it: never counted from there again
+            r['wiped'].pop(note.source, None)
+        elif after_wipe:                                           # the wipe was seen: the board from before it
+            counted = (r['wiped'].pop(note.target, None) or {}).get('raw')
+        else:                                                      # the wipe was not seen: still the last look
+            counted = base
+        kept = list(note.kept) + [note.kept_hill]
+        if counted is None:                                        # never counted: it counts now
+            counted = nothing
+        elif any(kept[d - 1] < counted[d - 1] for d in ONLY_UP):   # Keep stats' copy is the older one
+            counted = kept
+        start = base if after_wipe else nothing
+        new = [a + b for a, b in zip(start, counted)]
+        hill = base[COUNTERS] if base is not None else 0
+        new[COUNTERS] = hill if same_slot else hill + counted[COUNTERS]
+        r['last'][note.target] = new
 
     def _tick(self, frame):
         r = self.round
@@ -483,7 +510,7 @@ class Tracker:
         t = round(frame.t - r['started'], 1)
         totals = {}
         for key, span in r['spans'].items():
-            name_lower = key.split('|')[0]
+            name_lower = key.rsplit('|', 1)[0]
             total = totals.setdefault(name_lower, dict.fromkeys(('xp', 'kills', 'deaths', 'zones', 'revives', 'heals'), 0))
             for column in total:
                 total[column] += span[column]

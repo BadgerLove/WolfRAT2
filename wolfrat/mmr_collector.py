@@ -480,6 +480,9 @@ class MatchCollector:
         # links, names, team_stats and map_kills read the hub's numbers; the local ones are still
         # worked out (local_ratings ...) so unticking falls back at once.
         self.global_link = None
+        # What Keep stats has written back (put_back.PutBackNotes, keep_stats.StatsKeeper.notes):
+        # those numbers are not earned again.  None = nobody writes any back.
+        self.put_back_notes = None
         self._playing_keys: dict = {}       # slot key -> name (lower case) at the last look
         # The rating runs on its own thread once the collector's thread runs (start()); tests that
         # drive step() / _open() directly get it worked out at once, on their thread.
@@ -913,6 +916,8 @@ class MatchCollector:
         tracker = self._tracker
         if tracker is not None and tracker.round is not None and tracker.last_t is not None:
             try:
+                if self.put_back_notes is not None:      # written back since the last look
+                    tracker.put_back(self.put_back_notes.take(self.put_back_notes.stamp))
                 if tracker.round['spans']:               # a restart within two minutes carries the round on
                     tracker._save(tracker.last_t)
                 else:                                    # nobody played: leave no empty round behind
@@ -961,13 +966,17 @@ class MatchCollector:
         """One turn of the loop: the full look when it is due, then the deaths."""
         held = self.enabled and self._quiet()
         wanted = self.enabled and not held
-        reader, tracker = self._reader, self._tracker
-        if now >= state['next_full']:
+        reader, tracker, notes = self._reader, self._tracker, self.put_back_notes
+        frame, look = None, now >= state['next_full']
+        if look and wanted:
+            stamp = notes.stamp if notes is not None else 0
+            frame = reader.frame(now)
+            # Keep stats was writing during this look, so it may have seen half of it: look
+            # again on the next turn (FAST_EVERY)
+            look = frame is None or notes is None or notes.steady_since(stamp)
+        if look:
             state['next_full'] = now + FULL_EVERY
-            if wanted:
-                frame = reader.frame(now)
-            else:
-                frame = None
+            if not wanted:
                 if reader.mem is not None:
                     reader.detach("Match records are off.")
             state['game'] = frame.game if frame else 0
@@ -979,7 +988,7 @@ class MatchCollector:
                 # map closes it the normal way.
                 tracker.no_server_since = None
             else:
-                tracker.step(frame, now)
+                tracker.step(frame, now, notes.take(stamp) if frame is not None and notes is not None else ())
             self._leavers(frame)
             self._daily_trim(now)
             if self._rating_is_stale():

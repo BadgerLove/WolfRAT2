@@ -54,6 +54,7 @@ from typing import Callable, Optional
 from wolfrat.jo_players import (CAPACITY_VA, IP_OFFSET, MAX_CAPACITY, NAME_LEN, NAME_OFFSET, NETPLAYER_OFFSET,
                                 SLOT_STRIDE, SLOTPTR_VA)
 from wolfrat.map_weapons import ROUND_OVER_FLAG
+from wolfrat.put_back import PutBack, PutBackNotes
 
 FRIENDLY_KILL_LIMIT_VA = 0x24D2244      # numallowablefriendlykills, negative = no limit
 SUICIDE_LIMIT = 9
@@ -104,6 +105,7 @@ class Saved:
     counters: tuple
     hill: int
     ip: int = 0                          # the address the player left from (0 = not known)
+    key: Optional[tuple] = None          # the slot they were earned in (Slot.key)
 
     @property
     def kills(self) -> int:
@@ -148,6 +150,8 @@ class StatsKeeper:
         # server (another WolfRAT looks after it, or the owner switched to Manual): it only
         # watches, so the stats box keeps counting.
         self.quiet: Callable[[], bool] = lambda: False
+        # Every write that gives numbers back, for the match records (put_back.py).
+        self.notes = PutBackNotes()
         self._handle = None
         self._tracked: dict = {}
         self._saved: dict = {}
@@ -281,7 +285,7 @@ class StatsKeeper:
                     # the score stays kept for the player who left.
                     saved = None
                 if saved is not None and slot.state in IN_MATCH:
-                    slot = self._put_back(mem, slot, saved)
+                    slot = self._put_back_noted(mem, slot, saved, saved.key)
                     self._rebased.add(slot.key)
                     del self._saved[slot.name]
                     self._guards[slot.key] = _Guard(saved, slot.team, now + TEAM_PICK_SECONDS)
@@ -298,7 +302,7 @@ class StatsKeeper:
         it, put back what they had (plus anything scored since the switch)."""
         if not _wiped(last.counters, slot.counters):
             return slot
-        slot = self._put_back(mem, slot, Saved(last.counters, 0), hill=False)
+        slot = self._put_back_noted(mem, slot, Saved(last.counters, 0), slot.key, hill=False)
         self._rebased.add(slot.key)
         self._log(f"{slot.name} changed team: stats kept ({slot.kills} kills, {slot.deaths} deaths)")
         self._restored(slot.name, slot.kills, slot.deaths)
@@ -326,12 +330,14 @@ class StatsKeeper:
                     continue                     # the game would punt the new slot for them
                 target = out[newest.key]
                 try:
-                    moved = self._put_back(mem, target, Saved(old.counters, old.hill))
-                    try:
-                        emptied = self._clear(mem, old)
-                    except Exception:
-                        self._write(mem, target)     # never leave the score on both
-                        raise
+                    with self.notes.writing():
+                        moved = self._put_back(mem, target, Saved(old.counters, old.hill))
+                        try:
+                            emptied = self._clear(mem, old)
+                        except Exception:
+                            self._write(mem, target)     # never leave the score on both
+                            raise
+                        self.notes.add(_note(target, old.key, old.counters, old.hill))
                 except Exception as exc:         # try again next second
                     self._log(f"could not move {name}'s stats from the hung copy: {exc}")
                     continue
@@ -374,7 +380,7 @@ class StatsKeeper:
         if _over_limit(last.counters, limit):
             self._log(f"{last.name} left over the friendly-kill or suicide limit: stats not saved")
             return
-        self._saved[last.name] = Saved(last.counters, last.hill, last.ip)
+        self._saved[last.name] = Saved(last.counters, last.hill, last.ip, last.key)
         self._log(f"{last.name} left: saved {last.kills} kills, {last.deaths} deaths")
 
     def _check_guard(self, mem, slot: Slot, now: float) -> Slot:
@@ -391,11 +397,18 @@ class StatsKeeper:
             del self._guards[slot.key]
             return slot
         guard.team = slot.team
-        slot = self._put_back(mem, slot, guard.saved, hill=False)   # a team change leaves the hill score alone
+        slot = self._put_back_noted(mem, slot, guard.saved, slot.key, hill=False)   # a team change leaves the hill score alone
         self._rebased.add(slot.key)
         self._log(f"{slot.name} changed team after rejoining: stats back again ({slot.kills} kills, {slot.deaths} deaths)")
         self._restored(slot.name, slot.kills, slot.deaths)
         return slot
+
+    def _put_back_noted(self, mem, slot: Slot, saved: Saved, source: tuple, hill: bool = True) -> Slot:
+        """Give the numbers back and leave the match records a note of it (none when it fails)."""
+        with self.notes.writing():
+            given = self._put_back(mem, slot, saved, hill)
+            self.notes.add(_note(slot, source, saved.counters, saved.hill if hill else 0))
+        return given
 
     @staticmethod
     def _put_back(mem, slot: Slot, saved: Saved, hill: bool = True) -> Slot:
@@ -407,6 +420,11 @@ class StatsKeeper:
         total = slot.hill + saved.hill
         mem.write(slot.address + HILL_OFFSET, struct.pack("<i", total))
         return replace(slot, counters=counters, hill=total)
+
+
+def _note(slot: Slot, source: tuple, counters: tuple, hill: int) -> PutBack:
+    """``slot`` as it was before the write."""
+    return PutBack("%d:%d" % slot.key, "%d:%d" % source, slot.counters, counters, hill)
 
 
 def _over_limit(counters: tuple, limit: int) -> bool:

@@ -139,6 +139,31 @@ def test_any_page_that_raises_becomes_a_could_not_load_page(qapp, tmp_path, monk
         _close(window)
 
 
+def test_the_match_records_are_told_what_keep_stats_writes_back(qapp, tmp_path):
+    """Kills counted twice after a side change (Dale 2026-12-22, test_kills_twice.py)."""
+    window = _build(tmp_path)
+    try:
+        notes = window.match_records_panel.collector.put_back_notes
+        assert notes is not None and notes is window.keep_stats_panel.keeper.notes
+    finally:
+        _close(window)
+
+
+def test_the_match_records_run_without_the_keep_stats_box(qapp, tmp_path, monkeypatch):
+    """A stand-in for the notes would answer no to every look, so nothing would be recorded."""
+    import wolfrat.app as app_module
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("test: no Keep stats")
+
+    monkeypatch.setattr(app_module, "KeepStatsPanel", boom)
+    window = _build(tmp_path)
+    try:
+        assert window.match_records_panel.collector.put_back_notes is None
+    finally:
+        _close(window)
+
+
 def test_a_clean_folder_has_no_broken_pages(qapp, tmp_path):
     window = _build(tmp_path)
     try:

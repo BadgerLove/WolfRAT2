@@ -132,7 +132,7 @@ from wolfrat import __version__ as VERSION   # typed once, in wolfrat/__init__.p
 # The label of a test build, shown after the version ('WolfRAT X.Y.Z <label>');
 # "" for a release. The only place it is typed: every title, label and log line
 # that shows the version is built from VERSION and this.
-BUILD_LABEL = "lock pause TEST"
+BUILD_LABEL = "kills twice TEST"
 
 
 def version_text(label_separator=" "):
@@ -16165,6 +16165,10 @@ class MainWindow(QMainWindow):
             log=_match_records_log,
             quiet=manual_mode.quiet,
         )
+        # What Keep stats gives back is not earned again (kills counted twice, Dale 2026-12-22).
+        _put_back = self.keep_stats_panel.keeper.notes
+        if not page_guard.is_broken(_put_back):      # that box did not load: nothing is written back
+            self.match_records_panel.collector.put_back_notes = _put_back
         self.players_tab.stats_layout.addWidget(self.match_records_panel)
         self.mods_tab.match_records_panel = self.match_records_panel      # !mmr
 
